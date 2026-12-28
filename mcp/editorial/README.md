@@ -4,7 +4,15 @@ A standalone content calendar and content-operations app. Install it with **all 
 
 ## Interface
 
-The panel follows the same compact layout and shared components as CRM and Social. Calendar, Board, Content, Backlog and Settings views inherit the dashboard's Terminal or Clean theme in light and dark mode. Select a content item to edit its Brief, Details, Releases or History in a side inspector, with a responsive overlay on smaller screens and a prompt before discarding unsaved changes.
+The panel follows the same compact layout and shared components as CRM and Social. Calendar, Board, List and Settings inherit the dashboard's Terminal or Clean theme in light and dark mode. Select a post to edit it under Post, Channels, Media or History in a side inspector, with a responsive overlay on smaller screens and a prompt before discarding unsaved changes.
+
+- **Calendar** shows four posts per day and folds the rest behind "+N more". On a phone the month is a list of its days.
+- **Board** cards move by dragging or with the status menu on each card, which also works by keyboard and touch.
+- **List** sorts by any column (status in workflow order, empty values last) and changes status, owner, brand, approval or archive state for all selected posts. Rows that could not change stay selected with the reason. Phones open here.
+- **Try again** on a failed channel sets it back to planned, which sends `release.ready` again. The link to a failed Social post is dropped so its old result cannot undo the retry; metrics and the execution log stay.
+- Changes made by agents or other people appear by themselves through the app event stream. An open editor merges them with what is being typed and asks only when both sides changed the same field.
+- `/apps/editorial/page?item=12&tab=channels` opens one post, optionally on a tab (`post`, `channels`, `media`, `history`). `view` picks the view. Rows in the home widgets use these links.
+- **Settings** includes the timezone and due time used for dates without a time.
 
 The monochrome app icon is embedded in the sidecar and served independently of its working directory.
 
@@ -37,7 +45,7 @@ Existing v0.1.x records need no data migration: they appear as Unassigned. Zero 
 - Calendar (publication dates and channel releases, or editorial deadlines), board, table and unscheduled backlog.
 - Search and filters for workflow, format, owner, approval, campaign and archive state.
 - Content records with brief/draft, owner, reviewer, deadline, planned publication, approval, sources, attachment URLs, tags and custom fields.
-- Configurable workflow statuses, formats and channel suggestions per project. The first status and format are defaults. Existing values cannot be removed while referenced by any item, including archived items.
+- Configurable workflow statuses, formats and channel suggestions per project. The first status and format are defaults. Existing values cannot be removed while referenced by any item, including archived items; rename them instead, which moves the items too.
 - Multiple releases per content item, each with channel, planned/actual publication, status, URL, notes and results. A standalone release accepts manual result metrics.
 - Archive/restore, atomic history snapshots and optimistic revisions. Editing approved title/body/format/sources/attachments/custom fields resets approval to pending, requiring a separate review save.
 
@@ -78,6 +86,32 @@ Item approval accepts `not_required`, `pending`, `approved` and `changes_request
 
 Project-scoped installs stay pinned to their project. Global HTTP calls use the gateway project header first, then the authenticated dashboard's `project_id` query. MCP tools require the SDK's current project and ignore argument attempts to override it. The sidecar belongs behind Apteva's authenticated gateway.
 
+## Statuses
+
+Three separate things are tracked, because they answer different questions.
+
+| | Answers | Values |
+|---|---|---|
+| Item status | Where is the work? | Yours to configure. Default: idea, brief, in_progress, review, ready, scheduled, published |
+| Approval | May it go out? | not_required, pending, approved, changes_requested |
+| Release status, one per channel | Did it go out there? | planned, scheduled, published, failed, cancelled |
+
+The item follows its channels. When every active release is scheduled or published it moves to `scheduled`; when every one is published it moves to `published`. It steps back to `ready` when a release write undoes that: a scheduled channel returns to planned, a delivery fails, or a published post gains a channel. Publishing that last channel then sends `content.published` again. A status someone chose by hand, which the channels never supported, is left alone, and archiving or cancelling the last channel does not unpublish a post.
+
+An item cannot be moved to `scheduled` or `published` by hand while its approval is `pending` or `changes_requested`. Recording what a channel already did always works, with a warning when the post was not approved, because hiding a live post would be worse.
+
+Reads add a computed `delivery` with a `state`, counts and a label such as "2 of 3 published" or "1 of 3 failed, 1 published". It is never stored.
+
+`ready`, `scheduled` and `published` drive this automation, so keep those names. A workflow without one of them skips that step. `PATCH /settings` accepts `rename: {statuses: {old: new}, formats: {old: new}}`, which changes the list and every item using the name together, with history. Renaming to a name already in the list merges the two. When `statuses` or `formats` is sent in the same call, that list is the new one and must contain the new names.
+
+Upgrading to 0.12.0 adds `scheduled` to projects still on the old default workflow. Customised workflows and all formats stay as they were. New projects no longer start with `idea` and `brief` as formats, which repeated status names.
+
+## Publishing later
+
+Plan and write now, and let something else publish on the date: listen for `release.ready`. It is sent when a release's date has arrived, the content is at `ready` or later, no approval is open and the release is still `planned`. If approval comes after the date, the signal comes then, up to 7 days late, with `late: true`. A workflow without a `ready` status needs an explicit approval instead. Setting a failed release back to `planned` sends the signal again. The first check after installing or upgrading sends nothing for dates already past.
+
+`release.due` still says only that a date arrived, whatever state the post is in. [PUBLISHING.md](PUBLISHING.md) has a procedure and trigger to copy.
+
 ## Due events
 
 A `due_scanner` worker turns planning dates into app-bus events. It emits `content.due` when an item reaches its planned publication date, `content.deadline` when it reaches its editorial deadline, and `release.due` when a channel release reaches its planned date. Editorial still publishes nothing itself — the event is the product, and a Workflow, agent or person decides what to do with it.
@@ -94,7 +128,7 @@ The same tick reconciles linked Social destinations from stored delivery records
 
 ## Events
 
-Writes emit on the project's app bus: `content.created`, `content.updated`, `content.archived`, `content.restored`, `release.created`, `release.updated`, `release.refreshed` and `settings.updated`, plus the `content.due`, `content.deadline` and `release.due` events above. Emission is best-effort and never fails a committed write; a dropped event leaves a widget stale until its next render. Archiving gets its own topic because it is what removes an item from every calendar.
+Writes emit on the project's app bus: `content.created`, `content.updated`, `content.archived`, `content.restored`, `release.created`, `release.updated`, `release.refreshed`, `content.published` and `settings.updated`, plus the `content.due`, `content.deadline`, `release.due` and `release.ready` events above. Emission is best-effort and never fails a committed write; a dropped event leaves a widget stale until its next render. Archiving gets its own topic because it is what removes an item from every calendar.
 
 ## Development
 

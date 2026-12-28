@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import Widget, { whenLabel } from "./EditorialAttentionWidget";
+import Widget, { entryLink, whenLabel } from "./EditorialAttentionWidget";
 
 const originalFetch = globalThis.fetch;
 const window = new Window({ url: "http://localhost" });
@@ -61,4 +61,10 @@ test("dates read as today and tomorrow near now", () => {
   expect(whenLabel("2026-12-01", now)).toBe("Today");
   expect(whenLabel("2026-12-02", now)).toBe("Tomorrow");
   expect(whenLabel("", now)).toBe("");
+});
+
+test("rows link to the post they are about", () => {
+  expect(entryLink({ item_id: 4 })).toBe("/apps/editorial/page?item=4");
+  expect(entryLink({ item_id: 4, release_id: 9 })).toBe("/apps/editorial/page?item=4&tab=channels");
+  expect(entryLink({})).toBe("/apps/editorial/page");
 });

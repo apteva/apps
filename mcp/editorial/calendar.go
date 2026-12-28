@@ -148,6 +148,14 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		brandParams = append(brandParams, brand)
 	}
 
+	// Each query keeps its earliest rows. When one overflows, days at or past its
+	// cut are incomplete, so the merged stream stops before the earliest cut.
+	horizon := ""
+	overflow := func(count int64, last string) {
+		if count > limit && (horizon == "" || last < horizon) {
+			horizon = last
+		}
+	}
 	events := []CalendarEvent{}
 	itemStatus := map[int64]string{}
 	itemDate := "COALESCE(json_extract(i.data,'$." + field + "'),'')"
@@ -167,7 +175,7 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		itemSQL += strings.Replace(brandWhere, "%s", "i.data", 1)
 		params = append(params, brandParams...)
 	}
-	rows, e := db.Query(itemSQL+" ORDER BY id LIMIT ?", append(params, limit+1)...)
+	rows, e := db.Query(itemSQL+" ORDER BY substr("+itemDate+",1,10),i.id LIMIT ?", append(params, limit+1)...)
 	if e != nil {
 		return nil, e
 	}
@@ -201,6 +209,10 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 	if e != nil {
 		return nil, e
 	}
+	if n := len(events); n > 0 {
+		overflow(int64(n), events[n-1].Date)
+	}
+	itemRows := len(events)
 
 	// Releases carry publication dates, so they belong to a publication calendar
 	// and not to a deadline one. The panel draws them under the same rule.
@@ -215,7 +227,7 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 			releaseSQL += strings.Replace(brandWhere, "%s", "i.data", 1)
 			params = append(params, brandParams...)
 		}
-		rows, e = db.Query(releaseSQL+" ORDER BY r.id LIMIT ?", append(params, limit+1)...)
+		rows, e = db.Query(releaseSQL+" ORDER BY substr("+releaseDate+",1,10),r.id LIMIT ?", append(params, limit+1)...)
 		if e != nil {
 			return nil, e
 		}
@@ -253,6 +265,9 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		if e != nil {
 			return nil, e
 		}
+		if n := len(events); n > itemRows {
+			overflow(int64(n-itemRows), events[n-1].Date)
+		}
 	}
 
 	sort.SliceStable(events, func(x, y int) bool {
@@ -267,11 +282,18 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		}
 		return events[x].ReleaseID < events[y].ReleaseID
 	})
+	if horizon != "" {
+		cut := sort.Search(len(events), func(n int) bool { return events[n].Date >= horizon })
+		// One day alone can overflow; showing part of it beats showing nothing.
+		if cut > 0 {
+			events = events[:cut]
+		}
+	}
 	if boolArg(args, "collapse", false) {
 		events = collapseEvents(events, itemStatus)
 	}
-	truncated := int64(len(events)) > limit
-	if truncated {
+	truncated := horizon != "" || int64(len(events)) > limit
+	if int64(len(events)) > limit {
 		events = events[:limit]
 	}
 	return map[string]any{"events": events, "from": from, "to": to, "date_field": field, "truncated": truncated}, nil
@@ -315,7 +337,7 @@ func collapseEvents(events []CalendarEvent, itemStatus map[int64]string) []Calen
 			continue
 		}
 		out[n].Channels = append(out[n].Channels, CalendarChannel{ReleaseID: ev.ReleaseID, Channel: ev.Channel, Status: ev.Status, At: ev.At, URL: ev.URL, FollowsItem: ev.FollowsItem})
-		if ev.At < out[n].At && !seen {
+		if out[n].PartOf && ev.At < out[n].At {
 			out[n].At = ev.At
 		}
 	}

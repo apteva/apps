@@ -98,15 +98,20 @@ func (a *App) refresh(ctx *sdk.AppCtx, id int64) (any, error) {
 	if e != nil {
 		return nil, fmt.Errorf("refresh: %w", e)
 	}
+	failure := ""
+	if r.App == "social" {
+		failure = a.socialFailure(ctx, r, record)
+	}
 	// Re-read brand mappings under the write lock before saving the snapshot.
 	a.writes.Lock()
 	defer a.writes.Unlock()
 	if r.App == "social" {
-		saved, _, err := a.syncSocialRelease(ctx, r, record)
+		before := releasesOf(ctx.AppDB(), pid, r.ItemID)
+		saved, _, err := a.syncSocialReleaseWith(ctx, r, record, failure)
 		if err != nil {
 			return nil, err
 		}
-		if err = a.syncSocialParent(ctx, saved.ItemID); err != nil {
+		if err = a.syncSocialParent(ctx, saved.ItemID, before); err != nil {
 			return nil, err
 		}
 		return saved, nil

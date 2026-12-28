@@ -10,7 +10,7 @@ type Props = {
 };
 
 export type AttentionEntry = {
-  kind: "failed" | "needs_approval" | "overdue" | "broken_media" | "gap" | "status_behind";
+  kind: "failed" | "needs_approval" | "overdue" | "deadline" | "broken_media" | "gap" | "status_behind";
   label: string;
   item_id?: number;
   release_id?: number;
@@ -33,6 +33,9 @@ export const brandLogo = (brand: Brand | undefined, projectId: string): string =
 };
 
 const PANEL = "/apps/editorial/page";
+// A row about a channel opens that post's channels; a brand gap has no post.
+export const entryLink = (e: Pick<AttentionEntry, "item_id" | "release_id">) =>
+  e.item_id ? `${PANEL}?item=${e.item_id}${e.release_id ? "&tab=channels" : ""}` : PANEL;
 
 const setting = <T,>(settings: Record<string, unknown> | undefined, key: string, fallback: T): T => {
   const value = settings?.[key];
@@ -40,7 +43,7 @@ const setting = <T,>(settings: Record<string, unknown> | undefined, key: string,
 };
 
 const tone: Record<string, string> = {
-  failed: "error", needs_approval: "warn", overdue: "warn", broken_media: "warn", gap: "info", status_behind: "muted",
+  failed: "error", needs_approval: "warn", overdue: "warn", deadline: "warn", broken_media: "warn", gap: "info", status_behind: "muted",
 };
 
 export const whenLabel = (value?: string, now = new Date()) => {
@@ -85,9 +88,9 @@ const css = `
 .ea-widget .ea-more{padding:7px 14px;font-size:10px;color:var(--color-text-muted,#999);border-top:1px solid var(--color-border,#303030)}
 `;
 
-const ORDER: AttentionEntry["kind"][] = ["failed", "needs_approval", "overdue", "broken_media", "gap", "status_behind"];
+const ORDER: AttentionEntry["kind"][] = ["failed", "needs_approval", "overdue", "deadline", "broken_media", "gap", "status_behind"];
 const COUNT_LABEL: Record<string, string> = {
-  failed: "failed", needs_approval: "need approval", overdue: "overdue", broken_media: "broken media", gap: "gaps", status_behind: "status behind",
+  failed: "failed", needs_approval: "need approval", overdue: "overdue", deadline: "past deadline", broken_media: "broken media", gap: "gaps", status_behind: "status behind",
 };
 
 export default function EditorialAttentionWidget(props: Props) {
@@ -175,7 +178,7 @@ export default function EditorialAttentionWidget(props: Props) {
         <ul>
           {shown.map((e) => (
             <li key={`${e.kind}:${e.release_id || e.item_id || e.brand_id}`}>
-              <a className="ea-row" href={PANEL} data-tone={tone[e.kind]}
+              <a className="ea-row" href={entryLink(e)} data-tone={tone[e.kind]}
                 style={brandOf(e.brand_id)?.color ? ({ "--ea-brand": brandOf(e.brand_id)?.color } as Record<string, string>) : undefined}
                 title={[e.label, e.title, e.channel, e.message].filter(Boolean).join(" · ")}>
                 <span className="ea-mark" aria-hidden="true" />

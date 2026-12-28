@@ -45,6 +45,8 @@ type Settings = {
   statuses: string[];
   formats: string[];
   channels: string[];
+  timezone?: string;
+  due_time?: string;
   revision: number;
 };
 type Item = {
@@ -66,6 +68,8 @@ type Item = {
   tags: string[];
   fields: Record<string, unknown>;
   archived: boolean;
+  // Computed by the server: where the post's channels stand.
+  delivery?: { state: string; label: string };
   // Computed by the server: the item's own date, else its earliest release date.
   effective_planned_at?: string;
   // Optional media. Reads also list attachments as entries marked
@@ -211,8 +215,141 @@ const blankRelease = (id: number, channel: string): Release => ({
 const pick = <T extends object>(value: T, keys: readonly (keyof T)[]) =>
   Object.fromEntries(keys.map((k) => [k, value[k]]));
 
+// Compares stored values whatever their key order, so a server round trip of a
+// custom-field object never reads as an edit.
+const stable = (v: unknown): string =>
+  JSON.stringify(v, (_, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : x,
+  ) ?? "";
+type Values = Record<string, unknown>;
+// Three-way merge of an open form with a newer server version. Fields only one
+// side changed merge by themselves; a field both changed differently is a
+// conflict and keeps the user's value until they choose.
+export function mergeEdits(base: Values, mine: Values, theirs: Values, keys: readonly string[]) {
+  const values: Values = {};
+  const conflicts: string[] = [];
+  for (const k of keys) {
+    const edited = stable(mine[k]) !== stable(base[k]);
+    values[k] = edited ? mine[k] : theirs[k];
+    if (edited && stable(theirs[k]) !== stable(base[k]) && stable(theirs[k]) !== stable(mine[k]))
+      conflicts.push(k);
+  }
+  return { values, conflicts };
+}
+
 type Dated = { planned_at: string; effective_planned_at?: string };
 type ChannelRelease = Pick<Release, "item_id" | "channel" | "planned_at" | "status" | "archived">;
+// Topics that change what the panel shows. Due and ready signals do not.
+const changeTopic = /^(content\.(created|updated|archived|restored|published)|release\.(created|updated|refreshed)|settings\.updated)$/;
+type AppEvent = { topic: string; seq: number; data?: Record<string, unknown> };
+// The dashboard shares one event stream per app and project between panels.
+// Outside it, the panel opens its own.
+function useAppEvents(app: string, projectId: string, onEvent: (e: AppEvent) => void) {
+  const handler = useRef(onEvent);
+  handler.current = onEvent;
+  useEffect(() => {
+    if (!app || !projectId) return;
+    const receive = (e: AppEvent) => handler.current(e);
+    const shared = (globalThis as any).window?.__aptevaAppEvents;
+    if (shared) return shared.subscribe(app, projectId, receive) as () => void;
+    if (typeof EventSource === "undefined") return;
+    let last = 0,
+      stopped = false,
+      source: EventSource,
+      timer: ReturnType<typeof setTimeout> | undefined;
+    const connect = () => {
+      if (stopped) return;
+      source = new EventSource(
+        `/api/app-events/${encodeURIComponent(app)}?project_id=${encodeURIComponent(projectId)}${last ? `&since=${last}` : ""}`,
+        { withCredentials: true },
+      );
+      source.onmessage = (m) => {
+        try {
+          const e = JSON.parse(m.data) as AppEvent;
+          if (e.seq <= last) return;
+          last = e.seq;
+          receive(e);
+        } catch {
+          // Not an event; the next one may be.
+        }
+      };
+      source.onerror = () => {
+        if (source.readyState !== EventSource.CLOSED) return;
+        clearTimeout(timer);
+        timer = setTimeout(connect, 2000);
+      };
+    };
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      source.close();
+    };
+  }, [app, projectId]);
+}
+
+const NARROW = "(max-width: 640px)";
+const isNarrow = () => typeof matchMedia === "function" && matchMedia(NARROW).matches;
+function useNarrow() {
+  const [narrow, setNarrow] = useState(isNarrow);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const query = matchMedia(NARROW);
+    const update = () => setNarrow(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return narrow;
+}
+// Posts shown per calendar day before "+N more".
+const DAY_LIMIT = 4;
+
+const listColumns = [
+  ["title", "Content"],
+  ["brand", "Brand"],
+  ["status", "Status"],
+  ["owner", "Owner"],
+  ["deadline", "Deadline"],
+  ["planned", "Publication"],
+  ["approval", "Approval"],
+] as const;
+export type SortKey = (typeof listColumns)[number][0];
+export type Sort = { key: SortKey; down: boolean };
+type Sortable = Pick<Item, "id" | "title" | "brand_id" | "status" | "owner" | "deadline" | "planned_at" | "approval" | "effective_planned_at">;
+// Statuses sort in workflow order. Empty values come last either way round.
+export function sortItems<I extends Sortable>(items: I[], sort: Sort | null, statuses: string[], brands: { id: string; name: string }[]) {
+  if (!sort) return items;
+  const names = new Map(brands.map((b) => [b.id, b.name]));
+  const value = (i: I): string | number => {
+    switch (sort.key) {
+      case "title":
+        return i.title;
+      case "brand":
+        return names.get(i.brand_id) || "";
+      case "status":
+        return statuses.indexOf(i.status);
+      case "owner":
+        return i.owner;
+      case "deadline":
+        return i.deadline ? Date.parse(i.deadline) : "";
+      case "planned":
+        return effectiveDate(i) ? Date.parse(effectiveDate(i)) : "";
+      case "approval":
+        return i.approval === "not_required" ? "" : approvalStates.indexOf(i.approval);
+    }
+  };
+  return items
+    .map((i) => ({ i, v: value(i) }))
+    .sort((a, b) => {
+      if (a.v === "" || b.v === "") return a.v === b.v ? 0 : a.v === "" ? 1 : -1;
+      const order = typeof a.v === "number" ? a.v - (b.v as number) : a.v.localeCompare(String(b.v));
+      return sort.down ? -order : order;
+    })
+    .map((x) => x.i);
+}
+
 // The date a post actually lands on. Older servers don't send the computed
 // field, so fall back to the item's own date.
 export const effectiveDate = (i: Dated) => i.effective_planned_at || i.planned_at || "";
@@ -288,6 +425,18 @@ function ChannelChips({ releases, compact = false }: { releases?: readonly Chann
   );
 }
 
+// Says how far delivery got, only when the status does not already say it.
+const deliveryTones: Record<string, string> = { failed: "error", partial: "info", scheduled: "info", published: "success" };
+export function DeliveryLabel({ item }: { item: Pick<Item, "status" | "delivery"> }) {
+  const d = item.delivery;
+  if (!d || d.state === "planned" || d.label.toLowerCase() === item.status.toLowerCase()) return null;
+  return (
+    <span className="delivery" data-tone={deliveryTones[d.state]}>
+      {d.label}
+    </span>
+  );
+}
+
 // Results keys Editorial understands. Everything else is shown read-only and
 // never written back from the panel.
 const knownResultKeys = new Set(["execution", "social_delivery", "social", "campaigns", "metrics"]);
@@ -349,7 +498,10 @@ const styles = `
 .editorial *{box-sizing:border-box}.editorial button,.editorial input,.editorial select,.editorial textarea{font:inherit;color:inherit}.editorial button{cursor:pointer}.editorial button:disabled{opacity:.45;cursor:default}.editorial h1,.editorial h2,.editorial h3,.editorial p{margin:0}.editorial h1,.editorial h2{font-size:14px;font-weight:600}.editorial h3{font-size:12px;font-weight:600}.editorial a{color:var(--accent)}.editorial :focus-visible{outline:2px solid var(--accent);outline-offset:2px}.editorial .muted{color:var(--text-muted)}.editorial .dim{color:var(--text-dim)}.editorial .small{font-size:11px}.editorial .row{display:flex;align-items:center;gap:8px}.editorial .wrap{flex-wrap:wrap}.editorial .between{justify-content:space-between}.editorial .grow{flex:1;min-width:0}.editorial .truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .editorial .shell-header{display:flex;align-items:center;gap:12px;min-height:45px;padding:0 16px;border-bottom:1px solid var(--border);flex-shrink:0}.editorial .identity{display:flex;gap:7px;align-items:center;font-weight:600}.editorial .identity-divider{height:20px;width:1px;background:var(--border)}.editorial .tabs{display:flex;align-self:stretch;gap:4px;align-items:stretch}.editorial .tab{padding:10px 12px 8px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--text-muted);white-space:nowrap}.editorial .tab:hover{color:var(--text);background:var(--bg-hover)}.editorial .tab.selected{color:var(--accent);border-bottom-color:var(--accent)}.editorial .actions{margin-left:auto;display:flex;align-items:center;gap:8px}.editorial .button{border:1px solid var(--border);border-radius:4px;background:transparent;padding:5px 10px;white-space:nowrap}.editorial .button:hover{background:var(--bg-hover)}.editorial .primary{background:var(--accent);color:var(--bg);border-color:transparent;font-weight:600}.editorial .primary:hover{background:var(--accent-hover)}.editorial .quiet{border-color:transparent;color:var(--text-muted)}.editorial .link-button{padding:0;border:0;background:transparent;color:var(--accent);text-align:left}.editorial .icon-button{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;padding:0}.editorial .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--border);flex-shrink:0}.editorial .search{width:230px}.editorial input,.editorial select,.editorial textarea{min-width:0;max-width:100%;background:var(--bg-input);border:1px solid var(--border);border-radius:4px;padding:6px 8px;color:var(--text)}.editorial input::placeholder,.editorial textarea::placeholder{color:var(--text-dim)}.editorial textarea{resize:vertical}.editorial .summary{display:flex;gap:16px;align-items:center;padding:7px 16px;border-bottom:1px solid var(--border);color:var(--text-muted);font-size:11px}.editorial .summary strong{color:var(--text);font-weight:500}.editorial .workspace{display:flex;flex:1;min-height:0;overflow:hidden}.editorial .main{flex:1;min-width:0;overflow:auto}.editorial .pad{padding:16px}.editorial .pill{display:inline-flex;align-items:center;border-radius:4px;padding:2px 6px;font-size:10px;white-space:nowrap;background:var(--bg-hover);color:var(--text-muted)}.editorial .error{padding:8px 12px;border:1px solid color-mix(in srgb,var(--error) 40%,var(--border));background:color-mix(in srgb,var(--error) 8%,var(--bg));color:var(--error);margin:10px 16px;border-radius:4px}.editorial .empty{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;padding:64px 24px;color:var(--text-muted)}.editorial .empty h2{color:var(--text)}
 .editorial .month-header{padding:12px 16px;display:flex;gap:8px;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;background:var(--bg);border-bottom:1px solid var(--border)}.editorial .calendar{display:grid;grid-template-columns:repeat(7,minmax(95px,1fr));min-width:665px}.editorial .weekday{padding:7px 10px;font-size:11px;color:var(--text-muted);border-bottom:1px solid var(--border);text-align:right}.editorial .calendar-day{min-height:100px;border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:6px}.editorial .calendar-day:nth-child(7n){border-right:0}.editorial .outside{background:var(--bg-card);color:var(--text-dim)}.editorial .day-number{display:flex;justify-content:flex-end;margin-bottom:5px}.editorial .day-number span{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:4px}.editorial .day-number .today{background:var(--accent);color:var(--bg);font-weight:600}.editorial .event{display:block;width:100%;text-align:left;border:1px solid var(--border);border-left:2px solid var(--accent);border-radius:3px;background:var(--bg-card);padding:5px 6px;margin-bottom:4px;font-size:11px}.editorial .event:hover{background:var(--bg-hover)}.editorial .event.release-event{border-left-color:var(--info)}.editorial .event.chosen{outline:1px solid var(--accent)}.editorial .board{display:flex;align-items:flex-start;gap:12px;padding:16px;min-height:100%}.editorial .column{width:240px;min-width:240px}.editorial .column-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;color:var(--text-muted)}.editorial .content-card{border:1px solid var(--border);border-radius:6px;background:var(--bg-card);padding:12px;margin-bottom:8px}.editorial .content-card.chosen{border-color:var(--accent)}.editorial .card-title{display:block;width:100%;text-align:left;border:0;background:transparent;padding:8px 0;color:var(--text);font-weight:500}.editorial .card-footer{display:flex;justify-content:space-between;align-items:center;margin-top:10px;color:var(--text-muted);font-size:11px}.editorial table{width:100%;border-collapse:collapse;white-space:nowrap}.editorial th{text-align:left;font-size:11px;font-weight:500;color:var(--text-muted);background:var(--bg-card);position:sticky;top:0}.editorial th,.editorial td{padding:10px 12px;border-bottom:1px solid var(--border)}.editorial tbody tr:hover{background:var(--bg-hover)}.editorial tr.chosen{background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .record-title{border:0;background:transparent;text-align:left;padding:0;font-weight:500;max-width:340px;display:block;color:var(--text)}
-.editorial .inspector{width:440px;max-width:100%;flex-shrink:0;border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;background:var(--bg)}.editorial .inspector-header{padding:12px 16px;border-bottom:1px solid var(--border)}.editorial .inspector-title{width:100%;font-size:16px;font-weight:600;margin-top:10px}.editorial .inspector-tabs{display:flex;gap:2px;padding:0 12px;border-bottom:1px solid var(--border)}.editorial .inspector-body{flex:1;overflow:auto;padding:16px}.editorial .inspector-footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-card)}.editorial .field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--text-muted);min-width:0}.editorial .field input,.editorial .field select,.editorial .field textarea{color:var(--text);font-size:12px}.editorial .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.editorial .wide{grid-column:1/-1}.editorial .stack{display:flex;flex-direction:column;gap:14px}.editorial .section{padding-top:16px;margin-top:16px;border-top:1px solid var(--border)}.editorial .brief{width:100%;min-height:300px;line-height:1.7}.editorial .key-value{display:grid;grid-template-columns:1fr 1.4fr 28px;gap:6px}.editorial .release-form{padding:12px;border-top:1px solid var(--border)}.editorial .history-row{padding:10px 0;border-bottom:1px solid var(--border)}.editorial .history-row summary{cursor:pointer}.editorial pre{font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--text-muted);padding:8px;background:var(--bg-input);border-radius:4px}.editorial .settings{padding:24px;max-width:900px;margin:auto}.editorial .settings-section{display:grid;grid-template-columns:220px 1fr;gap:24px;padding:20px 0;border-bottom:1px solid var(--border)}.editorial .settings-section textarea{width:100%}.editorial .connection{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}.editorial .date-picker{border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:5px;background:var(--bg-card)}.editorial .date-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-top:6px}.editorial .date-cell{border:0;background:transparent;padding:5px 0;text-align:center;border-radius:3px;font-size:11px}.editorial .date-cell:hover{background:var(--bg-hover)}.editorial .date-cell.selected{background:var(--accent);color:var(--bg)}.editorial .discard{padding:12px;background:var(--bg-card);border-bottom:1px solid var(--border)}
+.editorial .inspector{width:440px;max-width:100%;flex-shrink:0;border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;background:var(--bg)}.editorial .inspector-header{padding:12px 16px;border-bottom:1px solid var(--border)}.editorial .inspector-title{width:100%;font-size:16px;font-weight:600;margin-top:10px}.editorial .inspector-tabs{display:flex;gap:2px;padding:0 12px;border-bottom:1px solid var(--border)}.editorial .inspector-body{flex:1;overflow:auto;padding:16px}.editorial .inspector-footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-card)}.editorial .field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--text-muted);min-width:0}.editorial .field input,.editorial .field select,.editorial .field textarea{color:var(--text);font-size:12px}.editorial .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.editorial .wide{grid-column:1/-1}.editorial .stack{display:flex;flex-direction:column;gap:14px}.editorial .section{padding-top:16px;margin-top:16px;border-top:1px solid var(--border)}.editorial .brief{width:100%;min-height:260px;line-height:1.7}.editorial .key-value{display:grid;grid-template-columns:1fr 1.4fr 28px;gap:6px}.editorial .release-form{padding:12px;border-top:1px solid var(--border)}.editorial .history-row{padding:10px 0;border-bottom:1px solid var(--border)}.editorial .history-row summary{cursor:pointer}.editorial pre{font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--text-muted);padding:8px;background:var(--bg-input);border-radius:4px}.editorial .settings{padding:24px;max-width:900px;margin:auto}.editorial .settings-section{display:grid;grid-template-columns:220px 1fr;gap:24px;padding:20px 0;border-bottom:1px solid var(--border)}.editorial .settings-section textarea{width:100%}.editorial .connection{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}.editorial .date-picker{border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:5px;background:var(--bg-card)}.editorial .date-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-top:6px}.editorial .date-cell{border:0;background:transparent;padding:5px 0;text-align:center;border-radius:3px;font-size:11px}.editorial .date-cell:hover{background:var(--bg-hover)}.editorial .date-cell.selected{background:var(--accent);color:var(--bg)}.editorial .discard{padding:12px;background:var(--bg-card);border-bottom:1px solid var(--border)}
+.editorial .column{align-self:stretch;border-radius:6px}.editorial .column.drop{outline:2px dashed var(--accent);outline-offset:4px}.editorial .content-card[draggable=true]{cursor:grab}.editorial .card-move{width:100%;margin-top:8px;padding:3px 6px}.editorial .day-more{padding:2px 6px}.editorial .agenda{padding:12px 16px}.editorial .agenda section{margin-bottom:16px}.editorial .agenda h3{margin-bottom:6px;color:var(--text-muted)}.editorial .agenda h3.today{color:var(--accent)}.editorial .sort{border:0;background:transparent;padding:0;color:inherit;font-weight:inherit}.editorial .sort:hover{color:var(--text)}.editorial th[aria-sort=ascending] .sort::after{content:" ↑"}.editorial th[aria-sort=descending] .sort::after{content:" ↓"}.editorial .bulk{flex-wrap:wrap;background:var(--bg-card)}
+@media(max-width:640px){.editorial .content-list :is(th,td):is(:nth-child(3),:nth-child(5),:nth-child(6),:nth-child(8)){display:none}.editorial .content-list :is(th,td){padding:10px 8px}.editorial .content-list td:nth-child(2),.editorial .content-list .record-title{white-space:normal}.editorial .month-header{flex-wrap:wrap}}
+.editorial .delivery{font-size:11px;color:var(--text-muted)}.editorial .delivery[data-tone=error]{color:var(--error)}.editorial .delivery[data-tone=info]{color:var(--info)}.editorial .delivery[data-tone=success]{color:var(--success)}
 .editorial .channel-chips{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}.editorial .channel-chip{display:inline-flex;align-items:center;gap:3px;--tone:var(--text-muted)}.editorial .channel-chip[data-tone=success]{--tone:var(--success)}.editorial .channel-chip[data-tone=info]{--tone:var(--info)}.editorial .channel-chip[data-tone=error]{--tone:var(--error)}.editorial .channel-chip[data-tone=dim]{--tone:var(--text-dim);opacity:.6}.editorial .state-dot{width:6px;height:6px;border-radius:50%;background:var(--tone);flex:none}.editorial .channel-chips.compact .ed-destination-name{position:absolute;clip-path:inset(50%);width:1px;height:1px}.editorial .event.part-event{border-left-color:var(--info);border-style:dashed;border-left-style:solid}.editorial .event .part-of{display:block;color:var(--text-muted);overflow-wrap:anywhere}.editorial .list-head{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--border)}.editorial .toggle{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:4px;padding:4px 9px;background:transparent;color:var(--text-muted)}.editorial .toggle[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .calendar-foot{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px}.editorial .channel-line{border:1px solid var(--border);border-radius:5px;background:var(--bg-card);margin-top:8px}.editorial .channel-line-main{display:flex;align-items:center;gap:8px;padding:9px 10px;flex-wrap:wrap}.editorial .channel-line-error{padding:0 10px 9px;color:var(--error);font-size:11px;overflow-wrap:anywhere}.editorial .channel-line .release-form{border-top:1px solid var(--border)}.editorial .quick-picks{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;padding:10px;border:1px dashed var(--border);border-radius:5px}.editorial .readout{display:grid;grid-template-columns:minmax(90px,auto) 1fr;gap:3px 12px;font-size:11px}.editorial .readout dt{color:var(--text-muted)}.editorial .readout dd{margin:0;overflow-wrap:anywhere}.editorial .result-block{border-top:1px solid var(--border);padding-top:10px}.editorial .result-block summary{cursor:pointer;color:var(--text-muted)}.editorial .note{padding:7px 10px;border-radius:4px;border:1px solid color-mix(in srgb,var(--warn) 40%,var(--border));background:color-mix(in srgb,var(--warn) 8%,var(--bg));font-size:11px}.editorial .more-details{margin-top:16px;border-top:1px solid var(--border);padding-top:12px}.editorial .more-details>summary{cursor:pointer;font-weight:600}.editorial .follow{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted)}
 @media(max-width:1000px){.editorial .identity span.app-title{display:none}.editorial .shell-header{gap:6px;padding:0 12px}.editorial .tab{padding-left:8px;padding-right:8px}.editorial .inspector{width:380px}}@media(max-width:760px){.editorial .shell-header{flex-wrap:wrap;padding:8px 12px}.editorial .tabs{order:3;width:100%;overflow:auto}.editorial .identity span.app-title{display:inline}.editorial .identity-divider{display:none}.editorial .inspector{position:absolute;right:0;top:0;bottom:0;z-index:5;width:min(440px,100%);box-shadow:-12px 0 24px var(--bg-overlay)}.editorial .settings-section{grid-template-columns:1fr;gap:10px}.editorial .toolbar .search{width:100%}}
 `;
@@ -407,16 +559,15 @@ function Empty({ title, children }: { title: string; children?: ReactNode }) {
 export default function EditorialPanel(props: Props) {
   return <Planner key={`${props.installId}:${props.projectId}`} {...props} />;
 }
+const query = (key: string) =>
+  typeof location === "undefined" ? null : new URLSearchParams(location.search).get(key);
+type InspectorTab = "post" | "channels" | "media" | "history";
 function Planner({ appName, installId, projectId }: Props) {
   const [items, setItems] = useState<Item[]>([]),
     [releases, setReleases] = useState<Release[]>([]),
     [settings, setSettings] = useState<Settings | null>(null);
   const [view, setView] = useState<View>(() =>
-      panelView(
-        typeof location === "undefined"
-          ? ""
-          : new URLSearchParams(location.search).get("view"),
-      ),
+      panelView(query("view") || (isNarrow() ? "list" : "")),
     ),
     [onlyUnscheduled, setOnlyUnscheduled] = useState(false),
     [selected, setSelected] = useState<Item | null>(null),
@@ -438,6 +589,14 @@ function Planner({ appName, installId, projectId }: Props) {
       "planned_at",
     );
   const [editorReset, setEditorReset] = useState(0);
+  // A link may name the post to open: ?item=12&tab=channels.
+  const linked = useRef(Number(query("item")) || 0);
+  const [reread, setReread] = useState(0);
+  const [sort, setSort] = useState<Sort | null>(null),
+    [chosen, setChosen] = useState<ReadonlySet<number>>(new Set()),
+    [dropOn, setDropOn] = useState(""),
+    [note, setNote] = useState("");
+  const dragged = useRef(0);
   const seq = useRef(0),
     dirty = useRef(false),
     [pendingSelection, setPendingSelection] = useState<{
@@ -458,17 +617,31 @@ function Planner({ appName, installId, projectId }: Props) {
         },
       );
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Request failed");
+      if (!res.ok)
+        throw Object.assign(new Error(data.error || "Request failed"), { status: res.status });
       return data;
     },
     [appName, installId, projectId],
   );
-  const load = useCallback(async () => {
+  // One post changed: put it in place instead of reloading every page.
+  const touched = useRef(0);
+  const upsert = useCallback((item: Item, itsReleases?: Release[]) => {
+    touched.current++;
+    setItems((all) =>
+      all.some((i) => i.id === item.id)
+        ? all.map((i) => (i.id === item.id ? item : i))
+        : [item, ...all],
+    );
+    if (itsReleases)
+      setReleases((all) => [...all.filter((r) => r.item_id !== item.id), ...itsReleases]);
+  }, []);
+  const load = useCallback(async (): Promise<void> => {
     const current = ++seq.current;
+    const before = touched.current;
     setLoading(true);
     try {
       const [s, first] = await Promise.all([
-        api("/settings"),
+        api("/settings?profiles=summary"),
         api("/items?archived=all&limit=500"),
       ]);
       const all: Item[] = [...first.items],
@@ -480,6 +653,8 @@ function Planner({ appName, installId, projectId }: Props) {
         rs.push(...p.releases);
         offset += p.items.length;
       }
+      // A save landed while the pages were loading; they may predate it.
+      if (seq.current === current && touched.current !== before) return await load();
       if (seq.current === current) {
         setItems(all);
         setReleases(rs);
@@ -492,6 +667,12 @@ function Planner({ appName, installId, projectId }: Props) {
             : b,
         );
         setError("");
+        if (linked.current) {
+          const target = all.find((i) => i.id === linked.current);
+          linked.current = 0;
+          if (target) setSelected(target);
+          else setError("The linked content is not in this project.");
+        }
       }
     } catch (e) {
       if (seq.current === current) setError((e as Error).message);
@@ -505,6 +686,88 @@ function Planner({ appName, installId, projectId }: Props) {
       seq.current++;
     };
   }, [load]);
+  // Agents and other people change content while the panel is open. Fetch just
+  // what an event names; many at once reload the list.
+  const seen = useRef({ items, releases, selected });
+  seen.current = { items, releases, selected };
+  const changes = useRef(new Set<number>()),
+    changesTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(changesTimer.current), []);
+  useAppEvents(appName || "editorial", projectId, ({ topic, data = {} }) => {
+    if (!changeTopic.test(topic)) return;
+    const forRelease = topic.startsWith("release.");
+    // Zero stands for the whole list: settings, or an event without an ID.
+    const id = topic === "settings.updated" ? 0 : Number(forRelease ? data.item_id : data.id) || 0;
+    // The panel's own saves come back as events too; skip what is already here.
+    const known = (forRelease ? seen.current.releases : seen.current.items).find((x) => x.id === data.id);
+    if (id && known && Number(data.revision) <= known.revision) return;
+    changes.current.add(id);
+    clearTimeout(changesTimer.current);
+    changesTimer.current = setTimeout(async () => {
+      const ids = [...changes.current];
+      changes.current.clear();
+      if (ids.includes(0) || ids.length > 10) {
+        await load();
+        if (ids.length > 10 || ids.includes(seen.current.selected?.id || -1)) setReread((n) => n + 1);
+        return;
+      }
+      await Promise.all(
+        ids.map(async (id) => {
+          // The open editor reads its own post, and merges instead of replacing.
+          if (id === seen.current.selected?.id) return setReread((n) => n + 1);
+          try {
+            const d = await api(`/items/${id}?include_history=false`);
+            if (d.item) upsert(d.item, d.releases);
+          } catch {
+            // The next event or Refresh brings it.
+          }
+        }),
+      );
+    }, 300);
+  });
+  const patchItem = async (item: Item, patch: Record<string, unknown>) => {
+    try {
+      const saved: Item = await api(`/items/${item.id}`, "PATCH", { revision: item.revision, patch });
+      upsert(saved);
+    } catch (e) {
+      if ((e as { status?: number }).status !== 409) throw e;
+      const d = await api(`/items/${item.id}?include_history=false`);
+      if (d.item) upsert(d.item, d.releases);
+      throw new Error("Someone else just changed it. Check the new version and try again.");
+    } finally {
+      if (item.id === seen.current.selected?.id) setReread((n) => n + 1);
+    }
+  };
+  const move = async (id: number, to: string) => {
+    const item = items.find((i) => i.id === id);
+    if (!item || item.status === to) return;
+    setError("");
+    try {
+      await patchItem(item, { status: to });
+    } catch (e) {
+      setError(`${item.title}: ${(e as Error).message}`);
+    }
+  };
+  const bulk = async (targets: Item[], patch: Record<string, unknown>) => {
+    setError("");
+    setNote("");
+    const failed: { item: Item; message: string }[] = [];
+    // Five at a time: writes queue on the server anyway.
+    for (let n = 0; n < targets.length; n += 5)
+      await Promise.all(
+        targets.slice(n, n + 5).map((item) =>
+          patchItem(item, patch).catch((e) => failed.push({ item, message: (e as Error).message })),
+        ),
+      );
+    const done = targets.length - failed.length;
+    if (done) setNote(`${done} changed`);
+    // What failed stays selected, ready for another try.
+    setChosen(new Set(failed.map((f) => f.item.id)));
+    if (failed.length)
+      setError(
+        `${failed.length} not changed. ${failed.slice(0, 3).map((f) => `${f.item.title}: ${f.message}`).join(" ")}${failed.length > 3 ? ` And ${failed.length - 3} more.` : ""}`,
+      );
+  };
   // Storage is optional. Without it the panel still takes media links.
   const [storage, setStorage] = useState(false);
   useEffect(() => {
@@ -545,7 +808,11 @@ function Planner({ appName, installId, projectId }: Props) {
     [items, archived, q, status, format, owner, approval, campaign, brand],
   );
   const unscheduled = filtered.filter((i) => isUnscheduled(i, releases));
-  const listed = onlyUnscheduled ? unscheduled : filtered;
+  const listed = useMemo(
+    () => sortItems(onlyUnscheduled ? unscheduled : filtered, sort, settings?.statuses || [], brandList),
+    [onlyUnscheduled, filtered, releases, sort, settings],
+  );
+  const picked = listed.filter((i) => chosen.has(i.id));
   const select = (
     name: string,
     value: string,
@@ -584,6 +851,15 @@ function Planner({ appName, installId, projectId }: Props) {
     <article
       key={i.id}
       className={`content-card ${selected?.id === i.id ? "chosen" : ""}`}
+      draggable={!i.archived}
+      onDragStart={(e) => {
+        dragged.current = i.id;
+        e.dataTransfer?.setData("text/plain", i.title);
+      }}
+      onDragEnd={() => {
+        dragged.current = 0;
+        setDropOn("");
+      }}
       style={b ? { borderTop: `3px solid ${b.color || "var(--accent)"}` } : undefined}
     >
       {cover && (
@@ -608,13 +884,27 @@ function Planner({ appName, installId, projectId }: Props) {
       </button>
       <BrandBadge brands={settings?.brands || []} id={i.brand_id} />
       <div style={{ marginTop: 6 }}>
-        <ChannelChips releases={releasesByItem.get(i.id)} />
+        <ChannelChips releases={releasesByItem.get(i.id)} /> <DeliveryLabel item={i} />
       </div>
       {i.campaign && <p className="small muted truncate">{i.campaign}</p>}
       <div className="card-footer">
         <Owner name={i.owner} />
         <span title={i.deadline}>Due {shortDate(i.deadline)}</span>
       </div>
+      {!i.archived && (
+        <select
+          className="card-move small"
+          aria-label={`Status of ${i.title}`}
+          value={i.status}
+          onChange={(e) => move(i.id, e.target.value)}
+        >
+          {settings?.statuses.map((s) => (
+            <option key={s} value={s}>
+              {label(s)}
+            </option>
+          ))}
+        </select>
+      )}
     </article>
     );
   };
@@ -775,7 +1065,7 @@ function Planner({ appName, installId, projectId }: Props) {
         <main className="main" aria-busy={loading}>
           {view === "settings" ? (
             settings && (
-              <SettingsView settings={settings} api={api} onSaved={load} />
+              <SettingsLoader api={api} onSaved={load} />
             )
           ) : !items.length && !loading ? (
             <Empty title="Plan your first piece of content">
@@ -897,7 +1187,23 @@ function Planner({ appName, installId, projectId }: Props) {
               {view === "board" && (
                 <div className="board">
                   {settings?.statuses.map((s) => (
-                    <section className="column" key={s}>
+                    <section
+                      className={`column ${dropOn === s ? "drop" : ""}`}
+                      key={s}
+                      aria-label={label(s)}
+                      onDragOver={(e) => {
+                        if (!dragged.current) return;
+                        e.preventDefault();
+                        setDropOn(s);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const id = dragged.current;
+                        dragged.current = 0;
+                        setDropOn("");
+                        if (id) move(id, s);
+                      }}
+                    >
                       <div className="column-header">
                         <h3><Pill value={s} /></h3>
                         <span className="pill">
@@ -908,7 +1214,12 @@ function Planner({ appName, installId, projectId }: Props) {
                       <Button
                         quiet
                         onClick={() =>
-                          settings && open({ ...blank(settings), status: s })
+                          settings &&
+                          open({
+                            ...blank(settings),
+                            brand_id: brand === "unassigned" ? "" : brand,
+                            status: s,
+                          })
                         }
                       >
                         + Add content
@@ -935,20 +1246,51 @@ function Planner({ appName, installId, projectId }: Props) {
                       : "All content matching the filters."}
                   </span>
                 </div>
-                <table>
+                {(picked.length > 0 || note) && settings && (
+                  <BulkBar
+                    key={picked.length ? "open" : "done"}
+                    items={picked}
+                    note={note}
+                    settings={settings}
+                    onApply={(patch) => bulk(picked, patch)}
+                    onClear={() => {
+                      setChosen(new Set());
+                      setNote("");
+                    }}
+                  />
+                )}
+                <table className="content-list">
                   <thead>
                     <tr>
-                      {[
-                        "",
-                        "Content",
-                        "Brand",
-                        "Status",
-                        "Owner",
-                        "Deadline",
-                        "Publication",
-                        "Approval",
-                      ].map((h) => (
-                        <th key={h || "cover"}>{h}</th>
+                      <th>
+                        <input
+                          type="checkbox"
+                          aria-label="Select all"
+                          checked={listed.length > 0 && picked.length === listed.length}
+                          onChange={(e) => {
+                            setNote("");
+                            setChosen(new Set(e.target.checked ? listed.map((i) => i.id) : []));
+                          }}
+                        />
+                      </th>
+                      {listColumns.map(([key, name]) => (
+                        <th
+                          key={key}
+                          aria-sort={sort?.key !== key ? "none" : sort.down ? "descending" : "ascending"}
+                        >
+                          <button
+                            type="button"
+                            className="sort"
+                            onClick={() =>
+                              // First click up, second down, third back to the original order.
+                              setSort((x) =>
+                                x?.key !== key ? { key, down: false } : x.down ? null : { key, down: true },
+                              )
+                            }
+                          >
+                            {name}
+                          </button>
+                        </th>
                       ))}
                     </tr>
                   </thead>
@@ -958,9 +1300,24 @@ function Planner({ appName, installId, projectId }: Props) {
                         key={i.id}
                         className={selected?.id === i.id ? "chosen" : ""}
                       >
-                        <td style={{ width: 64, paddingRight: 0 }}>
+                        <td style={{ width: 92, paddingRight: 0 }}>
+                          <span className="row">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${i.title}`}
+                            checked={chosen.has(i.id)}
+                            onChange={() => {
+                              setNote("");
+                              setChosen((x) => {
+                                const next = new Set(x);
+                                if (!next.delete(i.id)) next.add(i.id);
+                                return next;
+                              });
+                            }}
+                          />
                           <span className="ed-list-thumb">
                             <PostThumb item={i} color={brandOf(brandList, i.brand_id)?.color} />
+                          </span>
                           </span>
                         </td>
                         <td>
@@ -974,7 +1331,7 @@ function Planner({ appName, installId, projectId }: Props) {
                             {label(i.format)}
                             {i.campaign && ` · ${i.campaign}`}
                           </span>
-                          <div><ChannelChips releases={releasesByItem.get(i.id)} /></div>
+                          <div><ChannelChips releases={releasesByItem.get(i.id)} /> <DeliveryLabel item={i} /></div>
                         </td>
                         <td>
                           <BrandBadge brands={brandList} id={i.brand_id} />
@@ -1020,6 +1377,8 @@ function Planner({ appName, installId, projectId }: Props) {
           <Inspector
             key={`${selected.id}:${editorReset}`}
             item={selected}
+            reread={reread}
+            startTab={(selected.id === Number(query("item")) && inspectorTabs.find((t) => t === query("tab"))) || "post"}
             settings={settings}
             api={api}
             dirty={(v) => {
@@ -1034,11 +1393,11 @@ function Planner({ appName, installId, projectId }: Props) {
               setPendingSelection(null);
             }}
             onClose={() => open(null)}
-            onSaved={async (i) => {
+            onSaved={(i) => {
               setSelected(i);
-              await load();
+              upsert(i);
             }}
-            onReleasesChanged={load}
+            onDetail={upsert}
           />
         )}
       </div>
@@ -1046,6 +1405,7 @@ function Planner({ appName, installId, projectId }: Props) {
     </MediaScope.Provider>
   );
 }
+const inspectorTabs: InspectorTab[] = ["post", "channels", "media", "history"];
 const brandOf = (brands: Brand[], id: string) =>
   id ? brands.find((b) => b.id === id) : undefined;
 const brandStripe = (brands: Brand[], id: string) => {
@@ -1082,6 +1442,68 @@ function Calendar({
     () => calendarEntries(items, releases, field),
     [items, releases, field],
   );
+  const narrow = useNarrow();
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const entry = (e: CalendarEntry<Item, Release>) =>
+    e.kind === "post" ? (
+      <button
+        className={`event ${selected === e.item.id ? "chosen" : ""}`}
+        key={`i${e.item.id}`}
+        onClick={() => onOpen(e.item)}
+        style={brandStripe(brands, e.item.brand_id)}
+      >
+        <span className="ed-event-head">
+          <span className="ed-event-thumb">
+            <PostThumb item={e.item} color={brandOf(brands, e.item.brand_id)?.color} />
+          </span>
+          <span className="editorial-event-title">{e.item.title}</span>
+        </span>
+        <span className="editorial-event-meta">
+          <ChannelChips releases={e.releases} compact />
+          <Pill value={e.item.status} />
+        </span>
+        <span className="editorial-event-detail">
+          <span className="small dim">{label(e.item.format)}</span>
+          <BrandBadge brands={brands} id={e.item.brand_id} />
+        </span>
+      </button>
+    ) : (
+      <button
+        className={`event part-event ${selected === e.item.id ? "chosen" : ""}`}
+        key={`p${e.item.id}`}
+        onClick={() => onOpen(e.item)}
+        style={brandStripe(brands, e.item.brand_id)}
+      >
+        <span className="editorial-event-meta">
+          <ChannelChips releases={e.releases} compact />
+          <span className="small">{e.releases.map((r) => r.channel).join(", ")}</span>
+        </span>
+        <span className="part-of small">part of {e.item.title}</span>
+      </button>
+    );
+  const days = Array.from({ length: count }, (_, n) => {
+    const d = new Date(first);
+    d.setDate(d.getDate() + n);
+    return d;
+  });
+  const today = dateKey(new Date());
+  // Seven columns do not fit a phone, so there the month is a list of its days.
+  if (narrow) {
+    const busy = days.filter((d) => d.getMonth() === month.getMonth() && entries.has(dateKey(d)));
+    return (
+      <div className="agenda">
+        {busy.map((d) => (
+          <section key={dateKey(d)} aria-label={dateKey(d)}>
+            <h3 className={dateKey(d) === today ? "today" : ""}>
+              {d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}
+            </h3>
+            {entries.get(dateKey(d))!.map(entry)}
+          </section>
+        ))}
+        {!busy.length && <p className="muted">Nothing planned this month.</p>}
+      </div>
+    );
+  }
   return (
     <div style={{ overflowX: "auto" }}>
       <div className="calendar">
@@ -1090,10 +1512,12 @@ function Calendar({
             {d}
           </div>
         ))}
-        {Array.from({ length: count }, (_, n) => {
-          const d = new Date(first);
-          d.setDate(d.getDate() + n);
+        {days.map((d) => {
           const key = dateKey(d);
+          const all = entries.get(key) || [];
+          const open = expanded.has(key);
+          // One hidden entry would take the same room as the button.
+          const hidden = !open && all.length > DAY_LIMIT + 1 ? all.length - DAY_LIMIT : 0;
           return (
             <div
               className={`calendar-day ${d.getMonth() !== month.getMonth() ? "outside" : ""}`}
@@ -1101,54 +1525,124 @@ function Calendar({
               aria-label={key}
             >
               <div className="day-number">
-                <span className={key === dateKey(new Date()) ? "today" : ""}>
-                  {d.getDate()}
-                </span>
+                <span className={key === today ? "today" : ""}>{d.getDate()}</span>
               </div>
-              {(entries.get(key) || []).map((e) =>
-                e.kind === "post" ? (
-                  <button
-                    className={`event ${selected === e.item.id ? "chosen" : ""}`}
-                    key={`i${e.item.id}`}
-                    onClick={() => onOpen(e.item)}
-                    style={brandStripe(brands, e.item.brand_id)}
-                  >
-                    <span className="ed-event-head">
-                      <span className="ed-event-thumb">
-                        <PostThumb item={e.item} color={brandOf(brands, e.item.brand_id)?.color} />
-                      </span>
-                      <span className="editorial-event-title">{e.item.title}</span>
-                    </span>
-                    <span className="editorial-event-meta">
-                      <ChannelChips releases={e.releases} compact />
-                      <Pill value={e.item.status} />
-                    </span>
-                    <span className="editorial-event-detail">
-                      <span className="small dim">{label(e.item.format)}</span>
-                      <BrandBadge brands={brands} id={e.item.brand_id} />
-                    </span>
-                  </button>
-                ) : (
-                  <button
-                    className={`event part-event ${selected === e.item.id ? "chosen" : ""}`}
-                    key={`p${e.item.id}`}
-                    onClick={() => onOpen(e.item)}
-                    style={brandStripe(brands, e.item.brand_id)}
-                  >
-                    <span className="editorial-event-meta">
-                      <ChannelChips releases={e.releases} compact />
-                      <span className="small">
-                        {e.releases.map((r) => r.channel).join(", ")}
-                      </span>
-                    </span>
-                    <span className="part-of small">part of {e.item.title}</span>
-                  </button>
-                ),
+              {(hidden ? all.slice(0, DAY_LIMIT) : all).map(entry)}
+              {(hidden > 0 || (open && all.length > DAY_LIMIT + 1)) && (
+                <button
+                  className="link-button small day-more"
+                  aria-expanded={open}
+                  onClick={() =>
+                    setExpanded((x) => {
+                      const next = new Set(x);
+                      if (!next.delete(key)) next.add(key);
+                      return next;
+                    })
+                  }
+                >
+                  {open ? "Show fewer" : `+${hidden} more`}
+                </button>
               )}
             </div>
           );
         })}
       </div>
+    </div>
+  );
+}
+function BulkBar({
+  items,
+  note,
+  settings,
+  onApply,
+  onClear,
+}: {
+  items: Item[];
+  note: string;
+  settings: Settings;
+  onApply: (patch: Record<string, unknown>) => Promise<void>;
+  onClear: () => void;
+}) {
+  const [field, setField] = useState(""),
+    [value, setValue] = useState(""),
+    [reviewer, setReviewer] = useState(""),
+    [busy, setBusy] = useState(false);
+  const choices: Record<string, [string, string][]> = {
+    status: settings.statuses.map((v) => [v, label(v)]),
+    brand_id: [["", "Unassigned"], ...settings.brands.map((b) => [b.id, b.name] as [string, string])],
+    approval: approvalStates.map((v) => [v, label(v)]),
+    archived: [["true", "Archive"], ["false", "Restore"]],
+  };
+  const options = choices[field];
+  const approving = field === "approval" && value === "approved";
+  const apply = async () => {
+    setBusy(true);
+    await onApply(
+      field === "archived"
+        ? { archived: value === "true" }
+        : { [field]: value, ...(approving ? { reviewer: reviewer.trim() } : {}) },
+    );
+    setBusy(false);
+  };
+  return (
+    <div className="list-head bulk" role="region" aria-label="Change selected content">
+      <strong role="status">{items.length ? `${items.length} selected` : note}</strong>
+      {items.length > 0 && (
+        <>
+          <select
+            aria-label="What to change"
+            value={field}
+            disabled={busy}
+            onChange={(e) => {
+              setField(e.target.value);
+              setValue(choices[e.target.value]?.[0][0] ?? "");
+            }}
+          >
+            <option value="">Change…</option>
+            <option value="status">Status</option>
+            <option value="owner">Owner</option>
+            <option value="brand_id">Brand</option>
+            <option value="approval">Approval</option>
+            <option value="archived">Archive or restore</option>
+          </select>
+          {options ? (
+            <select aria-label="New value" value={value} disabled={busy} onChange={(e) => setValue(e.target.value)}>
+              {options.map(([v, name]) => (
+                <option key={v} value={v}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            field && (
+              <input
+                aria-label="New value"
+                placeholder="Owner, or empty for none"
+                value={value}
+                disabled={busy}
+                onChange={(e) => setValue(e.target.value)}
+              />
+            )
+          )}
+          {approving && (
+            <input
+              aria-label="Reviewer"
+              placeholder="Reviewer (required)"
+              value={reviewer}
+              disabled={busy}
+              onChange={(e) => setReviewer(e.target.value)}
+            />
+          )}
+          {field && (
+            <Button primary disabled={busy || (approving && !reviewer.trim())} onClick={apply}>
+              {busy ? "Changing…" : `Apply to ${items.length}`}
+            </Button>
+          )}
+        </>
+      )}
+      <Button quiet disabled={busy} onClick={onClear}>
+        {items.length ? "Clear selection" : "Dismiss"}
+      </Button>
     </div>
   );
 }
@@ -1255,6 +1749,14 @@ function DateField({
     </div>
   );
 }
+const fieldNames: Record<string, string> = {
+  body: "the post text",
+  brand_id: "brand",
+  planned_at: "publication date",
+  fields: "custom fields",
+  sources: "source links",
+  attachments: "attachment links",
+};
 function Inspector({
   item,
   settings,
@@ -1265,8 +1767,13 @@ function Inspector({
   onDiscard,
   onClose,
   onSaved,
-  onReleasesChanged,
+  onDetail,
+  reread,
+  startTab,
 }: {
+  // Changes when the post was changed elsewhere.
+  reread: number;
+  startTab: InspectorTab;
   item: Item;
   settings: Settings;
   api: API;
@@ -1275,11 +1782,11 @@ function Inspector({
   onKeep: () => void;
   onDiscard: () => void;
   onClose: () => void;
-  onSaved: (i: Item) => Promise<void>;
-  onReleasesChanged: () => Promise<void>;
+  onSaved: (i: Item) => void;
+  onDetail: (i: Item, releases: Release[]) => void;
 }) {
   const [draft, setDraft] = useState(item),
-    [tab, setTab] = useState<"post" | "channels" | "media" | "history">("post"),
+    [tab, setTab] = useState<InspectorTab>(startTab),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [changed, setChanged] = useState(false),
@@ -1294,6 +1801,7 @@ function Inspector({
       })),
     );
   const [detail, setDetail] = useState<{
+      item?: Item;
       releases: Release[];
       history: History[];
       history_truncated: boolean;
@@ -1305,12 +1813,10 @@ function Inspector({
     [hints, setHints] = useState<string[]>(item.hints || []),
     [refreshing, setRefreshing] = useState(false);
   const { projectId } = useMediaScope();
-  // Server media (missing flags, snapshots) replaces the draft's only while
-  // the user has not edited media since the last save.
-  const mediaTouched = useRef(false);
-  // The last status the server reported, so a settle (all channels published)
-  // can update the header without clobbering a status the user is editing.
-  const serverStatus = useRef(item.status);
+  // The server version this form started from. Edits are measured against it,
+  // so a newer version merges in instead of being overwritten.
+  const base = useRef<Item>(item);
+  const [conflict, setConflict] = useState<{ theirs: Item; keys: string[] } | null>(null);
   const mark = () => {
     setChanged(true);
     dirty(true);
@@ -1320,74 +1826,130 @@ function Inspector({
     mark();
     setDraft((d) => ({ ...d, [k]: v }));
   };
+  const comparable = (i: Item): Values => ({
+    ...pick(i, itemKeys),
+    brand_id: i.brand_id || "",
+    media: writableMedia(i.media || []),
+  });
+  // What the form says now. Two custom fields sharing a name cannot be saved.
+  const formValues = (strict: boolean): Values => {
+    const customFields: Record<string, unknown> = {};
+    for (const f of fields) {
+      const key = f.key.trim();
+      if (strict && (!key || Object.hasOwn(customFields, key)))
+        throw new Error("Custom fields need unique, nonempty names.");
+      try {
+        customFields[key] = JSON.parse(f.value);
+      } catch {
+        customFields[key] = f.value;
+      }
+    }
+    return {
+      ...comparable(draft),
+      sources: lines(sourceText),
+      attachments: lines(attachmentText),
+      tags: split(tagText),
+      fields: customFields,
+    };
+  };
+  const latest = useRef(formValues);
+  latest.current = formValues;
+  // Shows values in the form, on top of a server version. Text boxes already
+  // holding the same value are left alone, so typing is never reformatted.
+  const show = (server: Item, values: Values) => {
+    const now = latest.current(false);
+    const differs = (k: string) => stable(now[k]) !== stable(values[k]);
+    if (differs("sources")) setSourceText((values.sources as string[]).join("\n"));
+    if (differs("attachments")) setAttachmentText((values.attachments as string[]).join("\n"));
+    if (differs("tags")) setTagText((values.tags as string[]).join(", "));
+    if (differs("fields"))
+      setFields(
+        Object.entries(values.fields as object).map(([key, value]) => ({ key, value: JSON.stringify(value) })),
+      );
+    // Media reads carry flags and attachment entries the form never writes.
+    const sameMedia = stable(values.media) === stable(writableMedia(server.media || []));
+    setDraft((d) => ({
+      ...server,
+      ...values,
+      media: sameMedia ? server.media : d.media,
+    }) as Item);
+  };
+  const receive = useCallback((theirs: Item) => {
+    const mine = latest.current(false);
+    const { values, conflicts } = mergeEdits(comparable(base.current), mine, comparable(theirs), itemKeys);
+    if (conflicts.length) {
+      setConflict({ theirs, keys: conflicts });
+      return false;
+    }
+    setConflict(null);
+    base.current = theirs;
+    show(theirs, values);
+    return true;
+  }, []);
+  const resolve = (useTheirs: boolean) => {
+    if (!conflict) return;
+    const theirs = comparable(conflict.theirs);
+    const { values } = mergeEdits(comparable(base.current), latest.current(false), theirs, itemKeys);
+    if (useTheirs) for (const k of conflict.keys) values[k] = theirs[k];
+    base.current = conflict.theirs;
+    show(conflict.theirs, values);
+    setConflict(null);
+  };
   const read = useCallback(async () => {
-    if (!item.id) return;
+    if (!item.id) return true;
     try {
       const d = await api(`/items/${item.id}`);
       setDetail(d);
-      const fresh: Item | undefined = d.item;
-      if (fresh) {
-        setDraft((x) => ({
-          ...x,
-          revision: fresh.revision,
-          effective_planned_at: fresh.effective_planned_at,
-          status: x.status === serverStatus.current ? fresh.status : x.status,
-          ...(mediaTouched.current || fresh.media === undefined
-            ? {}
-            : { media: fresh.media, cover: fresh.cover }),
-        }));
-        serverStatus.current = fresh.status;
-      }
+      if (!d.item) return true;
+      onDetail(d.item, d.releases);
+      return receive(d.item);
     } catch (e) {
       setError((e as Error).message);
+      return false;
     }
-  }, [api, item.id]);
+  }, [api, item.id, onDetail, receive]);
   useEffect(() => {
     read();
-  }, [read]);
+  }, [read, reread]);
   const save = async (archived?: boolean) => {
     setBusy(true);
     setError("");
     try {
-      const customFields: Record<string, unknown> = {};
-      for (const f of fields) {
-        if (!f.key.trim() || Object.hasOwn(customFields, f.key.trim()))
-          throw new Error("Custom fields need unique, nonempty names.");
-        try {
-          customFields[f.key.trim()] = JSON.parse(f.value);
-        } catch {
-          customFields[f.key.trim()] = f.value;
-        }
+      const values = formValues(true);
+      if (archived !== undefined) values.archived = archived;
+      const stored = comparable(base.current);
+      // Only edited fields travel, so a save never repeats an old value.
+      const patch = draft.id
+        ? Object.fromEntries(Object.entries(values).filter(([k, v]) => stable(v) !== stable(stored[k])))
+        : values;
+      if (draft.id && !Object.keys(patch).length) {
+        setChanged(false);
+        dirty(false);
+        setNotice("Nothing to save");
+        return;
       }
-      const patch = {
-        ...pick(draft, itemKeys),
-        sources: lines(sourceText),
-        attachments: lines(attachmentText),
-        tags: split(tagText),
-        fields: customFields,
-        archived: archived ?? draft.archived,
-        media: draft.media === undefined ? undefined : writableMedia(draft.media),
-      };
+      const wasApproved = base.current.approval === "approved";
       const saved: Item = await api(
         draft.id ? `/items/${draft.id}` : "/items",
         draft.id ? "PATCH" : "POST",
-        draft.id ? { revision: draft.revision, patch } : patch,
+        draft.id ? { revision: base.current.revision, patch } : patch,
       );
-      setDraft(saved);
+      base.current = saved;
+      show(saved, comparable(saved));
       setHints(saved.hints || []);
-      mediaTouched.current = false;
-      serverStatus.current = saved.status;
       setChanged(false);
       dirty(false);
       setNotice(
-        saved.approval === "pending" && draft.approval === "approved"
+        saved.approval === "pending" && wasApproved
           ? "Content changed. Approval reset to pending."
           : "Saved",
       );
-      await onSaved(saved);
+      onSaved(saved);
       await read();
     } catch (e) {
-      setError((e as Error).message);
+      if ((e as { status?: number }).status === 409) {
+        if (await read()) setError("Someone else changed this content. Their changes were added to yours; check and save again.");
+      } else setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -1396,7 +1958,6 @@ function Inspector({
   const released = async (out?: { warnings?: string[] }) => {
     setWarnings(out?.warnings || []);
     await read();
-    await onReleasesChanged();
   };
   const releaseAction = async (f: () => Promise<{ warnings?: string[] }>) => {
     setBusy(true);
@@ -1434,7 +1995,6 @@ function Inspector({
           .filter((l) => !gone.some((g) => g.url === l.trim()))
           .join("\n"),
       );
-    mediaTouched.current = true;
     set("media", next);
   };
   const refreshMedia = async () => {
@@ -1499,10 +2059,11 @@ function Inspector({
           {draft.approval !== "not_required" && <Pill value={draft.approval} />}
           {draft.archived && <span className="pill">Archived</span>}
           <ChannelChips releases={active} />
+          <DeliveryLabel item={{ status: base.current.status, delivery: detail.item?.delivery }} />
         </div>
       </div>
       <nav className="inspector-tabs" aria-label="Content sections">
-        {(["post", "channels", "media", "history"] as const).map((v) => (
+        {inspectorTabs.map((v) => (
           <button
             key={v}
             className={`tab ${tab === v ? "selected" : ""}`}
@@ -1518,6 +2079,19 @@ function Inspector({
       {error && (
         <div className="error" role="alert">
           {error}
+        </div>
+      )}
+      {conflict && (
+        <div className="discard" role="alert">
+          <p>
+            Someone else also changed{" "}
+            {conflict.keys.map((k) => fieldNames[k] || label(k).toLowerCase()).join(", ")}. Which version
+            should stay?
+          </p>
+          <div className="row" style={{ marginTop: 8 }}>
+            <Button onClick={() => resolve(true)}>Use theirs</Button>
+            <Button onClick={() => resolve(false)}>Keep mine</Button>
+          </div>
         </div>
       )}
       <div className="inspector-body">
@@ -1546,16 +2120,46 @@ function Inspector({
         )}
         {tab === "post" && (
           <div className="stack">
-            <Field name="Post">
-              <textarea
-                className="brief"
-                aria-label="Post body"
-                placeholder="Audience, angle, key points, draft copy…"
-                value={draft.body}
-                onChange={(e) => set("body", e.target.value)}
-              />
-            </Field>
             <div className="fields">
+              <Field name="Status">
+                <select
+                  value={draft.status}
+                  onChange={(e) => set("status", e.target.value)}
+                >
+                  {settings.statuses.map((v) => (
+                    <option key={v} value={v}>
+                      {label(v)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field name="Approval">
+                <select
+                  value={draft.approval}
+                  onChange={(e) => set("approval", e.target.value)}
+                >
+                  {approvalStates.map((v) => (
+                    <option key={v} value={v}>
+                      {label(v)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div>
+                <DateField
+                  name="Publication date"
+                  value={draft.planned_at}
+                  onChange={(v) => set("planned_at", v)}
+                />
+                {!draft.planned_at && draft.effective_planned_at && (
+                  <p className="small dim" style={{ marginTop: 4 }}>
+                    Lands {shortDate(draft.effective_planned_at)} with its first
+                    channel.
+                  </p>
+                )}
+              </div>
+              {text("owner", "Owner")}
+              {draft.approval !== "not_required" && text("reviewer", "Reviewer")}
               <Field name="Brand">
                 <span className="row" style={{ gap: 6 }}>
                   {logo ? (
@@ -1602,54 +2206,26 @@ function Inspector({
                   ))}
                 </select>
               </Field>
-              <Field name="Status">
-                <select
-                  value={draft.status}
-                  onChange={(e) => set("status", e.target.value)}
-                >
-                  {settings.statuses.map((v) => (
-                    <option key={v} value={v}>
-                      {label(v)}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <div>
-                <DateField
-                  name="Publication date"
-                  value={draft.planned_at}
-                  onChange={(v) => set("planned_at", v)}
-                />
-                {!draft.planned_at && draft.effective_planned_at && (
-                  <p className="small dim" style={{ marginTop: 4 }}>
-                    Lands {shortDate(draft.effective_planned_at)} with its first
-                    channel.
-                  </p>
-                )}
-              </div>
-              {text("owner", "Owner")}
-              <Field name="Approval">
-                <select
-                  value={draft.approval}
-                  onChange={(e) => set("approval", e.target.value)}
-                >
-                  {approvalStates.map((v) => (
-                    <option key={v} value={v}>
-                      {label(v)}
-                    </option>
-                  ))}
-                </select>
-              </Field>
             </div>
             <p className="small muted">
               Channels without their own date go out with the post. Editing
-              reviewed content resets approval to pending.
+              reviewed content resets approval to pending. Scheduled and
+              Published follow the channels, and need an approved post.
             </p>
+            <Field name="Post">
+              <textarea
+                className="brief"
+                aria-label="Post body"
+                placeholder="Audience, angle, key points, draft copy…"
+                value={draft.body}
+                onChange={(e) => set("body", e.target.value)}
+              />
+            </Field>
             <details className="more-details">
               <summary>More details</summary>
               <div className="stack" style={{ marginTop: 12 }}>
                 <div className="fields">
-                  {text("reviewer", "Reviewer")}
+                  {draft.approval === "not_required" && text("reviewer", "Reviewer")}
                   <DateField
                     name="Deadline"
                     value={draft.deadline}
@@ -1872,6 +2448,22 @@ function Inspector({
                     r.status !== "published" &&
                     r.status !== "cancelled" && (
                       <>
+                        {r.status === "failed" && (
+                          <Button
+                            disabled={busy || draft.archived}
+                            title="Sets the channel back to planned, so whatever publishes it is told again"
+                            onClick={() =>
+                              releaseAction(() =>
+                                api(`/releases/${r.id}`, "PATCH", {
+                                  revision: r.revision,
+                                  patch: { status: "planned" },
+                                }),
+                              )
+                            }
+                          >
+                            Try again
+                          </Button>
+                        )}
                         <Button
                           disabled={busy || draft.archived}
                           onClick={() =>
@@ -1965,7 +2557,7 @@ function Inspector({
         </span>
         <Button
           primary
-          disabled={busy || !draft.title.trim()}
+          disabled={busy || !!conflict || !draft.title.trim()}
           onClick={() => save()}
         >
           Save content
@@ -2348,6 +2940,29 @@ function ReleaseEditor({
     </div>
   );
 }
+// Brand profiles are long, so the panel lists brands without them. Editing
+// needs the full text, read only when Settings opens.
+function SettingsLoader({ api, onSaved }: { api: API; onSaved: () => Promise<void> }) {
+  const [settings, setSettings] = useState<Settings | null>(null),
+    [error, setError] = useState("");
+  useEffect(() => {
+    let off = false;
+    api("/settings")
+      .then((s) => !off && setSettings({ ...s, brands: s.brands || [] }))
+      .catch((e) => !off && setError((e as Error).message));
+    return () => {
+      off = true;
+    };
+  }, [api]);
+  if (error) return <div className="error" role="alert">{error}</div>;
+  return settings ? (
+    <SettingsView settings={settings} api={api} onSaved={onSaved} />
+  ) : (
+    <p className="pad muted">Loading settings…</p>
+  );
+}
+const timezones = (): string[] =>
+  (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.("timeZone") || [];
 function SettingsView({
   settings,
   api,
@@ -2361,8 +2976,11 @@ function SettingsView({
       statuses: settings.statuses.join("\n"),
       formats: settings.formats.join("\n"),
       channels: settings.channels.join("\n"),
+      timezone: settings.timezone || "",
+      due_time: settings.due_time || "09:00",
     }),
     [brands, setBrands] = useState<Brand[]>(settings.brands || []),
+    [stored, setStored] = useState({ statuses: settings.statuses, formats: settings.formats }),
     [revision, setRevision] = useState(settings.revision),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -2378,12 +2996,38 @@ function SettingsView({
         statuses: split(draft.statuses),
         formats: split(draft.formats),
         channels: split(draft.channels),
+        timezone: draft.timezone.trim(),
+        due_time: draft.due_time || "09:00",
       });
       setRevision(s.revision);
+      setStored({ statuses: s.statuses, formats: s.formats });
       setMessage("Settings saved");
       await onSaved();
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Renaming saves at once, because it also moves the content using the name.
+  // Other unsaved edits on this page stay as they are.
+  const rename = async (kind: "statuses" | "formats", from: string, to: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      const s = await api("/settings", "PATCH", { revision, rename: { [kind]: { [from]: to } } });
+      setRevision(s.revision);
+      setStored({ statuses: s.statuses, formats: s.formats });
+      setDraft((d) => ({
+        ...d,
+        [kind]: [...new Set(split(d[kind]).map((v) => (v === from ? to : v)))].join("\n"),
+      }));
+      setMessage(`${label(from)} is now ${label(to)}`);
+      await onSaved();
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -2459,21 +3103,58 @@ function SettingsView({
           </p>
         </div>
       </section>
+      <section className="settings-section">
+        <div>
+          <h3>Dates</h3>
+          <p className="small muted" style={{ marginTop: 5 }}>
+            When a post has a day but no time, it falls due at this time.
+          </p>
+        </div>
+        <div className="fields">
+          <Field name="Timezone">
+            <input
+              list="editorial-timezones"
+              placeholder="UTC"
+              value={draft.timezone}
+              onChange={(e) => {
+                setMessage("");
+                setDraft((d) => ({ ...d, timezone: e.target.value }));
+              }}
+            />
+            <datalist id="editorial-timezones">
+              {timezones().map((z) => (
+                <option key={z}>{z}</option>
+              ))}
+            </datalist>
+          </Field>
+          <Field name="Due time">
+            <input
+              type="time"
+              value={draft.due_time}
+              onChange={(e) => {
+                setMessage("");
+                setDraft((d) => ({ ...d, due_time: e.target.value }));
+              }}
+            />
+          </Field>
+        </div>
+      </section>
       {(["statuses", "formats", "channels"] as const).map((k) => (
         <section className="settings-section" key={k}>
           <div>
             <h3>{k === "statuses" ? "Workflow statuses" : label(k)}</h3>
             <p className="small muted" style={{ marginTop: 5 }}>
               {k === "statuses"
-                ? "Board columns in display order. Keep statuses currently used by content."
+                ? "Board columns in display order. Ready, Scheduled and Published drive automation, so keep those names. To change a name that content uses, rename it here."
                 : k === "formats"
                   ? "Content types available to your team. The first entry is the default."
                   : "Suggested release channels. Releases can also use a custom channel."}
             </p>
           </div>
+          <div className="stack">
           <Field name={`${label(k)} · one per line`}>
             <textarea
-              rows={6}
+              rows={8}
               value={draft[k]}
               onChange={(e) => {
                 setMessage("");
@@ -2481,6 +3162,15 @@ function SettingsView({
               }}
             />
           </Field>
+          {k !== "channels" && (
+            <RenameValue
+              name={k}
+              values={stored[k]}
+              disabled={busy}
+              onRename={(from, to) => rename(k, from, to)}
+            />
+          )}
+          </div>
         </section>
       ))}
       <section className="settings-section">
@@ -2520,6 +3210,54 @@ function SettingsView({
           </Button>
         </div>
       </section>
+    </div>
+  );
+}
+function RenameValue({
+  name,
+  values,
+  disabled,
+  onRename,
+}: {
+  name: string;
+  values: string[];
+  disabled: boolean;
+  onRename: (from: string, to: string) => Promise<boolean>;
+}) {
+  const [from, setFrom] = useState(""),
+    [to, setTo] = useState("");
+  const next = to.trim();
+  return (
+    <div className="row wrap">
+      <select aria-label={`Rename one of ${name}`} value={from} onChange={(e) => setFrom(e.target.value)}>
+        <option value="">Rename…</option>
+        {values.map((v) => (
+          <option key={v} value={v}>
+            {v}
+          </option>
+        ))}
+      </select>
+      {from && (
+        <>
+          <input
+            aria-label={`New name in ${name}`}
+            placeholder="New name"
+            value={to}
+            onChange={(e) => setTo(e.target.value)}
+          />
+          <Button
+            disabled={disabled || !next || next === from || /[,\n]/.test(next)}
+            onClick={async () => {
+              if (await onRename(from, next)) {
+                setFrom("");
+                setTo("");
+              }
+            }}
+          >
+            {values.includes(next) && next !== from ? "Merge content" : "Rename and move content"}
+          </Button>
+        </>
+      )}
     </div>
   );
 }

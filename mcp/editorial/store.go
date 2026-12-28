@@ -53,6 +53,8 @@ type Item struct {
 	Releases []Release `json:"releases,omitempty"`
 	// Cover is the entry surfaces show for the post; computed on read.
 	Cover *MediaEntry `json:"cover,omitempty"`
+	// Delivery sums up the post's channels; computed on read.
+	Delivery *Delivery `json:"delivery,omitempty"`
 	// Hints are gentle suggestions for the writer, returned on writes only.
 	Hints []string `json:"hints,omitempty"`
 }
@@ -134,7 +136,7 @@ var approvalStates = []string{"not_required", "pending", "approved", "changes_re
 var releaseStatuses = []string{"planned", "scheduled", "published", "failed", "cancelled"}
 
 func defaultSettings() Settings {
-	return Settings{Timezone: "", DueTime: defaultDueTime, Brands: []Brand{}, Statuses: []string{"idea", "brief", "in_progress", "review", "ready", "published"}, Formats: []string{"idea", "brief", "article", "video", "podcast", "social_post", "newsletter", "campaign", "refresh"}, Channels: []string{"Website", "Newsletter", "LinkedIn", "Instagram", "YouTube", "Podcast"}}
+	return Settings{Timezone: "", DueTime: defaultDueTime, Brands: []Brand{}, Statuses: []string{"idea", "brief", "in_progress", "review", "ready", "scheduled", "published"}, Formats: []string{"article", "video", "podcast", "social_post", "newsletter", "campaign", "refresh"}, Channels: []string{"Website", "Newsletter", "LinkedIn", "Instagram", "YouTube", "Podcast"}}
 }
 
 type queryer interface {
@@ -449,7 +451,14 @@ func saveRelease(db *sql.DB, pid string, id, itemID, revision int64, patch map[s
 		return r, e
 	}
 	if oldApp != r.App || oldID != r.ExternalID {
-		r.Results = map[string]any{}
+		if before.Status == "failed" && r.Status == "planned" && r.App == "" {
+			// A retry is still the same release: its metrics and execution log
+			// stay, only what described the failed delivery goes.
+			delete(r.Results, "social")
+			delete(r.Results, "social_delivery")
+		} else {
+			r.Results = map[string]any{}
+		}
 		r.SyncedAt = ""
 	}
 	// A release dated exactly like its item follows the item: it moves when the
@@ -692,6 +701,11 @@ func saveSettings(db *sql.DB, pid string, args map[string]any) (Settings, error)
 		return old, errConflict
 	}
 	s := old
+	rename, e := settingsRename(args, &s)
+	if e != nil {
+		return s, e
+	}
+	args = withoutKey(args, "rename")
 	if e = patchJSON(&s, args, []string{"brands", "statuses", "formats", "channels", "timezone", "due_time", "revision"}); e != nil {
 		return s, e
 	}
@@ -772,6 +786,9 @@ func saveSettings(db *sql.DB, pid string, args map[string]any) (Settings, error)
 			}
 			seen[v] = true
 		}
+	}
+	if e = rename.apply(tx, pid, s); e != nil {
+		return s, e
 	}
 	for key, allowed := range map[string][]string{"status": s.Statuses, "format": s.Formats} {
 		rows, e := tx.Query("SELECT DISTINCT json_extract(data,'$."+key+"') FROM editorial_items WHERE project_id=?", pid)

@@ -374,6 +374,7 @@ const titleOf = (brands: Brand[], e: CalendarEvent) =>
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const PANEL = "/apps/editorial/page";
+const itemLink = (e: { item_id: number }) => (e.item_id ? `${PANEL}?item=${e.item_id}` : PANEL);
 
 export default function EditorialCalendarWidget(props: Props) {
   const size = props.widgetSize === "half" ? "half" : "full";
@@ -674,7 +675,7 @@ function Grid({
               <a
                 className={`ec-chip ${entryClass(e)}`}
                 key={entryKey(e)}
-                href={PANEL}
+                href={itemLink(e)}
                 title={titleOf(brands, e)}
                 style={{ borderLeftColor: brandColor(brands, e.brand_id) || undefined }}
               >
@@ -765,7 +766,7 @@ function AgendaEntry({ brands, event: e, date, thumbs }: { brands: Brand[]; even
   return (
     <a
       className="ec-row"
-      href={e.url || PANEL}
+      href={e.url || itemLink(e)}
       title={titleOf(brands, e)}
       {...(e.url ? { target: "_blank", rel: "noreferrer" } : {})}
     >
