@@ -399,7 +399,7 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 			return
 		}
 	}
-	event := ""
+	event, refused := "", ""
 	var waited *int64
 	kind := op.Kind
 	if (kind == OpProvision || kind == OpResume) && tenant.admin() {
@@ -461,6 +461,8 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 			verified := containsStep(op.Steps, "verify_clean") || containsStep(op.Steps, "device_verify_clean")
 			if machine.WipeRequired {
 				_ = dbMachineSetState(tx, machine.ID, MachineQuarantined, wipeRequiredReason)
+			} else if refused = refusedAfterRelease(op); refused != "" {
+				_ = dbMachineSetState(tx, machine.ID, MachineQuarantined, refused)
 			} else if verified && machine.Validated {
 				_ = dbMachineSetState(tx, machine.ID, MachineAvailable, "cleaned after "+op.TenantID)
 			} else if verified {
@@ -510,6 +512,9 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 			payload["waited_minutes"] = *waited
 		}
 		ctx.Emit(event, payload)
+	}
+	if refused != "" {
+		emitMachineQuarantined(ctx, machine, refused)
 	}
 	// A freed machine may be waited on by a paid tenant.
 	if op.Kind == OpRelease || op.Kind == OpInspect || op.Kind == OpClean {

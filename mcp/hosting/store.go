@@ -145,6 +145,9 @@ type PhoneSettings struct {
 	// of the baseline's third-party apps. Mobile must list each one in its
 	// clean_system_apps setting, or the clean fails.
 	ClearSystemApps []string `json:"clear_system_apps,omitempty"`
+	// RequireManaged (default false): only phones enrolled with Mobile's
+	// prepare are sold. Without it Mobile cannot remove accounts or a PIN.
+	RequireManaged bool `json:"require_managed,omitempty"`
 }
 
 func (p *Profile) phone() PhoneSettings {

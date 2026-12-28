@@ -42,13 +42,18 @@ type fakeMobile struct {
 	reboots   []string            // devices rebooted
 	rebootErr []error             // what the next reboots return (nil: fine)
 	onReboot  func(device string) // the phone after its restart
+	prepared  map[string]bool     // device → enrolled with prepare
+	managed   map[string]bool     // device → baseline captured while prepared
+	cleanedIn map[string]string   // device → session of its last clean (prepared phones)
+	helperErr error               // the management helper stopped working
 	onStop    func()              // each mobile_session stop
 }
 
 func newFakeMobile(ids ...string) *fakeMobile {
 	f := &fakeMobile{devices: map[string]*mobileDeviceInfo{}, sessions: map[string]*fakeSession{}, baselines: map[string][]string{},
 		installed: map[string][]string{}, stuck: map[string]bool{}, uncleared: map[string]bool{}, lock: map[string]string{}, baseLock: map[string]string{},
-		users: map[string]int{}, coverage: 2, notUndone: map[string][]string{}, system: map[string]bool{}}
+		users: map[string]int{}, coverage: 2, notUndone: map[string][]string{}, system: map[string]bool{},
+		prepared: map[string]bool{}, managed: map[string]bool{}, cleanedIn: map[string]string{}}
 	for _, id := range ids {
 		f.devices[id] = &mobileDeviceInfo{ID: id, Name: "Pixel " + id, Platform: "android", Driver: "adb", State: "ready"}
 	}
@@ -175,6 +180,8 @@ func (f *fakeMobile) handle(tool string, in map[string]any) (any, error) {
 			if f.apps != nil {
 				f.baselines[dev] = f.apps
 			}
+			f.managed[dev] = f.prepared[dev]
+			delete(f.cleanedIn, dev)
 			f.installed[dev] = nil
 			f.baseLock[dev] = firstNonEmpty(f.lock[dev], "none")
 			return map[string]any{"baseline": f.baselineView(dev)}, nil
@@ -219,6 +226,9 @@ func (f *fakeMobile) handle(tool string, in map[string]any) (any, error) {
 					cleared = append(cleared, a)
 				}
 			}
+			if f.managed[dev] {
+				f.cleanedIn[dev] = s.ID
+			}
 			left := f.notUndone[dev]
 			if left == nil {
 				left = []string{}
@@ -226,6 +236,12 @@ func (f *fakeMobile) handle(tool string, in map[string]any) (any, error) {
 			return map[string]any{"uninstalled": []string{}, "data_cleared": cleared, "clean": len(left) == 0, "not_undone": left}, nil
 		case "verify_clean":
 			var diff []map[string]any
+			if f.managed[dev] && f.helperErr != nil {
+				return nil, f.helperErr
+			}
+			if f.managed[dev] && f.cleanedIn[dev] != s.ID {
+				diff = append(diff, map[string]any{"kind": "app_data_unverified"})
+			}
 			for _, a := range f.installed[dev] {
 				diff = append(diff, map[string]any{"kind": "app_added", "value": a})
 			}
@@ -243,7 +259,7 @@ func (f *fakeMobile) baselineView(dev string) map[string]any {
 	if users == 0 {
 		users = 1
 	}
-	return map[string]any{"apps": f.baselines[dev], "coverage": f.coverage, "lock": f.baseLock[dev], "users": users}
+	return map[string]any{"apps": f.baselines[dev], "coverage": f.coverage, "lock": f.baseLock[dev], "users": users, "managed": f.managed[dev]}
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
