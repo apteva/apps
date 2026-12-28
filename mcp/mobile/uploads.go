@@ -18,7 +18,16 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-const maxUploadAttempts = 5
+// Failed copies are retried for as long as the runner keeps the file, waiting
+// longer after each failure up to this.
+const maxUploadWait = 6 * time.Hour
+
+func uploadWait(attempts int) time.Duration {
+	if attempts > 8 {
+		return maxUploadWait
+	}
+	return min(time.Duration(1<<max(attempts, 0))*time.Minute, maxUploadWait)
+}
 
 type uploadState struct {
 	Status        string `json:"status"`
@@ -66,11 +75,19 @@ func (a *App) prepareRecordCall(pid, tool string, args map[string]any) (map[stri
 		if rid == "" {
 			return nil, nil, problem("invalid_argument", "recording_id is required")
 		}
-		if _, err := a.ctx.AppDB().Exec(`DELETE FROM mobile_recording_uploads WHERE recording_id=? AND project_id=? AND status<>'uploading'`, rid, pid); err != nil {
+		// Only this process copies recordings, so a row left at "uploading" by
+		// an earlier one is stale and must not block the retry.
+		if current, _ := a.uploading.Load().(string); current == rid {
+			return nil, map[string]any{"recording_id": rid, "upload": uploadState{Status: "uploading"}}, nil
+		}
+		if _, err := a.ctx.AppDB().Exec(`DELETE FROM mobile_recording_uploads WHERE recording_id=? AND project_id=?`, rid, pid); err != nil {
 			return nil, nil, err
 		}
 		go a.uploadPending(context.Background(), pid, rid)
 		return nil, map[string]any{"recording_id": rid, "upload": uploadState{Status: "queued"}}, nil
+	case tool == "mobile_record" && str(args, "action") == "saved":
+		// Internal: only the upload worker confirms a Storage copy.
+		return nil, nil, problem("invalid_argument", "record action must be start, stop, mark, get, list, delete, upload or presets")
 	case tool == "mobile_record_export":
 		out := merge(args, nil)
 		delete(out, "preset_definition")
@@ -271,32 +288,47 @@ func (a *App) uploadPending(ctx context.Context, pid, only string) {
 	if !ok {
 		return
 	}
-	args := map[string]any{"action": "list", "status": "ready", "limit": 50}
+	// Oldest unsaved first, so a backlog cannot hide behind newer recordings.
+	// Runners older than 0.15.0 ignore "unsaved" and list the newest.
+	args := map[string]any{"action": "list", "status": "ready", "unsaved": true, "limit": 200}
+	if only != "" {
+		args = map[string]any{"action": "get", "recording_id": only}
+	}
 	v, err := a.executor.Execute(ctx, pid, "mobile_record", args)
 	if err != nil {
 		return
 	}
 	var out struct {
 		Recordings []Recording `json:"recordings"`
+		Recording  *Recording  `json:"recording"`
 	}
 	if decodeMap(v, &out) != nil {
 		return
 	}
+	if only != "" && out.Recording != nil && out.Recording.Status == "ready" {
+		out.Recordings = []Recording{*out.Recording}
+	}
+	defer a.uploading.Store("")
 	done := 0
 	for _, rec := range out.Recordings {
-		if only != "" && rec.ID != only || done >= 3 {
-			continue
+		if done >= 3 {
+			break
 		}
 		st, exists := a.uploadState(pid, rec.ID)
 		if exists {
-			wait := time.Duration(1<<st.Attempts) * time.Minute
+			if st.Status == "uploaded" {
+				a.confirmSaved(ctx, pid, rec.ID)
+				continue
+			}
+			// uploadMu is held, so an "uploading" row was interrupted: retry it.
 			var updated int64
 			_ = a.ctx.AppDB().QueryRow(`SELECT updated_at FROM mobile_recording_uploads WHERE recording_id=?`, rec.ID).Scan(&updated)
-			if st.Status == "uploaded" || st.Status == "uploading" || st.Attempts >= maxUploadAttempts || time.Since(time.Unix(updated, 0)) < wait {
+			if time.Since(time.Unix(updated, 0)) < uploadWait(st.Attempts) {
 				continue
 			}
 		}
 		done++
+		a.uploading.Store(rec.ID)
 		a.setUpload(pid, rec.ID, uploadState{Status: "uploading", Attempts: st.Attempts})
 		fileID, err := a.uploadRecording(ctx, pid, rec)
 		if err != nil {
@@ -304,7 +336,21 @@ func (a *App) uploadPending(ctx context.Context, pid, only string) {
 			continue
 		}
 		a.setUpload(pid, rec.ID, uploadState{Status: "uploaded", StorageFileID: fileID, Attempts: st.Attempts + 1})
+		a.confirmSaved(ctx, pid, rec.ID)
 		a.ctx.EmitWithProject("mobile.recording.uploaded", pid, map[string]any{"recording_id": rec.ID, "storage_file_id": fileID, "kind": rec.Kind, "preset": rec.Preset})
+	}
+}
+
+// confirmSaved tells the runner that Storage has the recording, so its own
+// copy may go after the normal retention. Asked once per process: a runner
+// older than 0.15.0 does not know the action and keeps its fixed retention.
+func (a *App) confirmSaved(ctx context.Context, pid, rid string) {
+	if _, asked := a.confirmed.LoadOrStore(rid, true); asked {
+		return
+	}
+	_, err := a.executor.Execute(ctx, pid, "mobile_record", map[string]any{"action": "saved", "recording_id": rid})
+	if err != nil && errorCode(err) != "invalid_argument" {
+		a.confirmed.Delete(rid)
 	}
 }
 

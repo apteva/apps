@@ -10,18 +10,19 @@ let browser:Window,root:Root,container:HTMLElement;
 const oldFetch=globalThis.fetch;
 let requests:{tool:string,args:any}[], setup:any, currentSession:any, attempts:number, preparing:boolean;
 const phone={id:"ios:PHONE",name:"Spare iPhone",platform:"ios",physical:true,driver:"xctest",state:"ready",capabilities:["screen","keep_awake"]};
-let targetPhone=phone, power:any, denyPower:boolean, powerReadError:string;
+let targetPhone=phone, power:any, denyPower:boolean, powerReadError:string, runnerDown:boolean;
 const json=(v:unknown,status=200)=>new Response(JSON.stringify(v),{status,headers:{"Content-Type":"application/json"}});
 const button=(label:string)=>[...container.querySelectorAll("button")].find(b=>b.textContent===label)!;
 const click=async(label:string)=>{expect(button(label)).toBeDefined();await act(async()=>{button(label).click();});};
 beforeEach(()=>{
- browser=new Window();Object.assign(globalThis,{window:browser,document:browser.document,HTMLElement:browser.HTMLElement,Event:browser.Event,IS_REACT_ACT_ENVIRONMENT:true});
+ runnerDown=false;browser=new Window();(browser as any).SyntaxError=SyntaxError;(browser as any).TypeError=TypeError;Object.assign(globalThis,{window:browser,document:browser.document,HTMLElement:browser.HTMLElement,Event:browser.Event,IS_REACT_ACT_ENVIRONMENT:true});
  container=browser.document.createElement("div") as any;browser.document.body.appendChild(container as any);root=createRoot(container);
  requests=[];currentSession=null;attempts=0;preparing=false;
  targetPhone=phone;power={keep_awake:false,scope:"always",keep_awake_while_charging:false,charging_sources:[]};denyPower=false;powerReadError="";
  setup={state:"ready",message:"Signing configured automatically",team_id:"AAAAAAAAAA",teams:[{id:"AAAAAAAAAA",name:"Personal Team",personal:true}]};
  globalThis.fetch=(async(_input:any,init:any)=>{
   const req=JSON.parse(init.body);requests.push(req);const a=req.args;
+  if(runnerDown)return json({error:"Mobile runner is unreachable",code:"infrastructure_error"},502);
   switch(req.tool){
    case "mobile_devices":return json({devices:[targetPhone],diagnostics:[]});
    case "mobile_session":
@@ -154,4 +155,22 @@ test("avcCodec reads profile and level from the SPS",async()=>{
  const {avcCodec}=await import("./MobilePanel");
  expect(avcCodec(new Uint8Array([0,0,0,1,0x67,0x42,0xc0,0x28,0xab,0,0,0,1,0x68,0xce]))).toBe("avc1.42c028");
  expect(avcCodec(new Uint8Array([1,2,3]))).toBe("");
+});
+
+const openSession=()=>{currentSession={id:"session-1",device_id:targetPhone.id,device:targetPhone,status:"active",mode:"screen",expires_at:Date.now()/1000+900};};
+test("reopening the panel brings back the open session",async()=>{
+ openSession();await render();
+ expect(button("Close session")).toBeDefined();expect(button("Open session")).toBeUndefined();
+});
+test("an unreachable runner is not shown as no devices, and the message clears on recovery",async()=>{
+ runnerDown=true;await render();
+ expect(container.textContent).toContain("Mobile runner is unreachable");
+ expect(container.textContent).toContain("Can’t reach your phones");expect(container.textContent).not.toContain("No devices connected");
+ runnerDown=false;await click("Refresh");
+ expect(container.textContent).not.toContain("unreachable");expect(container.textContent).toContain("Spare iPhone");
+});
+test("a key press takes one screenshot and does not reload the lists",async()=>{
+ openSession();await render();await act(async()=>{await new Promise(r=>setTimeout(r,20));});
+ requests=[];await click("Home");await act(async()=>{await new Promise(r=>setTimeout(r,50));});
+ expect(requests.map(r=>r.tool)).toEqual(["mobile_action","mobile_observe"]);
 });

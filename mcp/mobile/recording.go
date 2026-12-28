@@ -17,8 +17,12 @@ import (
 const (
 	defaultRecordSeconds = 600
 	maxRecordSeconds     = 1800
-	recordingRetention   = 7 * 24 * time.Hour
-	maxMarkers           = 200
+	// Runner copies go after recordingRetention once Storage has them. Copies
+	// Storage never confirmed stay longer, unless the disk is nearly full.
+	recordingRetention = 7 * 24 * time.Hour
+	unsavedRetention   = 30 * 24 * time.Hour
+	lowDiskBytes       = 1 << 30
+	maxMarkers         = 200
 )
 
 type Marker struct {
@@ -96,9 +100,29 @@ type activeRecording struct {
 	started  time.Time
 	elapsed  time.Duration
 	stopOnce sync.Once
+	captured chan struct{} // the phone is done; only local encoding is left
 	finished chan struct{}
 	timer    *time.Timer
 }
+
+func (a *activeRecording) isCaptured() bool {
+	select {
+	case <-a.captured:
+		return true
+	default:
+		return false
+	}
+}
+
+// processingLimit bounds finishing a take. A Raspberry Pi 3 encodes about
+// three times slower than real time, so the limit grows with the take.
+func processingLimit(elapsed time.Duration) time.Duration {
+	return 5*time.Minute + 8*elapsed
+}
+
+// shutdownGrace is how long a stopping runner lets a take finish encoding
+// before keeping the video as captured.
+var shutdownGrace = 10 * time.Second
 
 const recordingColumns = "id,project_id,kind,parent_id,session_id,run_id,device_id,platform,method,preset,audio,status,file_name,content_type,size_bytes,duration_ms,width,height,fps,video_codec,audio_codec,markers_json,checks_json,error,created_at,started_at,finished_at"
 
@@ -165,7 +189,12 @@ func (e *engine) listRecordings(pid string, args map[string]any) ([]Recording, e
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	query += fmt.Sprintf(" ORDER BY created_at DESC, id DESC LIMIT %d", limit)
+	order := "DESC"
+	if boolean(args, "unsaved") {
+		query += " AND id NOT IN (SELECT recording_id FROM mobile_recording_saved)"
+		order = "ASC"
+	}
+	query += fmt.Sprintf(" ORDER BY created_at %s, id %s LIMIT %d", order, order, limit)
 	rows, err := e.db.Query(query, params...)
 	if err != nil {
 		return nil, err
@@ -221,15 +250,40 @@ func recordingOptions(args map[string]any) (recordOptions, error) {
 	return o, nil
 }
 
+// activeForSession is the capture using the session's phone. A take that is
+// only being encoded no longer counts.
 func (e *engine) activeForSession(sid string) *activeRecording {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, a := range e.recorders {
-		if a.rec.SessionID == sid {
+		if a.rec.SessionID == sid && !a.isCaptured() {
 			return a
 		}
 	}
 	return nil
+}
+
+// phoneRecording reports whether a recording still captures this phone. Rows
+// whose capture has ended and are only being encoded are ignored.
+func (e *engine) phoneRecording(device string) (bool, error) {
+	rows, err := e.db.Query(`SELECT id FROM mobile_recordings WHERE device_id=? AND status IN ('starting','recording','stopping','processing')`, device)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			return false, err
+		}
+		e.mu.Lock()
+		a := e.recorders[rid]
+		e.mu.Unlock()
+		if a == nil || !a.isCaptured() {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // startRecording must run under the session's device gate.
@@ -292,7 +346,7 @@ func (e *engine) startRecording(ctx context.Context, s Session, runID string, ar
 		_ = os.Remove(path)
 		return r, err
 	}
-	a := &activeRecording{rec: r, path: path, r: rec, started: started, finished: make(chan struct{})}
+	a := &activeRecording{rec: r, path: path, r: rec, started: started, captured: make(chan struct{}), finished: make(chan struct{})}
 	e.mu.Lock()
 	e.recorders[r.ID] = a
 	e.mu.Unlock()
@@ -338,17 +392,32 @@ func (e *engine) stopActive(a *activeRecording, reason string) {
 }
 
 func (e *engine) finalize(a *activeRecording) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	stopErr := a.r.Stop(ctx)
 	a.mu.Lock()
 	r := a.rec
 	elapsed := a.elapsed
 	a.mu.Unlock()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	stopErr := a.r.Stop(stopCtx)
+	stopCancel()
+	a.mu.Lock()
+	r = a.rec
+	a.mu.Unlock()
+	close(a.captured)
+	ctx, cancel := context.WithTimeout(context.Background(), processingLimit(elapsed))
+	defer cancel()
+	defer context.AfterFunc(e.ctx, func() { time.AfterFunc(shutdownGrace, cancel) })()
 	var timelineErr error
 	if stopErr == nil && (r.Method == methodScreenrecord || r.Method == methodScrcpy) {
 		timelineErr = normaliseAndroidTake(ctx, a.path, elapsed, r.Audio)
 	}
+	kept := ""
+	if ctx.Err() != nil && timelineErr != nil {
+		// Out of time, not a bad take: the captured file is still in place.
+		timelineErr = nil
+		kept = "Mobile ran out of time finishing this video, so it is kept as captured; still moments at the end may be missing"
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), time.Minute)
+	defer probeCancel()
 	finished := time.Now().Unix()
 	r.FinishedAt = &finished
 	info, statErr := os.Stat(a.path)
@@ -362,7 +431,7 @@ func (e *engine) finalize(a *activeRecording) {
 		_ = os.Remove(a.path)
 	default:
 		r.SizeBytes = info.Size()
-		probe, probeErr := probeMedia(ctx, a.path)
+		probe, probeErr := probeMedia(probeCtx, a.path)
 		switch {
 		case probeErr == nil:
 			if timelineErr != nil {
@@ -375,6 +444,9 @@ func (e *engine) finalize(a *activeRecording) {
 			}
 			probe.apply(&r)
 			r.Status = "ready"
+			if kept != "" {
+				r.Error = kept
+			}
 			if stopErr != nil {
 				r.Error = "capture ended with an error but produced a playable file: " + stopErr.Error()
 			}
@@ -396,8 +468,9 @@ func (e *engine) finalize(a *activeRecording) {
 	e.mu.Unlock()
 }
 
-// stopSessionRecordings stops and waits for every capture on a session, so a
-// driver session is never closed under an active recorder.
+// stopSessionRecordings stops every capture on a session and waits until it no
+// longer needs the phone, so a driver session is never closed under an active
+// recorder. Encoding goes on afterwards without holding the phone.
 func (e *engine) stopSessionRecordings(sid string, wait time.Duration) {
 	e.mu.Lock()
 	var active []*activeRecording
@@ -411,7 +484,7 @@ func (e *engine) stopSessionRecordings(sid string, wait time.Duration) {
 	for _, a := range active {
 		e.stopActive(a, "session closed")
 		select {
-		case <-a.finished:
+		case <-a.captured:
 		case <-deadline:
 			return
 		}
@@ -481,25 +554,43 @@ func (e *engine) recordingDelete(pid, rid string) (Recording, error) {
 	return r, err
 }
 
-// pruneRecordings removes runner-local video files past retention. Rows stay
-// so storage copies and history remain discoverable.
+// pruneRecordings removes runner-local video files past retention: a week
+// after recording when Storage has a copy, a month otherwise. When the disk is
+// nearly full, unsaved copies older than a week go too, oldest first. Rows stay
+// as history.
 func (e *engine) pruneRecordings() {
-	cutoff := time.Now().Add(-recordingRetention).Unix()
-	rows, err := e.db.Query(`SELECT `+recordingColumns+` FROM mobile_recordings WHERE status IN ('ready','failed') AND created_at<? LIMIT 200`, cutoff)
-	if err != nil {
-		return
+	const saved = `(status='failed' OR id IN (SELECT recording_id FROM mobile_recording_saved))`
+	now := time.Now()
+	week, month := now.Add(-recordingRetention).Unix(), now.Add(-unsavedRetention).Unix()
+	for _, r := range e.recordingsWhere(`(created_at<? AND `+saved+`) OR created_at<?`, week, month) {
+		e.expireRecording(r)
 	}
-	var expired []Recording
+	for _, r := range e.recordingsWhere(`created_at<?`, week) {
+		if free, ok := diskFree(e.dataDir); !ok || free >= lowDiskBytes {
+			return
+		}
+		e.expireRecording(r)
+	}
+}
+
+func (e *engine) recordingsWhere(where string, args ...any) []Recording {
+	rows, err := e.db.Query(`SELECT `+recordingColumns+` FROM mobile_recordings WHERE status IN ('ready','failed') AND (`+where+`) ORDER BY created_at LIMIT 200`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []Recording
 	for rows.Next() {
 		if r, err := scanRecording(rows); err == nil {
-			expired = append(expired, r)
+			out = append(out, r)
 		}
 	}
-	rows.Close()
-	for _, r := range expired {
-		_ = os.Remove(e.recordingPath(r))
-		_, _ = e.db.Exec(`UPDATE mobile_recordings SET status='expired' WHERE id=?`, r.ID)
-	}
+	return out
+}
+
+func (e *engine) expireRecording(r Recording) {
+	_ = os.Remove(e.recordingPath(r))
+	_, _ = e.db.Exec(`UPDATE mobile_recordings SET status='expired' WHERE id=?`, r.ID)
 }
 
 func (e *engine) recordTool(ctx context.Context, pid string, args map[string]any) (any, error) {
@@ -520,6 +611,9 @@ func (e *engine) recordTool(ctx context.Context, pid string, args map[string]any
 		if rid == "" && str(args, "session_id") != "" {
 			if a := e.activeForSession(str(args, "session_id")); a != nil && a.rec.ProjectID == pid {
 				rid = a.rec.ID
+			} else {
+				// Already stopped: report the take that is being finished.
+				_ = e.db.QueryRow(`SELECT id FROM mobile_recordings WHERE project_id=? AND session_id=? AND status='processing' AND kind='capture' ORDER BY created_at DESC LIMIT 1`, pid, str(args, "session_id")).Scan(&rid)
 			}
 		}
 		if rid == "" {
@@ -536,6 +630,13 @@ func (e *engine) recordTool(ctx context.Context, pid string, args map[string]any
 	case "list":
 		list, err := e.listRecordings(pid, args)
 		return map[string]any{"recordings": list}, err
+	case "saved":
+		r, err := e.recording(pid, str(args, "recording_id"))
+		if err != nil {
+			return nil, err
+		}
+		_, err = e.db.Exec(`INSERT OR IGNORE INTO mobile_recording_saved(recording_id,saved_at) VALUES (?,?)`, r.ID, time.Now().Unix())
+		return map[string]any{"ok": err == nil}, err
 	case "delete":
 		if !boolean(args, "confirm") {
 			return nil, problem("invalid_argument", "delete requires confirm=true")

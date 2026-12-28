@@ -44,7 +44,11 @@
    the result's bounds field gives its new box (use it for later steps).
 6. `mobile_app` installs runner-local APK/IPA artifacts, launches/stops apps by
    package/bundle ID, and uninstalls only with confirm=true. Mobile does not build
-   or sign artifacts. Files must be in the runner's configured artifact directory.
+   or sign artifacts. Use the configured artifact directory for shared files.
+   For private APK or physical-device IPA files use upload_init(filename,
+   size_bytes,sha256), upload_part(artifact_id,offset,content_base64) in
+   chunks up to 512 KiB, upload_complete(artifact_id) and install(artifact_id)
+   in one session. Session close deletes uploads.
    install with source=store or beta drives the Play Store, App Store or
    TestFlight (app_id for Play, store_id for the App Store, app_name or store_id
    for TestFlight). It returns once Install/Update is tapped; poll
@@ -100,8 +104,11 @@
     accept it. Ready files carry file_url and, when Storage is bound, a Storage
     file id under /.mobile/.
 
-14. Shared phones: mobile_device(action=baseline_capture) records installed
-    apps, accounts (type and name), key settings, free storage and download /
+14. Shared phones: check mobile_device(action=capabilities) first. Only use
+    prepare or release with explicit operator authorization. See LIFECYCLE.md
+    before using managed cleanup. A failed operation or incomplete verification
+    prevents handover. mobile_device(action=baseline_capture) records installed
+    apps, account types, key settings, free storage and download /
     screenshot counts. verify_clean lists differences. clean with confirm=true
     uninstalls apps added since the baseline, clears the clipboard, deletes
     downloads and screenshots added since the baseline (older files stay),

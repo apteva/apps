@@ -21,3 +21,13 @@ func TestManifestDeclaresNoStorageMount(t *testing.T) {
 		t.Fatalf("runtime must be a source build without an image, got kind=%q", m.Runtime.Kind)
 	}
 }
+
+func TestMobileReleaseSourceMatchesVersion(t *testing.T) {
+	m, err := sdk.ParseManifest(manifestBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Runtime.Source == nil || m.Runtime.Source.Ref != "mobile/v"+m.Version {
+		t.Fatalf("Mobile %s must install from its matching release tag", m.Version)
+	}
+}

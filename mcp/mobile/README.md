@@ -12,12 +12,13 @@ through the normal app-to-app bridge when integrations are added separately.
 
 | Backend | Discovery | Screen/input | Structured interaction | Installation |
 |---|---|---|---|---|
-| Android ADB | Automatic, USB or already-paired Wi-Fi | Screenshot, tap, swipe, ASCII text, keys, Chrome URL opening | Native UI source only | APK |
+| Android ADB | Automatic, USB or already-paired Wi-Fi | Screenshot, tap, swipe, text, keys, Chrome URL opening | Native UI source only | APK |
 | Android Appium / UiAutomator2 | ADB discovery or configured inventory | Screenshot, touch actions, focused-field text, keys | Native elements, browser sessions, contexts | APK, Appium on the same runner |
 | iOS native (Xcode on the Mac running Mobile) | Automatic: USB or Wi-Fi paired iPhones/iPads via devicectl, and booted iOS Simulators | Screenshot, tap, swipe, long press, Unicode text, home/enter, Safari and deep links | Native UI source, tap by accessibility id or label | Device-signed IPA; `.app` bundles on Simulators |
 | iOS Appium / XCUITest | Configured inventory | Screenshot, touch actions, focused-field text, home, Safari URL opening | Native elements, Safari sessions, contexts | Device-signed IPA, Appium on the same Mac |
 
-ADB text is limited to printable ASCII excluding `%`; use Appium for Unicode.
+ADB types printable ASCII. Accents, `%` and other scripts are added to the end of
+the focused regular text field and checked; password fields refuse them.
 Structured mode starts Chrome/Safari. Screen mode starts a native automation
 session and can launch apps or open browser URLs. Use `mobile_action(context)`
 to list/switch Appium contexts for hybrid/native flows. Available operations
@@ -189,7 +190,9 @@ restart marks unfinished captures as failed.
 Stopping returns the finished recording with duration, resolution, frame rate,
 codecs, size and markers (read with ffprobe; without it the file is kept but
 unverified). `file_url` streams it with range support for playback and
-`&download=1` downloads it. Files stay on the runner for 7 days; when Storage
+`&download=1` downloads it. Files stay on the runner for
+7 days once Storage has them and 30 days otherwise (7 when less than 1 GB is
+free). Test-step screenshots stay 30 days. When Storage
 is installed and bound, Mobile also copies each finished recording to
 `/.mobile/recordings/` and each export to `/.mobile/exports/` (1 MiB parts,
 SHA-256 verified, retried with backoff, `mobile_record(action=upload)` to retry
@@ -353,7 +356,8 @@ ADB/Appium clients outside Mobile. Do not run other controllers concurrently.
 | `mobile_session` | open, list, get, renew, close, recover |
 | `mobile_observe` | Screenshot image content; optional UI source |
 | `mobile_action` | navigate, tap, swipe, text, key, tap_element, context |
-| `mobile_app` | install (artifact, store, beta), launch, stop, status, uninstall (confirm required) |
+| `mobile_device` | capabilities, prepare, release, baseline_capture, baseline_get, clean, verify_clean, wake, reboot |
+| `mobile_app` | upload_init, upload_part, upload_complete, upload_abort, install (artifact, store, beta), launch, stop, status, uninstall (confirm required) |
 | `mobile_stream` | Screenshot polling metadata |
 | `mobile_record` | start, stop, mark, get, list, delete, presets, upload |
 | `mobile_record_export` | Export a ready recording with a preset |
@@ -404,7 +408,31 @@ symlink escapes are rejected. Limit: 512 MiB. Android takes an APK, not an AAB;
 use [bundletool](https://developer.android.com/tools/bundletool) externally to
 prepare device APKs. iOS takes a device-compatible signed IPA, not a simulator
 `.app`. Mobile does not build, sign, re-sign or fetch arbitrary artifact URLs.
-Populate remote runner artifacts directly via your existing file-transfer tools.
+### Session-private uploads
+
+The same `mobile_app` calls work through the local app and an authenticated
+remote runner. Upgrade both ends to 0.17.0. Use the same exclusive session
+throughout. There are no shared filenames or download URLs for these uploads.
+
+1. Call `upload_init` with `session_id`, `filename`, `size_bytes` and the file's
+   hex `sha256`. Keep the returned `artifact_id`. Android accepts APKs and
+   physical iOS devices accept signed IPAs. The device validates signing.
+2. Call `upload_part` with `session_id`, `artifact_id`, byte `offset` starting at
+   zero and `content_base64`. Encode each part separately. Use at most 512 KiB
+   of source bytes per call. Choose smaller parts for slower links so each
+   request can arrive within the runner's 10-second read deadline. Retry the
+   same bytes at the same offset after a timeout. Use the returned offset for
+   the next part.
+3. Call `upload_complete` with both IDs. Mobile checks file size, digest and
+   archive layout before accepting an install. For `action=install`, pass
+   `session_id` and `artifact_id` in place of the shared `artifact` path.
+4. Call `upload_abort` with both IDs to discard an incomplete or completed
+   upload. The runner deletes the session directory on close, stop, expiry or
+   interrupted-session recovery. Cleanup failure keeps the lease reserved.
+
+Each session may reserve up to 16 files and 512 MiB total, including partial
+uploads. Do not put files intended for one session in the shared operator
+artifact directory.
 
 ### From the App Store, Play Store or TestFlight
 
@@ -498,6 +526,8 @@ refers to the phone itself.
 
 ## Shared phones: lock state, clean and stream owners
 
+See [Device lifecycle](LIFECYCLE.md) for capabilities, reboot and the optional managed Android preview. The following describes unmanaged devices.
+
 - Health and the baseline report the lock (`none`, `swipe`, `secure`).
   `mobile_device action=wake` wakes the phone and dismisses a lock screen
   without a PIN; it refuses (`device_locked`) on a PIN and never enters one.
@@ -506,7 +536,8 @@ refers to the phone itself.
   pairings, VPN state, users, app permissions and lock state.
   `clean(confirm=true)` undoes what it can and returns `not_undone` for the
   rest (a PIN, pairings, extra users); `clean` is true only when nothing is
-  left. List system apps whose data clean may clear in `clean_system_apps`.
+  left. List system apps whose data clean may clear in `clean_system_apps`. On a
+  shared phone, what other projects' baselines recorded is kept.
 - `mobile_stream owner=<subject_type>:<subject_id>` (or `operator:<id>`) binds
   a live-video link to one viewer; others are refused with close code 4003.
 
