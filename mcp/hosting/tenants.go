@@ -49,9 +49,31 @@ func eraseRefusedReason(m *Machine) string {
 	return ""
 }
 
+// planAdminSteps are the runs of a tenant with administrator rights. Its Mac
+// is never trusted to lock the customer out, and never erased by Hosting.
+// Other kinds use the normal plan.
+func planAdminSteps(kind string, t *Tenant) ([]string, error) {
+	switch kind {
+	case OpProvision:
+		return join([]string{"prepare_ssh", "preflight", "check_os", "check_secrets"}, accessGrantSteps(t), []string{"open_public_ssh"}), nil
+	case OpSuspend, OpRelease:
+		return []string{"close_public_ssh", "revoke_try"}, nil
+	case OpResume:
+		return join([]string{"preflight"}, accessGrantSteps(t), []string{"open_public_ssh"}), nil
+	case OpReinstall:
+		return nil, errors.New("reinstall is done by support on a Mac whose renter is an administrator")
+	}
+	return nil, nil
+}
+
 func planSteps(kind string, profile *Profile, product *Product, pool *Pool, m *Machine, t *Tenant) ([]string, error) {
 	if m.managed() || (pool != nil && pool.ManagedBy != "") {
 		return planDeviceSteps(kind)
+	}
+	if t.admin() {
+		if steps, err := planAdminSteps(kind, t); steps != nil || err != nil {
+			return steps, err
+		}
 	}
 	onDemand := profile.Backend == BackendMachineOnDemand
 	macPool := pool != nil && pool.Platform == "macos"
@@ -246,6 +268,8 @@ func (a *App) createTenant(ctx *sdk.AppCtx, args map[string]any) (*Tenant, error
 		return a.createContainerTenant(ctx, t, profile, product, req.RuntimeConfig)
 	case BackendMachinePool, BackendMachineOnDemand:
 		t.SSHUser = customerUser(t.ID)
+		access := profile.access()
+		t.CustomerRole, t.ScreenSharing = firstNonEmpty(access.CustomerRole, RoleStandard), access.ScreenSharing
 		t.Metadata = jsonRaw(meta)
 		return a.createMachineTenant(ctx, t, profile, product, req.ReservationID)
 	default:
@@ -318,6 +342,9 @@ func (a *App) createMachineTenant(ctx *sdk.AppCtx, t *Tenant, profile *Profile, 
 			return nil, err
 		}
 		t.Metadata = jsonRaw(mergeMaps(mapFromAny(t.Metadata), map[string]any{"platform": pool.Platform}))
+		if t.admin() && !pool.AdminAccess {
+			return nil, fmt.Errorf("pool %s does not allow administrator access", pool.Key)
+		}
 		if pool.ManagedBy != "" {
 			// A phone is reached through its managing app, not SSH.
 			t.SSHUser, t.AccessKeys = "", nil
@@ -354,12 +381,11 @@ func (a *App) createMachineTenant(ctx *sdk.AppCtx, t *Tenant, profile *Profile, 
 	if machine != nil {
 		// Hand-over happens in the same transaction as the tenant insert, so a
 		// machine can never be given out twice.
-		res, err := tx.Exec(`UPDATE hosting_machines SET state='preparing', state_reason='', tenant_id=?, updated_at=CURRENT_TIMESTAMP
-			WHERE id=? AND tenant_id IS NULL AND state IN ('available','reserved')`, t.ID, machine.ID)
+		ok, err := assignMachineTx(tx, t, machine.ID)
 		if err != nil {
 			return nil, err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		if !ok {
 			return nil, errors.New("machine was taken by another tenant; retry")
 		}
 	}
@@ -438,7 +464,7 @@ func claimMachineTx(tx *sql.Tx, profile *Profile, t *Tenant, reservationID strin
 	} else if r != nil && r.Status == "held" {
 		var ok int
 		err := tx.QueryRow(`SELECT 1 FROM hosting_machines m WHERE m.id=? AND m.state='reserved' AND m.online=1 AND m.validated=1 AND m.tenant_id IS NULL
-			AND `+endpointOK+`
+			AND `+sellableOK+`
 			AND EXISTS (SELECT 1 FROM hosting_pools p WHERE p.key=m.pool_key AND p.execution_enabled=1)`, r.MachineID).Scan(&ok)
 		if err == nil {
 			t.ReservationID = r.ID
@@ -574,17 +600,15 @@ func (a *App) assignWaitingTenant(ctx *sdk.AppCtx, tenantID string) (bool, error
 	if err != nil {
 		return false, err
 	}
+	if t.admin() && !pool.AdminAccess {
+		return false, fmt.Errorf("pool %s does not allow administrator access", pool.Key)
+	}
 	m, _, err := claimMachineTx(tx, profile, t, "", true)
 	if err != nil || m == nil {
 		return false, err
 	}
-	res, err := tx.Exec(`UPDATE hosting_machines SET state='preparing', state_reason='', tenant_id=?, updated_at=CURRENT_TIMESTAMP
-		WHERE id=? AND tenant_id IS NULL AND state IN ('available','reserved')`, t.ID, m.ID)
-	if err != nil {
+	if ok, err := assignMachineTx(tx, t, m.ID); err != nil || !ok {
 		return false, err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return false, nil
 	}
 	if _, err := tx.Exec(`UPDATE hosting_tenants SET machine_id=?, reservation_id=NULLIF(?, ''), status='provisioning', updated_at=CURRENT_TIMESTAMP WHERE id=?`, m.ID, t.ReservationID, t.ID); err != nil {
 		return false, err
@@ -722,6 +746,13 @@ func (a *App) enqueueTenantOp(ctx *sdk.AppCtx, t *Tenant, kind, transient, actor
 	_ = recordEvent(tx, t.ID, kind+".requested", firstNonEmpty(actorName, "tool"), map[string]any{"operation_id": op.ID})
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	if m != nil && t.admin() && (kind == OpSuspend || kind == OpRelease) {
+		// Cut the customer off now: the run may have to wait behind another
+		// one. The run closes it again, and retries when this fails.
+		if err := closePublicSSH(ctx, m); err != nil {
+			ctx.Logger().Warn("hosting public SSH not closed yet", "machine_id", m.ID, "tenant_id", t.ID, "err", err)
+		}
 	}
 	kickOperation(a, ctx, op.ID)
 	return op, nil
@@ -1140,6 +1171,9 @@ func (a *App) resolveStuckTenant(ctx *sdk.AppCtx, args map[string]any) (*Tenant,
 		}
 		if !m.Validated {
 			return nil, nil, fmt.Errorf("machine %d is not validated; erase is refused", m.ID)
+		}
+		if t.admin() || m.WipeRequired {
+			return nil, nil, errors.New("force_clean refused: " + wipeRequiredReason + "; use release first")
 		}
 		if reason := eraseRefusedReason(m); reason != "" {
 			return nil, nil, errors.New("force_clean refused: " + reason + "; use release, then clean the Mac by hand")

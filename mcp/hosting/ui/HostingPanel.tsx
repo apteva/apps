@@ -12,6 +12,7 @@ interface Access {
   ssh_command: string;
   granted: boolean;
   issue?: string;
+  password_set?: boolean;
 }
 
 interface Tenant {
@@ -31,6 +32,9 @@ interface Tenant {
   created_at: string;
   released_at?: string;
   due_at?: string;
+  customer_role?: string;
+  screen_sharing?: boolean;
+  reinstall_requested_at?: string;
 }
 
 interface OperationLog {
@@ -62,6 +66,7 @@ interface Pool {
   platform: string;
   managed_by?: string;
   execution_enabled: boolean;
+  admin_access?: boolean;
   counts: Record<string, number>;
 }
 
@@ -80,6 +85,9 @@ interface Machine {
   public_host: string;
   validated: boolean;
   tenant_id?: string;
+  public_ssh?: string;
+  wipe_required?: boolean;
+  management_lost_since?: string;
   for_sale: boolean;
   not_for_sale?: string;
   connect_mode?: string;
@@ -90,6 +98,13 @@ interface Machine {
   operation?: Operation;
   tenant?: Tenant;
 }
+
+const WIPE_CHECKS: [string, string][] = [
+  ["activation_lock_off", "Activation Lock is off"],
+  ["disk_erased_and_macos_reinstalled", "Disk erased and macOS reinstalled from outside the running system"],
+  ["disk_encryption_checked", "Disk encryption is set as this pool expects"],
+  ["management_password_replaced", "The management account has a new password"],
+];
 
 interface Availability {
   for_sale: boolean;
@@ -230,6 +245,42 @@ function Confirm({ title, expect, detail, onCancel, onConfirm }: {
   );
 }
 
+// WipeConfirm records that a Mac was fully wiped after an administrator.
+function WipeConfirm({ machine, onCancel, onConfirm }: {
+  machine: Machine;
+  onCancel: () => void;
+  onConfirm: (args: Record<string, unknown>) => void;
+}) {
+  const [form, setForm] = useState({ instance_id: "", actor: "", confirm: "" });
+  const [checks, setChecks] = useState<Record<string, boolean>>({});
+  const ready = !!form.instance_id && !!form.actor.trim() && form.confirm === String(machine.id) && WIPE_CHECKS.every(([k]) => checks[k]);
+  return (
+    <div className="fixed inset-0 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.45)", zIndex: 50 }}>
+      <div className="bg-bg border border-border rounded p-4 space-y-3" style={{ width: 420 }}>
+        <h3 className="text-sm font-semibold">Confirm full wipe of #{machine.id} {machine.name}</h3>
+        <p className="text-xs text-text-dim">Its last renter was an administrator. Remove old instance {machine.instance_id} from Instances, erase and reinstall the Mac, and add it to Instances again first.</p>
+        {WIPE_CHECKS.map(([key, text]) => (
+          <label key={key} className="flex items-center gap-2 text-xs">
+            <input type="checkbox" checked={!!checks[key]} onChange={(e) => setChecks((c) => ({ ...c, [key]: e.target.checked }))} />
+            {text}
+          </label>
+        ))}
+        <label className="block"><span className={label}>New instance id</span>
+          <input className={`${input} font-mono`} value={form.instance_id} onChange={(e) => setForm((f) => ({ ...f, instance_id: e.target.value.replace(/\D/g, "") }))} /></label>
+        <label className="block"><span className={label}>Checked by</span>
+          <input className={input} value={form.actor} onChange={(e) => setForm((f) => ({ ...f, actor: e.target.value }))} /></label>
+        <label className="block"><span className={label}>Type <span className="font-mono text-text">{machine.id}</span> to confirm</span>
+          <input className={`${input} font-mono`} value={form.confirm} onChange={(e) => setForm((f) => ({ ...f, confirm: e.target.value }))} /></label>
+        <div className="flex justify-end gap-2">
+          <button type="button" className={btn} onClick={onCancel}>Cancel</button>
+          <button type="button" className={btnDanger} disabled={!ready}
+            onClick={() => onConfirm({ instance_id: Number(form.instance_id), actor: form.actor.trim(), confirm: form.confirm, confirmations: checks })}>Confirm wipe</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function RunLog({ op }: { op: Operation }) {
   return (
     <div className="border border-border rounded p-2 space-y-1">
@@ -265,9 +316,10 @@ export default function HostingPanel(_props: NativePanelProps) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState<null | { title: string; expect: string; detail: string; run: () => Promise<void> }>(null);
+  const [wiping, setWiping] = useState<Machine | null>(null);
   const [createForm, setCreateForm] = useState({ external_ref: "", profile: "", owner_email: "", ssh_keys: "" });
   const [machineForm, setMachineForm] = useState({ pool_key: "", instance_id: "", device_ref: "", serial: "", management_user: "" });
-  const [poolForm, setPoolForm] = useState({ key: "", name: "", platform: "macos" });
+  const [poolForm, setPoolForm] = useState({ key: "", name: "", platform: "macos", admin_access: false });
 
   const selected = useMemo(() => tenants.find((t) => t.id === selectedId) || null, [tenants, selectedId]);
   const phonePool = !!pools.find((p) => p.key === (machineForm.pool_key || pools[0]?.key))?.managed_by;
@@ -463,6 +515,8 @@ export default function HostingPanel(_props: NativePanelProps) {
                     {selected.instance_id ? (<><dt className="text-text-dim">Instance</dt><dd>#{selected.instance_id}</dd></>) : null}
                     {selected.device && (<><dt className="text-text-dim">Phone</dt><dd className="font-mono break-all">{selected.device.device_ref} · {selected.device.online ? "online" : "offline"}{selected.device.session_held ? " · session held" : " · no session"}</dd></>)}
                     {selected.access && (<><dt className="text-text-dim">SSH</dt><dd className="font-mono break-all">{selected.access.issue ? <span className="text-red">{selected.access.issue}</span> : selected.access.granted ? selected.access.ssh_command : "access removed"}</dd></>)}
+                    {(selected.customer_role === "admin" || selected.screen_sharing) && (<><dt className="text-text-dim">Rights</dt><dd>{[selected.customer_role === "admin" ? "administrator" : "standard", selected.screen_sharing ? "Screen Sharing" : "", selected.access?.password_set ? "password set through Hosting" : "no password set through Hosting"].filter(Boolean).join(" · ")}</dd></>)}
+                    {selected.reinstall_requested_at && (<><dt className="text-text-dim">Reinstall</dt><dd className="text-warn">requested {fmtDate(selected.reinstall_requested_at)}: release this tenant and create a new one</dd></>)}
                     <dt className="text-text-dim">Created</dt><dd>{fmtDate(selected.created_at)}</dd>
                     {selected.released_at && (<><dt className="text-text-dim">Released</dt><dd>{fmtDate(selected.released_at)}</dd></>)}
                   </dl>
@@ -483,14 +537,14 @@ export default function HostingPanel(_props: NativePanelProps) {
                           onClick={() => ask("Swap phone", selected.slug, "Moves the tenant to a free phone in the same pool. The customer gets a new session; the old phone is quarantined for cleaning.",
                             () => tenantAction(selected, "hosting_tenant_swap", "Swap started", { confirm: selected.id, reason: "swapped from panel" }))}>Swap phone</button>
                       )}
-                      {selected.backend === "machine_pool" && selected.status === "active" && !selected.device && (
+                      {selected.backend === "machine_pool" && selected.status === "active" && !selected.device && selected.customer_role !== "admin" && (
                         <button type="button" className={btnDanger} disabled={!!busy}
                           onClick={() => ask("Reinstall machine", selected.slug, "Erases the machine and reinstalls macOS for the same tenant. The customer's data is lost.",
                             () => tenantAction(selected, "hosting_tenant_reinstall", "Reinstall started", { confirm: selected.id }))}>Reinstall</button>
                       )}
                       <button type="button" className={btnDanger} disabled={!!busy}
                         onClick={() => ask("Release tenant", selected.slug,
-                          selected.backend === "container" ? "Destroys the container and its hostname." : selected.device ? "Stops the customer's session and cleans the phone back to its baseline." : "Removes access and wipes or destroys the machine.",
+                          selected.backend === "container" ? "Destroys the container and its hostname." : selected.device ? "Stops the customer's session and cleans the phone back to its baseline." : selected.customer_role === "admin" ? "Closes the customer's connection. The Mac stays off sale until you erase it and confirm the wipe." : "Removes access and wipes or destroys the machine.",
                           () => tenantAction(selected, "hosting_tenant_release", "Release started", { confirm: selected.id }))}>Release</button>
                     </div>
                   )}
@@ -498,7 +552,7 @@ export default function HostingPanel(_props: NativePanelProps) {
                     <div className="border border-border rounded p-3 space-y-2">
                       <p className="text-xs text-text-dim">This tenant was left by a failed run or a quarantined machine. Check the machine and the log, then settle it.</p>
                       <div className="flex flex-wrap gap-2">
-                        {(["resume", "release", "force_clean"] as const).map((action) => (
+                        {(["resume", "release", "force_clean"] as const).filter((x) => x !== "force_clean" || selected.customer_role !== "admin").map((action) => (
                           <button key={action} type="button" className={action === "resume" ? btn : btnDanger} disabled={!!busy}
                             onClick={() => ask(`Resolve: ${action.replace("_", " ")}`, selected.slug,
                               action === "resume" ? "Restores the customer's access and runs the tenant again."
@@ -532,7 +586,7 @@ export default function HostingPanel(_props: NativePanelProps) {
                   <div key={p.key} className="border border-border rounded p-3 space-y-2 bg-bg-card">
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-medium">{p.name || p.key}</span>
-                      <span className="text-xs text-text-dim">{p.managed_by ? `${p.platform} phones via ${p.managed_by}` : p.platform}</span>
+                      <span className="text-xs text-text-dim">{p.managed_by ? `${p.platform} phones via ${p.managed_by}` : p.platform}{p.admin_access ? " · administrators allowed" : ""}</span>
                       <span className="ml-auto">
                         <Badge value={p.execution_enabled ? "active" : "maintenance"} />
                       </span>
@@ -556,8 +610,18 @@ export default function HostingPanel(_props: NativePanelProps) {
                     <option value="macos">macOS</option><option value="linux">Linux</option><option value="android">Android phones (Mobile)</option>
                   </select>
                 </label>
+                {poolForm.platform === "macos" && (
+                  <label className="flex items-center gap-2 text-xs text-text-dim">
+                    <input type="checkbox" checked={poolForm.admin_access} onChange={(e) => setPoolForm((f) => ({ ...f, admin_access: e.target.checked }))} />
+                    Allow administrators
+                  </label>
+                )}
                 <button type="button" className={btn} disabled={!poolForm.key || !!busy}
-                  onClick={() => act("pool", () => callTool("hosting_pool_upsert", { ...poolForm, managed_by: poolForm.platform === "android" ? "mobile" : "" }), "Pool saved")}>Save pool</button>
+                  onClick={() => act("pool", () => callTool("hosting_pool_upsert", {
+                    key: poolForm.key, name: poolForm.name, platform: poolForm.platform, managed_by: poolForm.platform === "android" ? "mobile" : "",
+                    // Unticked leaves an existing pool as it is; hosting_pool_upsert switches it off.
+                    ...(poolForm.platform === "macos" && poolForm.admin_access ? { admin_access: true } : {}),
+                  }), "Pool saved")}>Save pool</button>
               </div>
             </section>
 
@@ -614,6 +678,9 @@ export default function HostingPanel(_props: NativePanelProps) {
                         </td>
                         <td className="py-2 pr-2">
                           <Badge value={m.state} />
+                          {m.wipe_required && !m.tenant_id && <div className="text-red mt-1">Full wipe required</div>}
+                          {m.public_ssh === "paused" && <div className="text-text-dim mt-1">Public SSH paused</div>}
+                          {m.management_lost_since && <div className="text-red mt-1">Management access lost {fmtDate(m.management_lost_since)}</div>}
                           {m.state_reason && <div className="text-text-dim break-all mt-1">{m.state_reason}</div>}
                           {!m.for_sale && m.not_for_sale && m.not_for_sale !== "assigned" && m.not_for_sale !== m.state && (
                             <div className="text-warn break-all mt-1" title={m.endpoint_issue || ""}>Not for sale: {m.not_for_sale}</div>
@@ -623,7 +690,10 @@ export default function HostingPanel(_props: NativePanelProps) {
                         <td className="py-2 pr-2">{m.operation ? <span>{m.operation.kind} <Badge value={m.operation.status} /></span> : ""}</td>
                         <td className="py-2">
                           <div className="flex flex-wrap gap-1">
-                            {!m.tenant_id && (
+                            {!m.tenant_id && m.wipe_required && (
+                              <button type="button" className={btnDanger} disabled={!!busy} onClick={() => setWiping(m)}>Confirm wipe</button>
+                            )}
+                            {!m.tenant_id && !m.wipe_required && (
                               <button type="button" className={btn} disabled={!!busy} onClick={() => machineAction(m, "hosting_machine_inspect", {}, "Inspect started")}>Inspect</button>
                             )}
                             {!m.validated && (
@@ -640,12 +710,12 @@ export default function HostingPanel(_props: NativePanelProps) {
                             {m.state !== "quarantined" && (
                               <button type="button" className={btnDanger} disabled={!!busy} onClick={() => machineAction(m, "hosting_machine_quarantine", { reason: "quarantined from panel" }, "Quarantined")}>Quarantine</button>
                             )}
-                            {!m.tenant_id && m.validated && (
+                            {!m.tenant_id && !m.wipe_required && m.validated && (
                               <button type="button" className={btnDanger} disabled={!!busy}
                                 onClick={() => ask("Clean machine", String(m.id), m.device_ref ? "Stops any Hosting session, cleans the phone back to its baseline, verifies it and puts it back on sale." : "Erases the machine, verifies it is clean and puts it back on sale.",
                                   () => machineAction(m, "hosting_machine_clean", { confirm: String(m.id) }, "Clean started"))}>Clean</button>
                             )}
-                            {!m.tenant_id && (
+                            {!m.tenant_id && !m.wipe_required && (
                               <button type="button" className={btnDanger} disabled={!!busy}
                                 onClick={() => ask("Remove machine", String(m.id), "Removes the machine from its pool. The Instances host is not touched.",
                                   () => machineAction(m, "hosting_machine_remove", { confirm: String(m.id) }, "Machine removed"))}>Remove</button>
@@ -698,6 +768,8 @@ export default function HostingPanel(_props: NativePanelProps) {
                       <td className="py-2 pr-2">{p.product_key}</td>
                       <td className="py-2 pr-2">
                         {size}
+                        {(p.settings as Record<string, unknown> | null)?.customer_role === "admin" && <div className="text-text-dim">Customer is administrator</div>}
+                        {(p.settings as Record<string, unknown> | null)?.screen_sharing === true && <div className="text-text-dim">Screen Sharing</div>}
                         {p.backend === "machine_pool" && (p.settings as Record<string, unknown> | null)?.require_unlocked_handover === false && <div className="text-text-dim">Handover lock check off</div>}
                         {p.backend === "machine_pool" && Array.isArray((p.settings as Record<string, unknown> | null)?.clear_system_apps) && <div className="text-text-dim">Clears {((p.settings as Record<string, unknown>).clear_system_apps as unknown[]).length} system app(s)</div>}
                       </td>
@@ -720,6 +792,10 @@ export default function HostingPanel(_props: NativePanelProps) {
         )}
       </div>
 
+      {wiping && (
+        <WipeConfirm machine={wiping} onCancel={() => setWiping(null)}
+          onConfirm={(args) => { const m = wiping; setWiping(null); machineAction(m, "hosting_machine_wipe_confirm", args, "Wipe confirmed; run inspect"); }} />
+      )}
       {confirm && (
         <Confirm title={confirm.title} expect={confirm.expect} detail={confirm.detail}
           onCancel={() => setConfirm(null)}

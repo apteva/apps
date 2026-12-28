@@ -28,6 +28,8 @@ type stepEnv struct {
 	mgmt      string
 	customer  string
 	projectID string
+	// stdin is given to commands on standard input. Only a password uses it.
+	stdin string
 }
 
 func (a *App) loadStepEnv(ctx *sdk.AppCtx, op *Operation) (*stepEnv, error) {
@@ -55,7 +57,9 @@ func (a *App) loadStepEnv(ctx *sdk.AppCtx, op *Operation) (*stepEnv, error) {
 		if env.machine, err = requireMachine(db, op.MachineID); err != nil {
 			return nil, err
 		}
-		if env.machine.State == MachineQuarantined && op.Kind != OpInspect && op.Kind != OpClean && op.Kind != OpDeviceStop {
+		// Cutting an administrator off must work on a quarantined Mac too.
+		endsAdminAccess := env.tenant.admin() && (op.Kind == OpSuspend || op.Kind == OpRelease)
+		if env.machine.State == MachineQuarantined && op.Kind != OpInspect && op.Kind != OpClean && op.Kind != OpDeviceStop && !endsAdminAccess {
 			return nil, errors.New("machine was quarantined by an operator")
 		}
 		if env.pool, err = requirePool(db, env.machine.PoolKey); err != nil {
@@ -88,7 +92,7 @@ func (a *App) runStep(ctx *sdk.AppCtx, op *Operation, step string) error {
 	if err != nil {
 		return err
 	}
-	if env.pool != nil && !env.pool.ExecutionEnabled && step != "create_instance" {
+	if env.pool != nil && !env.pool.ExecutionEnabled && step != "create_instance" && step != "close_public_ssh" && step != "revoke_try" {
 		return pending("execution is switched off for pool " + env.pool.Key)
 	}
 	switch step {
@@ -98,8 +102,18 @@ func (a *App) runStep(ctx *sdk.AppCtx, op *Operation, step string) error {
 		return a.stepWaitReady(ctx, env)
 	case "destroy_instance":
 		return a.stepDestroyInstance(ctx, env)
-	case "prepare_ssh", "preflight", "grant", "verify_access", "revoke", "verify_revoked", "check_clean":
+	case "prepare_ssh", "preflight", "grant", "verify_access", "revoke", "verify_revoked", "check_clean", "check_secrets":
 		return a.runAccessStep(ctx, env, step)
+	case "close_public_ssh":
+		return a.stepClosePublicSSH(ctx, env)
+	case "open_public_ssh":
+		return a.stepOpenPublicSSH(ctx, env)
+	case "revoke_try":
+		return a.stepRevokeTry(ctx, env)
+	case "set_password":
+		// Only toolTenantPasswordSet has the password. Here the process that
+		// had it is gone.
+		return errPasswordAgain
 	case "check_os":
 		return a.stepCheckOS(ctx, env)
 	case "revoke_quiet":
@@ -143,6 +157,7 @@ type instanceInfo struct {
 	SSHPort     int    `json:"ssh_port"`
 	DeletableAt string `json:"deletable_at"`
 	Error       string `json:"error"`
+	CreatedAt   string `json:"created_at,omitempty"`
 	// Connected is reported by Instances versions that track whether the
 	// host's agent is connected (a switched-off Mac stays "ready").
 	Connected  *bool  `json:"connected,omitempty"`
@@ -156,11 +171,25 @@ type instanceInfo struct {
 
 type publicSSHInfo struct {
 	Enabled        bool     `json:"enabled"`
+	Paused         bool     `json:"paused,omitempty"` // Instances 0.24+; enabled stays true
 	Host           string   `json:"host"`
 	Port           int      `json:"port"`
 	AllowedCIDRs   []string `json:"allowed_cidrs,omitempty"`
 	MaxConnections int      `json:"max_connections,omitempty"`
 	Error          string   `json:"error,omitempty"`
+}
+
+// publicSSHState is what Hosting stores about public SSH.
+func (i *instanceInfo) publicSSHState() string {
+	switch {
+	case i.PublicSSH == nil:
+		return ""
+	case !i.PublicSSH.Enabled:
+		return PublicSSHOff
+	case i.PublicSSH.Paused:
+		return PublicSSHPaused
+	}
+	return PublicSSHOpen
 }
 
 // customerEndpoint is where a customer's SSH client reaches the machine.
@@ -240,9 +269,11 @@ func runCommand(ctx *sdk.AppCtx, env *stepEnv, cmd string, timeoutS int) (*comma
 		return nil, errors.New("no machine to run on")
 	}
 	var out commandResult
-	if err := ctx.PlatformAPI().CallAppResult("instances", "instance_run_command", withProject(env.projectID, map[string]any{
-		"id": env.instance, "cmd": cmd, "timeout_s": timeoutS,
-	}), &out); err != nil {
+	input := map[string]any{"id": env.instance, "cmd": cmd, "timeout_s": timeoutS}
+	if env.stdin != "" {
+		input["stdin"] = env.stdin
+	}
+	if err := ctx.PlatformAPI().CallAppResult("instances", "instance_run_command", withProject(env.projectID, input), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -305,6 +336,9 @@ func (a *App) runAccessStep(ctx *sdk.AppCtx, env *stepEnv, step string) error {
 		scriptStep = "prepare"
 	}
 	args := strings.Join([]string{shQuote(scriptStep), shQuote(env.customer), shQuote(env.op.ID), shQuote(env.serial), shQuote(keys), shQuote(env.mgmt)}, " ")
+	if access := env.tenant.accessArg(); access != "" && env.platform == "macos" {
+		args += " " + shQuote(access)
+	}
 	cmd := asRoot(fmt.Sprintf(`set -eu; test ! -L %[1]s; install -d -m 700 %[1]s; cp %[2]s %[3]s; rm -f %[2]s; chmod 600 %[3]s; test "$(%[4]s)" = %[5]s; /bin/sh %[3]s %[6]s`,
 		dir, shQuote(tmp), pinned, shaCommand(env.platform, pinned), sha256Hex(script), args))
 	res, err := runCommand(ctx, env, cmd, 60)
@@ -312,6 +346,10 @@ func (a *App) runAccessStep(ctx *sdk.AppCtx, env *stepEnv, step string) error {
 		return err
 	}
 	if res.ExitCode != 0 || !strings.Contains(res.Output, marker(env.op.ID, scriptStep)) {
+		if env.stdin != "" {
+			// Output of a command that was given a password is never passed on.
+			return fmt.Errorf("%s: %s (exit %d)", step, accessExitReason(res.ExitCode), res.ExitCode)
+		}
 		return fmt.Errorf("%s: %s (exit %d): %s", step, accessExitReason(res.ExitCode), res.ExitCode, tail(firstNonEmpty(res.Output, res.Error), 300))
 	}
 	return nil
@@ -341,6 +379,14 @@ func accessExitReason(code int) string {
 		32:  "the customer SSH key file is missing or has the wrong owner or mode",
 		33:  "customer processes are still running",
 		34:  "a customer account is still on the machine",
+		35:  "no password reached the machine (needs Instances 0.24.0 or later)",
+		36:  "the customer is not an administrator on the machine",
+		37:  "the customer is not allowed to use Screen Sharing",
+		38:  "Screen Sharing is not running; turn it on once in System Settings > General > Sharing while preparing the Mac",
+		39:  "macOS refused the password; it may break a password rule on this Mac",
+		40:  "the password could not be set or checked",
+		41:  "a Hosting reset helper is still on the machine (/usr/local/libexec/apteva-hosting); remove it before renting the Mac to an administrator",
+		42:  "recovery settings or a password file are still in /var/root/.apteva-hosting; remove them before renting the Mac to an administrator",
 		255: "sshd rejected the SSH configuration",
 	}[code]; ok {
 		return r

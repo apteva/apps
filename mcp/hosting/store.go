@@ -292,24 +292,27 @@ type Pool struct {
 	Platform string `json:"platform"`
 	// ManagedBy names the app that drives the pool's machines ("mobile" for
 	// phones); empty for Instances hosts.
-	ManagedBy        string          `json:"managed_by,omitempty"`
-	ScriptSet        string          `json:"-"` // always the platform; scripts are picked by platform
-	ExecutionEnabled bool            `json:"execution_enabled"`
-	Metadata         json.RawMessage `json:"metadata"`
-	CreatedAt        string          `json:"created_at"`
-	UpdatedAt        string          `json:"updated_at"`
+	ManagedBy        string `json:"managed_by,omitempty"`
+	ScriptSet        string `json:"-"` // always the platform; scripts are picked by platform
+	ExecutionEnabled bool   `json:"execution_enabled"`
+	// AdminAccess allows profiles with customer_role admin on this pool.
+	AdminAccess bool            `json:"admin_access"`
+	Metadata    json.RawMessage `json:"metadata"`
+	CreatedAt   string          `json:"created_at"`
+	UpdatedAt   string          `json:"updated_at"`
 }
 
-const poolSelect = `SELECT key, name, platform, managed_by, script_set, execution_enabled, metadata_json, created_at, updated_at FROM hosting_pools`
+const poolSelect = `SELECT key, name, platform, managed_by, script_set, execution_enabled, admin_access, metadata_json, created_at, updated_at FROM hosting_pools`
 
 func scanPool(row rowScanner) (*Pool, error) {
 	var p Pool
-	var enabled int
+	var enabled, admin int
 	var meta string
-	if err := row.Scan(&p.Key, &p.Name, &p.Platform, &p.ManagedBy, &p.ScriptSet, &enabled, &meta, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	if err := row.Scan(&p.Key, &p.Name, &p.Platform, &p.ManagedBy, &p.ScriptSet, &enabled, &admin, &meta, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	p.ExecutionEnabled = enabled != 0
+	p.AdminAccess = admin != 0
 	p.Metadata = json.RawMessage(meta)
 	return &p, nil
 }
@@ -381,26 +384,46 @@ type Machine struct {
 	ScriptHashes       map[string]string `json:"script_hashes"`
 	Validated          bool              `json:"validated"`
 	TenantID           string            `json:"tenant_id,omitempty"`
-	Metadata           json.RawMessage   `json:"metadata"`
-	CreatedAt          string            `json:"created_at"`
-	UpdatedAt          string            `json:"updated_at"`
+	// PublicSSH is Instances' public SSH as last seen: open, paused or off.
+	PublicSSH string `json:"public_ssh,omitempty"`
+	// WipeRequired: a renter had administrator rights. The machine cannot be
+	// sold until an operator confirms a full wipe.
+	WipeRequired bool            `json:"wipe_required,omitempty"`
+	WipeTenantID string          `json:"wipe_tenant_id,omitempty"`
+	WipeAfter    string          `json:"wipe_after,omitempty"`
+	WipeLog      json.RawMessage `json:"wipe_log,omitempty"`
+	// OfflineSince is set while a rented machine is offline.
+	OfflineSince string `json:"offline_since,omitempty"`
+	// ManagementLostSince is set once Hosting's own login is reported lost.
+	ManagementLostSince string          `json:"management_lost_since,omitempty"`
+	Metadata            json.RawMessage `json:"metadata"`
+	CreatedAt           string          `json:"created_at"`
+	UpdatedAt           string          `json:"updated_at"`
 }
 
 const machineSelect = `SELECT id, pool_key, COALESCE(instance_id,0), device_ref, device_session, device_session_owner,
 	COALESCE((SELECT p.managed_by FROM hosting_pools p WHERE p.key=hosting_machines.pool_key),''), name, state, state_reason, online, COALESCE(last_seen_at,''), public_host, public_port,
-	connect_mode, endpoint_source, endpoint_issue, serial, expected_os, management_user, script_hashes_json, validated, COALESCE(tenant_id,''), metadata_json, created_at, updated_at FROM hosting_machines`
+	connect_mode, endpoint_source, endpoint_issue, serial, expected_os, management_user, script_hashes_json, validated, COALESCE(tenant_id,''),
+	public_ssh, wipe_required, wipe_tenant_id, wipe_after, wipe_log_json, offline_since, CASE WHEN mgmt_alerted=1 THEN mgmt_since ELSE '' END,
+	metadata_json, created_at, updated_at FROM hosting_machines`
 
 func scanMachine(row rowScanner) (*Machine, error) {
 	var m Machine
-	var online, validated int
-	var hashes, meta string
+	var online, validated, wipe int
+	var hashes, meta, wipeLog string
 	if err := row.Scan(&m.ID, &m.PoolKey, &m.InstanceID, &m.DeviceRef, &m.DeviceSession, &m.DeviceSessionOwner, &m.ManagedBy, &m.Name, &m.State, &m.StateReason, &online, &m.LastSeenAt, &m.PublicHost, &m.PublicPort,
-		&m.ConnectMode, &m.EndpointSource, &m.EndpointIssue, &m.Serial, &m.ExpectedOS, &m.ManagementUser, &hashes, &validated, &m.TenantID, &meta, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		&m.ConnectMode, &m.EndpointSource, &m.EndpointIssue, &m.Serial, &m.ExpectedOS, &m.ManagementUser, &hashes, &validated, &m.TenantID,
+		&m.PublicSSH, &wipe, &m.WipeTenantID, &m.WipeAfter, &wipeLog, &m.OfflineSince, &m.ManagementLostSince, &meta, &m.CreatedAt, &m.UpdatedAt); err != nil {
 		return nil, err
 	}
 	m.Online = online != 0
 	m.SessionHeld = m.DeviceSession != ""
 	m.Validated = validated != 0
+	m.WipeRequired = wipe != 0
+	m.WipeAfter, m.OfflineSince, m.ManagementLostSince = isoTime(m.WipeAfter), isoTime(m.OfflineSince), isoTime(m.ManagementLostSince)
+	if wipeLog != "" && wipeLog != "[]" {
+		m.WipeLog = json.RawMessage(wipeLog)
+	}
 	m.ScriptHashes = map[string]string{}
 	_ = json.Unmarshal([]byte(hashes), &m.ScriptHashes)
 	m.Metadata = json.RawMessage(meta)
@@ -456,19 +479,27 @@ func dbMachineList(db *sql.DB, poolKey, state string) ([]*Machine, error) {
 	return out, rows.Err()
 }
 
+// dbMachineSetState never makes a machine available while it waits for a full
+// wipe, whatever run or tool asks for it.
 func dbMachineSetState(db querier, id int64, state, reason string) error {
-	_, err := db.Exec(`UPDATE hosting_machines SET state=?, state_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, state, reason, id)
+	_, err := db.Exec(`UPDATE hosting_machines SET
+		state=CASE WHEN ?='available' AND wipe_required=1 THEN 'quarantined' ELSE ? END,
+		state_reason=CASE WHEN ?='available' AND wipe_required=1 THEN ? ELSE ? END, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+		state, state, state, wipeRequiredReason, reason, id)
 	return err
 }
 
-// endpointOK: customers can reach the machine. An app-managed device is
-// reached through its managing app, so it has no SSH endpoint.
-const endpointOK = `(m.device_ref != '' OR (m.public_host != '' AND m.endpoint_issue = ''))`
+// sellableOK holds for every machine given to a new tenant, held for one or
+// not: customers can reach it (an app-managed device is reached through its
+// managing app, so it has no SSH endpoint; paused public SSH keeps its address
+// but lets nobody in), and it is not waiting for a full wipe.
+const sellableOK = `(m.device_ref != '' OR (m.public_host != '' AND m.endpoint_issue = ''))
+	AND m.public_ssh != 'paused' AND m.wipe_required = 0`
 
 // forSaleCondition is the SQL predicate for a machine Hosting may hand to a
 // new tenant: available, online, validated, in a pool with execution on.
 const forSaleCondition = `m.state='available' AND m.online=1 AND m.validated=1 AND m.tenant_id IS NULL
-	AND ` + endpointOK + `
+	AND ` + sellableOK + `
 	AND EXISTS (SELECT 1 FROM hosting_pools p WHERE p.key=m.pool_key AND p.execution_enabled=1)`
 
 func (m *Machine) managed() bool { return m != nil && m.DeviceRef != "" }
@@ -498,8 +529,16 @@ type Tenant struct {
 	Access           *TenantAccess   `json:"access,omitempty"`
 	// Device is set for a tenant on an app-managed pool (a phone): the
 	// customer uses the managing app with this session.
-	Device     *TenantDevice `json:"device,omitempty"`
-	ReleasedAt string        `json:"released_at,omitempty"`
+	Device *TenantDevice `json:"device,omitempty"`
+	// CustomerRole (standard or admin) and ScreenSharing are copied from the
+	// profile when the tenant is created.
+	CustomerRole  string `json:"customer_role,omitempty"`
+	ScreenSharing bool   `json:"screen_sharing,omitempty"`
+	PasswordSet   bool   `json:"-"`
+	// ReinstallRequestedAt is set while support still has to reinstall a
+	// machine whose renter is an administrator.
+	ReinstallRequestedAt string `json:"reinstall_requested_at,omitempty"`
+	ReleasedAt           string `json:"released_at,omitempty"`
 	// DueAt is when a tenant that had to wait was promised its machine
 	// (order time + the profile's presale_ready_minutes, or days), in ISO
 	// 8601 UTC.
@@ -538,6 +577,16 @@ type TenantAccess struct {
 	Command string `json:"ssh_command"`
 	Issue   string `json:"issue,omitempty"` // why customers cannot reach the machine
 	Granted bool   `json:"granted"`
+	// Admin: the account may use sudo. ScreenSharing: the desktop is reachable
+	// through the SSH connection with ScreenSharingCommand, then
+	// ScreenSharingURL; port 5900 is never public.
+	Admin                bool   `json:"admin,omitempty"`
+	ScreenSharing        bool   `json:"screen_sharing,omitempty"`
+	ScreenSharingCommand string `json:"screen_sharing_command,omitempty"`
+	ScreenSharingURL     string `json:"screen_sharing_url,omitempty"`
+	// PasswordSet: a password was set through Hosting. The customer may have
+	// changed it on the machine since; Hosting never keeps the password.
+	PasswordSet bool `json:"password_set,omitempty"`
 }
 
 const tenantSelect = `SELECT id, external_ref, profile_key, backend, workload_id, COALESCE(machine_id,0), COALESCE(instance_id,0), COALESCE(reservation_id,''),
@@ -547,20 +596,28 @@ const tenantSelect = `SELECT id, external_ref, profile_key, backend, workload_id
 	COALESCE((SELECT hm.public_port FROM hosting_machines hm WHERE hm.id = hosting_tenants.machine_id), 0),
 	COALESCE((SELECT hm.endpoint_issue FROM hosting_machines hm WHERE hm.id = hosting_tenants.machine_id), ''),
 	COALESCE((SELECT hm.device_ref || char(9) || hm.device_session || char(9) || hm.online || char(9) || p.managed_by || char(9) || hm.device_session_owner
-	  FROM hosting_machines hm JOIN hosting_pools p ON p.key = hm.pool_key WHERE hm.id = hosting_tenants.machine_id AND hm.device_ref != ''), '')
+	  FROM hosting_machines hm JOIN hosting_pools p ON p.key = hm.pool_key WHERE hm.id = hosting_tenants.machine_id AND hm.device_ref != ''), ''),
+	customer_role, screen_sharing, password_set, reinstall_requested_at,
+	COALESCE((SELECT hm.public_ssh FROM hosting_machines hm WHERE hm.id = hosting_tenants.machine_id), '')
 	FROM hosting_tenants`
 
 func scanTenant(row rowScanner) (*Tenant, error) {
 	var t Tenant
-	var keys, meta, machineHost, machineIssue, device string
-	var machinePort int
+	var keys, meta, machineHost, machineIssue, device, publicSSH string
+	var machinePort, screen, passwordSet int
 	if err := row.Scan(&t.ID, &t.ExternalRef, &t.ProfileKey, &t.Backend, &t.WorkloadID, &t.MachineID, &t.InstanceID, &t.ReservationID,
 		&t.Slug, &t.DefaultHostname, &t.OwnerEmail, &t.SSHUser, &keys, &t.Status, &t.AptevaVersion, &t.Image, &t.LastHealthStatus, &t.LastError,
-		&meta, &t.ReleasedAt, &t.CreatedAt, &t.UpdatedAt, &t.DueAt, &machineHost, &machinePort, &machineIssue, &device); err != nil {
+		&meta, &t.ReleasedAt, &t.CreatedAt, &t.UpdatedAt, &t.DueAt, &machineHost, &machinePort, &machineIssue, &device,
+		&t.CustomerRole, &screen, &passwordSet, &t.ReinstallRequestedAt, &publicSSH); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(keys), &t.AccessKeys)
 	t.DueAt = isoTime(t.DueAt)
+	t.ReinstallRequestedAt = isoTime(t.ReinstallRequestedAt)
+	t.ScreenSharing, t.PasswordSet = screen != 0, passwordSet != 0
+	if t.CustomerRole == RoleStandard {
+		t.CustomerRole = "" // the default stays out of replies
+	}
 	t.Metadata = json.RawMessage(meta)
 	md := mapFromAny(t.Metadata)
 	// A pool tenant's endpoint is read from its machine, so a moved tunnel
@@ -569,6 +626,9 @@ func scanTenant(row rowScanner) (*Tenant, error) {
 	host, port, issue := strArg(md, "access_host"), intArg(md, "access_port", 22), ""
 	if t.MachineID > 0 {
 		host, port, issue = machineHost, machinePort, machineIssue
+		if issue == "" && publicSSH == PublicSSHPaused && t.Status == TenantActive {
+			issue = "public SSH is paused for this machine"
+		}
 	}
 	if parts := strings.Split(device, "\t"); len(parts) == 5 {
 		t.Device = &TenantDevice{DeviceRef: parts[0], Online: parts[2] == "1", ManagedBy: parts[3]}
@@ -577,9 +637,14 @@ func scanTenant(row rowScanner) (*Tenant, error) {
 		}
 	}
 	if t.SSHUser != "" && (host != "" || issue != "") {
-		t.Access = &TenantAccess{Host: host, Port: port, User: t.SSHUser, Issue: issue, Granted: boolFromAny(md["access_granted"], false)}
+		t.Access = &TenantAccess{Host: host, Port: port, User: t.SSHUser, Issue: issue, Granted: boolFromAny(md["access_granted"], false),
+			Admin: t.admin(), ScreenSharing: t.ScreenSharing, PasswordSet: t.PasswordSet}
 		if host != "" {
 			t.Access.Command = fmt.Sprintf("ssh %s@%s -p %d", t.SSHUser, host, port)
+			if t.ScreenSharing {
+				t.Access.ScreenSharingCommand = fmt.Sprintf("ssh -L 5901:localhost:5900 %s@%s -p %d", t.SSHUser, host, port)
+				t.Access.ScreenSharingURL = "vnc://localhost:5901"
+			}
 		}
 	}
 	return &t, nil
@@ -666,10 +731,11 @@ func dbTenantInsert(db querier, t *Tenant) error {
 	}
 	_, err := db.Exec(`INSERT INTO hosting_tenants
 		(id, external_ref, profile_key, backend, workload_id, machine_id, instance_id, reservation_id, slug, default_hostname, owner_email,
-		 ssh_user, access_keys_json, status, apteva_version, image, metadata_json, due_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))`,
+		 ssh_user, access_keys_json, status, apteva_version, image, metadata_json, due_at, customer_role, screen_sharing)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
 		t.ID, t.ExternalRef, t.ProfileKey, t.Backend, t.WorkloadID, nullInt(t.MachineID), nullInt(t.InstanceID), nullStr(t.ReservationID),
-		t.Slug, host, t.OwnerEmail, t.SSHUser, jsonOrEmpty(t.AccessKeys, "[]"), t.Status, t.AptevaVersion, t.Image, stringOrJSON(t.Metadata, "{}"), t.DueAt)
+		t.Slug, host, t.OwnerEmail, t.SSHUser, jsonOrEmpty(t.AccessKeys, "[]"), t.Status, t.AptevaVersion, t.Image, stringOrJSON(t.Metadata, "{}"), t.DueAt,
+		firstNonEmpty(t.CustomerRole, RoleStandard), boolToInt(t.ScreenSharing))
 	return err
 }
 
