@@ -83,6 +83,9 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 		return nil, err
 	}
 	action := str(args, "action")
+	if action == "system_apps" {
+		return e.drivers.systemApps(ctx, s.Device.UDID, m.required)
+	}
 	if action == "prepare" || action == "release" {
 		return e.enroll(ctx, s, args, m)
 	}
@@ -217,7 +220,7 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 		}
 		return out, err
 	}
-	return nil, problem("invalid_argument", "action must be baseline_capture, baseline_get, clean, verify_clean or wake")
+	return nil, problem("invalid_argument", "unknown lifecycle action")
 }
 
 // sharedBaseline is the session project's baseline widened by what other
@@ -634,9 +637,6 @@ func (d *drivers) cleanPhone(ctx context.Context, serial string, b Baseline, arg
 		if err = d.managedCheck(ctx, serial, now, true); err != nil {
 			return nil, err
 		}
-		// Restore defaults even if the current browser is a chooser.
-		_ = d.preferences(ctx, serial, &now)
-		d.restore(ctx, serial, b, now)
 	}
 	report := map[string]any{}
 	coverage := b.Coverage >= baselineCoverage
@@ -768,6 +768,18 @@ func (d *drivers) cleanPhone(ctx context.Context, serial string, b Baseline, arg
 		}
 	}
 	_, _ = d.shell(ctx, serial, "input", "keyevent", "3")
+	// Clearing app data and removing apps can change the selected keyboard,
+	// browser and other defaults. Read them again after the last cleanup step.
+	if b.Managed {
+		current, err := d.captureBaseline(ctx, serial)
+		if err != nil {
+			return nil, err
+		}
+		// A cleared browser role may now resolve to the chooser. Attempt restoration
+		// even then. The independent read below must succeed before reporting clean.
+		_ = d.preferences(ctx, serial, &current)
+		d.restore(ctx, serial, b, current)
+	}
 	after, err := d.captureBaselineSince(ctx, serial, b.PhoneTime)
 	if err != nil {
 		report["clean"], report["not_undone"], report["verify_error"] = false, []map[string]any{}, "could not read the phone after cleaning"

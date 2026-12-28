@@ -1,5 +1,3 @@
-//go:build mobile_owner
-
 package main
 
 import _ "embed"

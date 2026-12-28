@@ -14,14 +14,14 @@ import (
 const ownerPackage = "ai.apteva.deviceowner"
 
 func (a androidLifecycle) actions() []string {
-	ops := []string{"baseline_capture", "baseline_get", "clean", "verify_clean", "wake", "reboot"}
+	ops := []string{"system_apps", "baseline_capture", "baseline_get", "clean", "verify_clean", "wake", "reboot"}
 	if len(ownerAPK) > 0 {
 		ops = append(ops, "prepare", "release")
 	}
 	return ops
 }
 
-func (d *drivers) ownerCall(ctx context.Context, serial, op, want string) error {
+func (d *drivers) verifyOwnerAPK(ctx context.Context, serial string) error {
 	// Check the installed bytes before trusting a package name or a broadcast response.
 	path, err := d.shell(ctx, serial, "pm", "path", ownerPackage)
 	apk, ok := strings.CutPrefix(strings.TrimSpace(string(path)), "package:")
@@ -31,6 +31,13 @@ func (d *drivers) ownerCall(ctx context.Context, serial, op, want string) error 
 	hash, err := d.shell(ctx, serial, "sha256sum", apk)
 	if err != nil || !strings.HasPrefix(string(hash), fmt.Sprintf("%x ", sha256.Sum256(ownerAPK))) {
 		return problem("setup_required", "managed helper version or signature changed")
+	}
+	return nil
+}
+
+func (d *drivers) ownerCall(ctx context.Context, serial, op, want string) error {
+	if err := d.verifyOwnerAPK(ctx, serial); err != nil {
+		return err
 	}
 	out, err := d.shell(ctx, serial, "am", "broadcast", "--user", "0", "-n", ownerPackage+"/.Control", "--es", "op", op)
 	if err != nil || !strings.Contains(string(out), `data="mobile_v1_`+want+`"`) {
@@ -137,6 +144,10 @@ func (a androidLifecycle) enroll(ctx context.Context, s Session, args map[string
 	out, err := d.adb(ctx, serial, "install", "-r", f.Name())
 	if err != nil || !strings.Contains(string(out), "Success") {
 		return nil, problem("setup_required", "helper install failed")
+	}
+	// Do not grant privileges until the installed APK matches this release.
+	if err = d.verifyOwnerAPK(ctx, serial); err != nil {
+		return nil, err
 	}
 	// On updates set-device-owner may reject an already owned phone. The signed
 	// helper independently checks device ownership and active policy below.

@@ -356,7 +356,7 @@ ADB/Appium clients outside Mobile. Do not run other controllers concurrently.
 | `mobile_session` | open, list, get, renew, close, recover |
 | `mobile_observe` | Screenshot image content; optional UI source |
 | `mobile_action` | navigate, tap, swipe, text, key, tap_element, context |
-| `mobile_device` | capabilities, prepare, release, baseline_capture, baseline_get, clean, verify_clean, wake, reboot |
+| `mobile_device` | capabilities, system_apps, prepare, release, baseline_capture, baseline_get, clean, verify_clean, wake, reboot |
 | `mobile_app` | upload_init, upload_part, upload_complete, upload_abort, install (artifact, store, beta), launch, stop, status, uninstall (confirm required) |
 | `mobile_stream` | Screenshot polling metadata |
 | `mobile_record` | start, stop, mark, get, list, delete, presets, upload |
@@ -411,7 +411,7 @@ prepare device APKs. iOS takes a device-compatible signed IPA, not a simulator
 ### Session-private uploads
 
 The same `mobile_app` calls work through the local app and an authenticated
-remote runner. Upgrade both ends to 0.17.0. Use the same exclusive session
+remote runner. Use 0.17.0 or later at both ends. Use the same exclusive session
 throughout. There are no shared filenames or download URLs for these uploads.
 
 1. Call `upload_init` with `session_id`, `filename`, `size_bytes` and the file's
@@ -526,7 +526,12 @@ refers to the phone itself.
 
 ## Shared phones: lock state, clean and stream owners
 
-See [Device lifecycle](LIFECYCLE.md) for capabilities, reboot and the optional managed Android preview. The following describes unmanaged devices.
+Use `mobile_device(action=system_apps)` with a session ID to discover built-in
+Android packages and check the current cleanup allowlist. Standard builds
+bundle the signed management helper. Enrollment requires explicit confirmation.
+See [Device lifecycle](LIFECYCLE.md) for configuration and device qualification.
+
+The following describes unmanaged devices.
 
 - Health and the baseline report the lock (`none`, `swipe`, `secure`).
   `mobile_device action=wake` wakes the phone and dismisses a lock screen

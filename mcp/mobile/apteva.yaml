@@ -1,10 +1,15 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.17.0
+version: 0.17.1
 description: |
+  v0.17.1 bundles the signed Android management helper. Enrollment remains opt-in.
+  Discover built-in apps with mobile_device(action=system_apps). Managed cleanup
+  restores settings after app and file cleanup, before final verification.
+  Upgrade the remote runner with the app. Account removal and PIN reset still
+  need validation on each device model.
   v0.17.0 adds session-private, chunked APK and IPA uploads for local and remote runners.
-  v0.16.0 adds lifecycle capabilities, reboot and a managed Android preview that requires a separately signed helper build. Account removal and PIN reset remain unverified on devices.
+  v0.16.0 adds lifecycle capabilities, reboot and a managed Android preview.
   v0.15.0 retries interrupted Storage copies and keeps uncopied recordings longer, lets long recordings, downloads and app installs finish, stops live video nobody watches, protects other projects' setup when cleaning a shared phone, types accents on Android and makes taps faster. Upgrade the runner together with the app.
 
   v0.14.1 preserves real Android field text during replacement and clear
@@ -87,7 +92,7 @@ provides:
     - { name: mobile_action, description: "Operate a session. Args: session_id, action (navigate|tap|swipe|long_press|drag|text|secure_text|key|tap_element|context|wait_for), url?, x?, y?, to_x?, to_y?, path?, duration_ms?, text?, key?, keycode?, element?, timeout_ms?, using?, value?, context?. Coordinates are normalized 0..1. key accepts names or any Android keycode except the operator's blocked_keycodes. replace=true sets any Unicode text through accessibility, verified before and after. wait_for returns found or timed_out. Android secure_text takes password, expected_package, expected_resource_id, expected_bounds, native_required and native_values; requires an empty focused password field and no active or finalizing recording. Returns secure_input=true and verified=true only after private verification." }
     - { name: mobile_app, description: "Install, launch, stop, uninstall or check an app. Args: session_id, action (upload_init|upload_part|upload_complete|upload_abort|install|launch|stop|uninstall|status), source? (artifact|store|beta), app_id?, app_name?, store_id?, artifact?, artifact_id?, filename?, size_bytes?, sha256?, offset?, content_base64?, flow?. Artifact installs take an APK or device IPA from the artifact directory; store/beta installs drive the Play Store, App Store or TestFlight. Uninstall requires confirm=true." }
     - { name: mobile_stream, description: "Live view of a session. mode=poll (default) gives screenshot polling details; mode=video (Android ADB with scrcpy) gives a WebSocket url with a 5-minute renewable token for H.264 frames (scrcpy 12-byte headers) and touch/key/text input. Args: session_id, mode?, token? (renew), max_size?, bit_rate_kbps?, show_touches?." }
-    - { name: mobile_device, description: "Baseline and clean a shared Android phone. Args: session_id, action (capabilities|prepare|release|reboot|wake|baseline_capture|baseline_get|clean|verify_clean), confirm? (prepare, release and clean require true), policy?, clear_data? (baseline apps whose data to clear). clean uninstalls apps added since the baseline, clears the clipboard, deletes downloads and screenshots added since the baseline and closes apps. No factory reset." }
+    - { name: mobile_device, description: "Baseline and clean a shared Android phone. Args: session_id, action (capabilities|system_apps|prepare|release|reboot|wake|baseline_capture|baseline_get|clean|verify_clean), confirm? (prepare, release and clean require true), policy?, clear_data? (baseline apps whose data to clear). clean uninstalls apps added since the baseline, clears the clipboard, deletes downloads and screenshots added since the baseline and closes apps. No factory reset." }
     - { name: mobile_record, description: "Record a session's screen to video and manage recordings. Args: action (start|stop|mark|get|list|delete|presets|upload), session_id?, recording_id?, quality? (auto|standard|high), audio?, max_seconds?, name?, status?, run_id?, kind?, confirm?. Ready recordings include file_url and their Storage upload state." }
     - { name: mobile_record_export, description: "Export a ready recording with a preset (raw, app_store_preview, play_promo, social_vertical, social_square, or a project preset) or a custom preset. Args: recording_id, preset? or custom?, variant?, orientation?, fit?, from?, to?, from_mark?, to_mark?. Runs in the background and validates the output against the preset." }
     - name: mobile_test_run
@@ -129,7 +134,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: mobile/v0.17.0
+    ref: mobile/v0.17.1
     entry: mcp/mobile
   port: 8080
   health_check: /health
@@ -155,5 +160,5 @@ config_schema:
   - { name: mobile_secrets, type: secret, label: Password references, description: 'Encrypted JSON map of project IDs to references for secure_text: {"<project_id>":{"bank-login":{"value":"...","package":"com.example.bank","resource_id":"com.example.bank:id/password","device_id":"R5GYC4D9S5M","expires_at":"2027-01-01T00:00:00Z"}}}. value, package and expires_at (RFC3339) are required; resource_id and device_id (inventory ID or serial) narrow where the value may be typed. Agents pass secret_ref and never see the value.' }
   - { name: allow_literal_secure_text, type: bool, default: true, label: Allow literal passwords, description: "When off, secure_text refuses password and accepts only secret_ref, so no password can pass through an agent's context or logs." }
   - { name: device_projects_json, type: text, label: Phone access by project (global install), description: 'Global installs only; ignored on a project install. JSON object of phone (inventory ID such as android:R5GYC4D9S5M, or the serial) to the project IDs allowed to use it, or "*" for every project: {"android:R5GYC4D9S5M":["<project_id>","<project_id>"]}. Empty allows no phone to any project. A project sees only its allowed phones; other phones look absent, and a busy phone shows as busy without saying who holds it.' }
-  - { name: clean_system_apps, type: text, label: System apps clean may clear, description: "Comma-separated system apps whose data mobile_device clean may clear when named in clear_data, e.g. com.android.chrome,com.samsung.android.messaging,com.samsung.android.app.contacts. Clearing them deletes everything in them, including the phone owner's data." }
+  - { name: clean_system_apps, type: text, label: System apps clean may clear, description: "Comma-separated system apps whose data mobile_device clean may clear when named in clear_data, as listed by mobile_device(action=system_apps). Clearing them deletes everything in them, including the phone owner's data." }
 upgrade_policy: auto-patch

@@ -104,7 +104,10 @@
     accept it. Ready files carry file_url and, when Storage is bound, a Storage
     file id under /.mobile/.
 
-14. Shared phones: check mobile_device(action=capabilities) first. Only use
+14. Shared phones: check mobile_device(action=capabilities) first. Use
+    mobile_device(action=system_apps) with the session ID to inspect built-in
+    packages and cleanup permissions. Roles do not grant permission to clear
+    app data. Only use
     prepare or release with explicit operator authorization. See LIFECYCLE.md
     before using managed cleanup. A failed operation or incomplete verification
     prevents handover. mobile_device(action=baseline_capture) records installed
