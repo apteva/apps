@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	sdk "github.com/apteva/app-sdk"
 )
 
 // REST surface — mirror of the MCP tools, used by the panel + by
@@ -18,11 +20,12 @@ import (
 //   GET    /api/instances/<id>               one
 //   DELETE /api/instances/<id>               destroy (local refused)
 //   POST   /api/instances/<id>/upgrade       {size, upgrade_disk?}
-//   POST   /api/instances/<id>/run           {cmd, timeout_s?}
+//   POST   /api/instances/<id>/run           {cmd, timeout_s?, stdin?}
 //   POST   /api/instances/<id>/upload        {path, content_b64}
 //   POST   /api/instances/<id>/download      {path}
 //   POST   /api/instances/<id>/wait-ready    {timeout_s?}
 //   POST   /api/instances/<id>/public-ssh    {enabled, allowed_cidrs?, max_connections?}
+//   POST   /api/instances/<id>/public-ssh/pause {paused}
 //   GET    /api/instances/<id>/metrics       last vitals snapshot
 
 func (a *App) handleInstancesCollection(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +159,9 @@ func (a *App) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 	case "firewall":
 		a.httpFirewall(w, r, id)
 	case "public-ssh":
-		a.httpPublicSSH(w, r, id)
+		a.httpPublicSSH(w, r, id, setPublicSSH)
+	case "public-ssh/pause":
+		a.httpPublicSSH(w, r, id, setPublicSSHPaused)
 	case "run":
 		a.httpRun(w, r, id)
 	case "upload":
@@ -381,12 +386,23 @@ func (a *App) httpRun(w http.ResponseWriter, r *http.Request, id int64) {
 		httpErr(w, http.StatusMethodNotAllowed, "POST")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, int64(maxEncodedFileBytes+4096))
 	var body struct {
 		Cmd      string `json:"cmd"`
 		TimeoutS int    `json:"timeout_s"`
+		Stdin    string `json:"stdin"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpErr(w, http.StatusRequestEntityTooLarge, "request too large")
+			return
+		}
 		httpErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if len(body.Stdin) > maxCommandStdinBytes {
+		httpErr(w, http.StatusRequestEntityTooLarge, errCommandStdinTooLarge.Error())
 		return
 	}
 	timeout := time.Duration(body.TimeoutS) * time.Second
@@ -401,13 +417,13 @@ func (a *App) httpRun(w http.ResponseWriter, r *http.Request, id int64) {
 	var output string
 	var exit int
 	if inst.IsLocal() {
-		output, exit, err = runLocal(body.Cmd, timeout)
+		output, exit, err = runLocalWithStdin(body.Cmd, body.Stdin, timeout)
 	} else {
 		if inst.Status != "ready" {
 			httpErr(w, http.StatusConflict, "instance not ready")
 			return
 		}
-		output, exit, err = runSSH(inst, body.Cmd, timeout)
+		output, exit, err = runSSHWithStdin(inst, body.Cmd, body.Stdin, timeout)
 	}
 	res := map[string]any{"id": id, "output": output, "exit_code": exit}
 	if err != nil {
@@ -524,19 +540,19 @@ func (a *App) httpMetrics(w http.ResponseWriter, r *http.Request, id int64) {
 	a.httpMonitoring(w, r, id, "metrics")
 }
 
-func (a *App) httpPublicSSH(w http.ResponseWriter, r *http.Request, id int64) {
+func (a *App) httpPublicSSH(w http.ResponseWriter, r *http.Request, id int64, apply func(*sdk.AppCtx, map[string]any) (any, error)) {
 	ctx := appCtxForRequest(r)
 	if r.Method != http.MethodPost {
 		httpErr(w, http.StatusMethodNotAllowed, "POST")
 		return
 	}
 	var args map[string]any
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&args); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&args); err != nil || args == nil {
 		httpErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
 	args["id"] = id
-	result, err := setPublicSSH(ctx, args)
+	result, err := apply(ctx, args)
 	if err != nil {
 		httpErr(w, http.StatusConflict, err.Error())
 		return

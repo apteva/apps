@@ -340,6 +340,29 @@ test("public SSH turns on with allowed sources and shows the customer command", 
  expect(container.textContent).toContain('Turn off');
 });
 
+test("paused public SSH is shown and can be resumed", async () => {
+ const paused={enabled:true,paused:true,host:'tunnel.example.com',port:23001,max_connections:5};
+ const inst={id:4,name:'Studio',provider:'external',status:'ready',connect_mode:'reverse_tunnel',ssh_user:'apteva',monthly_cost_cents:0,public_ssh:paused} as any;
+ expect(publicSSHCommand(inst)).toBe('');
+ globalThis.fetch=(async()=>response({metrics:null})) as unknown as typeof fetch;
+ await render(<InstanceCard inst={inst} withParams={params} busy={false} onUpgrade={()=>{}} onVolumes={()=>{}} onDestroy={()=>{}} onPublicSSH={()=>{}}/>);
+ expect(container.textContent).toContain('Public SSH paused');
+ expect(container.textContent).toContain('tunnel.example.com:23001 · paused');
+ const calls:any[]=[]; let fail=true;
+ globalThis.fetch=(async(input:any,init:any)=>{calls.push([new URL(String(input),'http://localhost').pathname,JSON.parse(init.body)]);return fail?new Response('public SSH stays paused: port in use',{status:409}):response({public_ssh:{...paused,paused:undefined}});}) as unknown as typeof fetch;
+ await render(<PublicSSHDialog key="dialog" inst={inst} withParams={params} onClose={()=>{}} onChange={()=>{}}/>);
+ expect(container.textContent).toContain('Paused: tunnel.example.com:23001');
+ const resume=()=>Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Resume');
+ await act(async()=>{resume()!.click();});
+ expect(calls[0]).toEqual(['/api/apps/instances/api/instances/4/public-ssh/pause',{paused:false}]);
+ expect(container.textContent).toContain('public SSH stays paused: port in use');
+ fail=false;
+ await act(async()=>{resume()!.click();});
+ expect(container.textContent).toContain('On: tunnel.example.com:23001');
+ expect(container.textContent).toContain('ssh -p 23001 apteva@tunnel.example.com');
+ expect(resume()).toBeUndefined();
+});
+
 test("removing a machine shows its cleanup command", async () => {
  await render(<CleanupCommandDialog name="Studio" command="sudo sh cleanup" onClose={()=>{}}/>);
  expect(container.textContent).toContain('Studio was removed');

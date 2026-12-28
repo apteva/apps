@@ -117,7 +117,8 @@ registered as externally managed SSH machines.
 | `instance_get` | Fetch one instance row |
 | `instance_list` | List all instances; optional `provider` / `status` filters |
 | `instance_destroy` | Terminate managed upstream + remove row, or only forget an external host (refused for local id 0) |
-| `instance_run_command` | Shell command. Local: in-process exec. Remote: SSH. |
+| `instance_public_ssh_pause` | Cut or restore public SSH on a tunnel machine without contacting it; keeps the port and limits. |
+| `instance_run_command` | Shell command. Local: in-process exec. Remote: SSH. Other apps can send up to 64 KiB of `stdin`. |
 | `instance_upload_file` | Write a file. Local: filesystem (path-allowlisted to `<dataDir>/local-files/`). Remote: SCP-equivalent over SSH. |
 | `instance_wait_ready` | Poll until SSH reachable. |
 | `instance_metrics` | Latest continuously collected snapshot plus collector health/freshness. |
@@ -145,7 +146,17 @@ Auto-seeded at `OnMount`. Always `provider='local'`, `status='ready'`,
 API — only `ensureLocalInstance` touches it.
 
 `instance_run_command` on local routes to `exec.Command("sh", "-c", ...)`
-with a 30s default timeout. `instance_upload_file` writes under
+with a 30s default timeout.
+
+`stdin` (also on `POST /api/instances/<id>/run`) sends text to the command's
+standard input exactly as given: UTF-8, up to 64 KiB, no newline added, then
+closed. Use it for secrets, which the command line would show in `ps`.
+Instances never stores or logs it. Calls made by an agent with `stdin` are
+refused, because the platform records agents' tool inputs. Output is returned
+as is, so the command must not print the secret, and must not pass it on as an
+argument to another program.
+
+`instance_upload_file` writes under
 `<dataDir>/local-files/` with path-allowlist + traversal guards.
 
 ## Managed remote instances

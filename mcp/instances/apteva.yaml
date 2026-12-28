@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: instances
 display_name: Instances
-version: 0.23.0
+version: 0.24.0
 description: |
+  v0.24.0 pauses and resumes public SSH on tunnel machines without contacting
+  them, keeping the same port and limits. Apps can send a command its standard
+  input, so a secret stays out of the command line. The public SSH connection
+  limit now counts each customer connection once.
   v0.23.0 supports managed private apps and executor components on registered
   Apple silicon Macs with launchd, Mach-O verification, process metrics and
   FFmpeg discovery. Requires a Darwin-capable Server for managed placement.
@@ -242,6 +246,8 @@ provides:
       description: Terminate a managed upstream resource and remove its row, or forget an externally registered host without modifying it. Refused for local (id 0) and Contabo.
     - name: instance_public_ssh_set
       description: Turn public SSH on or off for a reverse-tunnel machine. Checks the machine accepts SSH keys only, opens a port from reverse_tunnel_public_ports and forwards it to the tunnel. Args id, enabled, allowed_cidrs?, max_connections?.
+    - name: instance_public_ssh_pause
+      description: Pause or resume public SSH for a reverse-tunnel machine without contacting it. Pausing closes the port and live sessions but keeps the port number, limits and firewall rule. Args id, paused.
     - name: instance_compare_provider
       description: Compare tracked server, IP, status, and volume state with the provider without making changes.
     - name: instance_provider_inventory
@@ -251,7 +257,7 @@ provides:
     - name: instance_upgrade
       description: In-place resize of a remote instance where the provider adapter supports it. Hetzner is implemented today and the operation always waits for SSH readiness.
     - name: instance_run_command
-      description: Execute a shell command (local exec or remote SSH). Output capped at 1 MB.
+      description: Execute a shell command (local exec or remote SSH). Output capped at 1 MB. Other apps can send up to 64 KiB of standard input with stdin; agents cannot.
     - name: instance_upload_file
       description: Write file content (local filesystem or remote SCP-equivalent over SSH).
     - name: instance_download_file
@@ -356,7 +362,7 @@ provides:
         last_seen_at: string
         connect_mode: string
     - name: instance.public_ssh_changed
-      description: Public SSH was turned on, changed or turned off for a reverse-tunnel machine.
+      description: Public SSH was turned on, changed, paused, resumed or turned off for a reverse-tunnel machine.
       payload:
         id: integer
         name: string
@@ -463,7 +469,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.23.0
+    ref: instances/v0.24.0
     entry: mcp/instances
   port: 8080
   health_check: /health

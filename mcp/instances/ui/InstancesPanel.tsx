@@ -20,7 +20,7 @@ interface NativePanelProps {
 }
 
 interface SetupOptions { baseline: boolean; docker: boolean; runtimes: boolean; apps?: boolean; }
-interface PublicSSH { enabled: boolean; host?: string; port?: number; allowed_cidrs?: string[]; max_connections?: number; firewall?: string; error?: string; }
+interface PublicSSH { enabled: boolean; paused?: boolean; host?: string; port?: number; allowed_cidrs?: string[]; max_connections?: number; firewall?: string; error?: string; }
 interface Instance {
   enrollment_peer?: string;
   connect_mode?: "direct" | "vpn" | "reverse_tunnel" | "local";
@@ -173,7 +173,7 @@ export function presenceText(inst: Pick<Instance, "connected" | "last_seen_at">,
 // The command a customer uses to reach a tunnel machine from the internet.
 export function publicSSHCommand(inst: Pick<Instance, "public_ssh" | "ssh_user">): string {
   const p = inst.public_ssh;
-  if (!p?.enabled || !p.host || !p.port) return "";
+  if (!p?.enabled || p.paused || !p.host || !p.port) return "";
   return `ssh -p ${p.port} ${inst.ssh_user || "USER"}@${p.host}`;
 }
 
@@ -1252,7 +1252,7 @@ export function InstanceCard({
 
   const ip = inst.public_ipv4 || inst.public_ipv6 || "—";
   const sshHost = inst.ssh_host || ip;
-  const endpoint = inst.connect_mode === "reverse_tunnel" ? (inst.public_ssh?.enabled && inst.public_ssh.host ? `${inst.public_ssh.host}:${inst.public_ssh.port} · via tunnel` : `reverse tunnel · port ${inst.ssh_port}`) : inst.ssh_port && inst.ssh_port !== 22 && sshHost !== "—" ? `${sshHost}:${inst.ssh_port}` : sshHost;
+  const endpoint = inst.connect_mode === "reverse_tunnel" ? (inst.public_ssh?.enabled && inst.public_ssh.host ? `${inst.public_ssh.host}:${inst.public_ssh.port} · ${inst.public_ssh.paused ? "paused" : "via tunnel"}` : `reverse tunnel · port ${inst.ssh_port}`) : inst.ssh_port && inst.ssh_port !== 22 && sshHost !== "—" ? `${sshHost}:${inst.ssh_port}` : sshHost;
   const isLocal = inst.provider === "local";
   const canUpgrade = inst.capabilities?.upgrade ?? inst.provider === "hetzner";
   const canDestroy = inst.capabilities?.destroy ?? ["hetzner", "digitalocean", "clouding", "upcloud", "vultr", "aws-ec2", "scaleway", "huawei-cloud", "linode", "ovhcloud", "runpod"].includes(inst.provider);
@@ -1327,7 +1327,7 @@ export function InstanceCard({
 			</button>
 		)}
         {!isLocal && onSetup && <button type="button" onClick={onSetup} className="px-2 py-0.5 text-[10px] border border-border rounded">Setup</button>}
-        {inst.connect_mode === "reverse_tunnel" && onPublicSSH && <button type="button" onClick={onPublicSSH} disabled={busy} className={"px-2 py-0.5 text-[10px] border rounded disabled:opacity-50 " + (inst.public_ssh?.enabled ? "border-blue/60 text-blue" : "border-border text-text-muted hover:text-text")}>{inst.public_ssh?.enabled ? "Public SSH on" : "Public SSH"}</button>}
+        {inst.connect_mode === "reverse_tunnel" && onPublicSSH && <button type="button" onClick={onPublicSSH} disabled={busy} className={"px-2 py-0.5 text-[10px] border rounded disabled:opacity-50 " + (inst.public_ssh?.paused ? "border-amber/40 text-amber" : inst.public_ssh?.enabled ? "border-blue/60 text-blue" : "border-border text-text-muted hover:text-text")}>{inst.public_ssh?.paused ? "Public SSH paused" : inst.public_ssh?.enabled ? "Public SSH on" : "Public SSH"}</button>}
         {canDestroy && (
           <button type="button" onClick={onDestroy} disabled={busy}
             className="px-2 py-0.5 text-[10px] border border-red/60 text-red rounded hover:bg-red hover:text-white disabled:opacity-50">
@@ -2428,14 +2428,17 @@ export function PublicSSHDialog({ inst, withParams, onClose, onChange }: { inst:
   const [maxConnections, setMaxConnections] = useState(inst.public_ssh?.max_connections || 10);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const save = async (enabled: boolean) => {
+  const save = (enabled: boolean) => {
+    const allowed = sources.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    return send("public-ssh", enabled ? { enabled, allowed_cidrs: allowed, max_connections: maxConnections } : { enabled });
+  };
+  const send = async (path: string, body: object) => {
     setBusy(true); setError("");
     try {
-      const allowed = sources.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-      const body = enabled ? { enabled, allowed_cidrs: allowed, max_connections: maxConnections } : { enabled };
-      const response = await fetch(`${API}/instances/${inst.id}/public-ssh?${withParams()}`, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const response = await fetch(`${API}/instances/${inst.id}/${path}?${withParams()}`, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      // Errors are plain text.
+      if (!response.ok) throw new Error((await response.text().catch(() => "")).trim() || `Request failed (${response.status})`);
       const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || `Request failed (${response.status})`);
       setState(result.public_ssh || { enabled: false });
       onChange();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
@@ -2446,7 +2449,8 @@ export function PublicSSHDialog({ inst, withParams, onClose, onChange }: { inst:
       <h2 id="public-ssh-title" className="font-semibold text-text">Public SSH for {inst.name}</h2>
       <p className="text-sm text-text-muted">A port on this server forwards to the machine's tunnel, so people can SSH to it from the internet. The machine's SSH server must accept keys only; Instances checks this and sets it when the management account has sudo.</p>
       {state.enabled && <div className="space-y-1 text-sm">
-        <p>On: <span className="font-mono">{state.host}:{state.port}</span>{state.firewall && state.firewall !== "none" ? ` · opened in ${state.firewall}` : ""}</p>
+        <p>{state.paused ? "Paused" : "On"}: <span className="font-mono">{state.host}:{state.port}</span>{state.firewall && state.firewall !== "none" ? ` · opened in ${state.firewall}` : ""}</p>
+        {state.paused && <p className="text-xs text-text-dim">Nobody can connect. The port and its limits are kept, and Save does not resume it.</p>}
         {command && <CopyableCommand command={command} />}
         <p className="text-xs text-text-dim">If a cloud firewall sits in front of this server, allow TCP {state.port} there.</p>
       </div>}
@@ -2456,6 +2460,7 @@ export function PublicSSHDialog({ inst, withParams, onClose, onChange }: { inst:
       {error && <p className="text-sm text-red whitespace-pre-wrap break-all">{error}</p>}
       <div className="flex justify-end gap-2">
         {state.enabled && <button type="button" disabled={busy} onClick={() => save(false)} className="px-3 py-1 text-sm border border-red/60 text-red rounded disabled:opacity-50">Turn off</button>}
+        {state.paused && <button type="button" disabled={busy} onClick={() => send("public-ssh/pause", { paused: false })} className="px-3 py-1 text-sm border border-blue/60 text-blue rounded disabled:opacity-50">Resume</button>}
         <button type="button" disabled={busy} onClick={() => save(true)} className="px-3 py-1 text-sm border border-blue/60 text-blue rounded disabled:opacity-50">{busy ? "Working…" : state.enabled ? "Save" : "Turn on"}</button>
         <button type="button" onClick={onClose} className="px-3 py-1 text-sm border border-border rounded">Close</button>
       </div>

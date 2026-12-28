@@ -160,14 +160,21 @@ func TestPublicSSHEnableIsIdempotentLimitsAndSurvivesRestart(t *testing.T) {
 	}
 
 	// Connection limit: a second connection while the first is open is closed.
-	held, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", state.Port))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = held.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err = held.Read(make([]byte, 8)); err != nil {
-		t.Fatal(err)
-	}
+	// The connection above frees its place shortly after it closes.
+	var held net.Conn
+	waitFor(t, "the first connection kept its place", func() bool {
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", state.Port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err = c.Read(make([]byte, 8)); err != nil {
+			_ = c.Close()
+			return false
+		}
+		held = c
+		return true
+	})
 	if got, _ := dialPublic(state.Port); strings.HasPrefix(got, "SSH-") {
 		t.Fatal("connection limit not enforced")
 	}

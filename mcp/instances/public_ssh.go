@@ -33,6 +33,7 @@ const (
 // PublicSSH is what instance_get / instance_list report for tunnel machines.
 type PublicSSH struct {
 	Enabled        bool     `json:"enabled"`
+	Paused         bool     `json:"paused,omitempty"`
 	Host           string   `json:"host,omitempty"`
 	Port           int      `json:"port,omitempty"`
 	AllowedCIDRs   []string `json:"allowed_cidrs,omitempty"`
@@ -69,7 +70,7 @@ var (
 )
 
 var (
-	publicSSHMu      sync.Mutex // serializes enable / disable / restore
+	publicSSHMu      sync.Mutex // serializes enable / disable / pause / restore
 	publicSSHStateMu sync.Mutex
 	publicSSHProxies = map[int64]*publicSSHProxy{}
 	publicSSHStates  = map[int64]PublicSSH{}
@@ -215,9 +216,10 @@ func setPublicSSHState(id int64, state *PublicSSH) {
 // when it is already on. checkMachine verifies (and if needed sets) key-only
 // logins on the machine over SSH first; registration skips it because its
 // setup command does that before the tunnel starts.
+//
+// On a paused machine it only saves the new limits: resuming is a separate,
+// explicit step (pausePublicSSH).
 func enablePublicSSH(ctx *sdk.AppCtx, inst *Instance, opts publicSSHOptions, checkMachine bool) (*PublicSSH, error) {
-	publicSSHMu.Lock()
-	defer publicSSHMu.Unlock()
 	if inst.ConnectMode != "reverse_tunnel" {
 		return nil, errors.New("public SSH is for machines registered with connect=reverse_tunnel")
 	}
@@ -231,7 +233,24 @@ func enablePublicSSH(ctx *sdk.AppCtx, inst *Instance, opts publicSSHOptions, che
 		return nil, err
 	}
 	if t == nil {
-		return nil, errors.New("this machine has no reverse tunnel")
+		return nil, errNoReverseTunnel
+	}
+	// The check waits on the machine for up to 90 seconds, so it runs before
+	// the lock: a slow machine must not delay pausing another one.
+	checked := false
+	if checkMachine && t.PublicPort == 0 {
+		if err = ensureMachineKeysOnly(inst); err != nil {
+			return nil, err
+		}
+		checked = true
+	}
+	publicSSHMu.Lock()
+	defer publicSSHMu.Unlock()
+	if t, err = getReverseTunnel(db, inst.ID); err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, errNoReverseTunnel
 	}
 	cidrs := strings.Join(opts.AllowedCIDRs, ",")
 	if t.PublicPort > 0 {
@@ -240,14 +259,17 @@ func enablePublicSSH(ctx *sdk.AppCtx, inst *Instance, opts publicSSHOptions, che
 			return nil, err
 		}
 		t.PublicCIDRs, t.PublicMaxConnections = cidrs, opts.MaxConnections
+		if t.PublicPaused {
+			state := holdPublicSSHPaused(t, cfg.Host)
+			emitPublicSSHChanged(ctx, inst, state)
+			return state, nil
+		}
 		state := startPublicSSHProxy(t, cfg.Host)
 		emitPublicSSHChanged(ctx, inst, state)
 		return state, nil
 	}
-	if checkMachine {
-		if err = ensureMachineKeysOnly(inst); err != nil {
-			return nil, err
-		}
+	if checkMachine && !checked {
+		return nil, errors.New("public SSH changed concurrently; retry")
 	}
 	port, err := allocatePublicSSHPort(db, cfg, inst.ID, cidrs, opts.MaxConnections)
 	if err != nil {
@@ -274,7 +296,8 @@ func enablePublicSSH(ctx *sdk.AppCtx, inst *Instance, opts publicSSHOptions, che
 
 // Turns public SSH off: the listener and its live sessions close first, then
 // the server firewall rule. A failed firewall cleanup keeps the row, so a
-// retry repeats it. Safe to call when public SSH is off.
+// retry repeats it; the row is marked paused first, so a restart in between
+// does not open the port again. Safe to call when public SSH is off.
 func disablePublicSSH(db *sql.DB, instanceID int64) error {
 	publicSSHMu.Lock()
 	defer publicSSHMu.Unlock()
@@ -284,12 +307,19 @@ func disablePublicSSH(db *sql.DB, instanceID int64) error {
 		setPublicSSHState(instanceID, nil)
 		return err
 	}
+	_, err = db.Exec(`UPDATE reverse_tunnels SET public_paused=1 WHERE instance_id=?`, instanceID)
+	host := publicSSHView(instanceID).Host
 	stopPublicSSHProxy(instanceID)
-	if err = closePublicSSHFirewall(instanceID, t.PublicPort, t.PublicFirewall); err != nil {
-		setPublicSSHState(instanceID, &PublicSSH{Enabled: true, Port: t.PublicPort, Error: "turning off: " + err.Error()})
+	if err == nil {
+		err = closePublicSSHFirewall(instanceID, t.PublicPort, t.PublicFirewall)
+	}
+	if err != nil {
+		state := publicSSHStateOf(t, host)
+		state.Paused, state.Error = true, "turning off: "+err.Error()
+		setPublicSSHState(instanceID, state)
 		return err
 	}
-	if _, err = db.Exec(`UPDATE reverse_tunnels SET public_port=0, public_cidrs='', public_max_connections=0, public_firewall='' WHERE instance_id=?`, instanceID); err != nil {
+	if _, err = db.Exec(`UPDATE reverse_tunnels SET public_port=0, public_cidrs='', public_max_connections=0, public_firewall='', public_paused=0 WHERE instance_id=?`, instanceID); err != nil {
 		return err
 	}
 	setPublicSSHState(instanceID, nil)
@@ -301,7 +331,92 @@ func disablePublicSSH(db *sql.DB, instanceID int64) error {
 	return nil
 }
 
-// Restarts every public SSH proxy recorded in the database.
+var errNoReverseTunnel = errors.New("this machine has no reverse tunnel")
+
+// Records and reports a paused machine. Nothing may listen on its port.
+func holdPublicSSHPaused(t *reverseTunnel, host string) *PublicSSH {
+	stopPublicSSHProxy(t.InstanceID)
+	state := publicSSHStateOf(t, host)
+	state.Paused = true
+	setPublicSSHState(t.InstanceID, state)
+	return state
+}
+
+// Pauses or resumes public SSH from the server side only. The machine is never
+// contacted: its administrator may be the person whose access is being cut, or
+// may have broken management access. The port, limits and firewall rule stay.
+// Both directions are safe to repeat, and only a change emits an event.
+func pausePublicSSH(ctx *sdk.AppCtx, id int64, paused bool) (*PublicSSH, error) {
+	publicSSHMu.Lock()
+	defer publicSSHMu.Unlock()
+	db := ctx.AppDB()
+	inst, err := dbGetInstance(db, id)
+	if err != nil {
+		return nil, err
+	}
+	t, err := getReverseTunnel(db, id)
+	if err != nil {
+		return nil, err
+	}
+	if inst.ConnectMode != "reverse_tunnel" || t == nil {
+		return nil, errNoReverseTunnel
+	}
+	if t.PublicPort == 0 {
+		return nil, errors.New("public SSH is off for this machine; turn it on with instance_public_ssh_set first")
+	}
+	// A broken setting must not prevent cutting access; keep the known host.
+	host := publicSSHView(id).Host
+	if cfg, err := loadPublicSSHConfig(ctx.Config()); err == nil {
+		host = cfg.Host
+	}
+	if paused {
+		if t.PublicPaused {
+			if current := publicSSHView(id); current.Paused {
+				stopPublicSSHProxy(id)
+				return current, nil
+			}
+			return holdPublicSSHPaused(t, host), nil
+		}
+		// Saved before anything closes, so a crash here leaves it paused.
+		if _, err = db.Exec(`UPDATE reverse_tunnels SET public_paused=1 WHERE instance_id=?`, id); err != nil {
+			return nil, fmt.Errorf("public SSH was not paused: %w", err)
+		}
+		state := holdPublicSSHPaused(t, host)
+		emitPublicSSHChanged(ctx, inst, state)
+		return state, nil
+	}
+	if inst.Status == "destroying" || inst.Status == "rolling_back" {
+		return nil, ErrOperationSuperseded
+	}
+	if !t.PublicPaused && publicSSHRunning(id) {
+		return publicSSHView(id), nil
+	}
+	state := startPublicSSHProxy(t, host)
+	if state.Error != "" {
+		if t.PublicPaused {
+			holdPublicSSHPaused(t, host)
+			return nil, fmt.Errorf("public SSH stays paused: %s", state.Error)
+		}
+		return nil, errors.New(state.Error)
+	}
+	if t.PublicPaused {
+		if _, err = db.Exec(`UPDATE reverse_tunnels SET public_paused=0 WHERE instance_id=?`, id); err != nil {
+			holdPublicSSHPaused(t, host)
+			return nil, fmt.Errorf("public SSH stays paused: %w", err)
+		}
+	}
+	emitPublicSSHChanged(ctx, inst, state)
+	return state, nil
+}
+
+func publicSSHRunning(id int64) bool {
+	publicSSHStateMu.Lock()
+	defer publicSSHStateMu.Unlock()
+	return publicSSHProxies[id] != nil
+}
+
+// Restarts every public SSH proxy recorded in the database, except paused
+// ones, which are only reported.
 func restorePublicSSH(ctx *sdk.AppCtx) {
 	publicSSHMu.Lock()
 	defer publicSSHMu.Unlock()
@@ -316,6 +431,10 @@ func restorePublicSSH(ctx *sdk.AppCtx) {
 	}
 	for i := range tunnels {
 		if tunnels[i].PublicPort == 0 {
+			continue
+		}
+		if tunnels[i].PublicPaused {
+			holdPublicSSHPaused(&tunnels[i], host)
 			continue
 		}
 		if state := startPublicSSHProxy(&tunnels[i], host); state.Error != "" {
@@ -350,7 +469,7 @@ func allocatePublicSSHPort(db *sql.DB, cfg publicSSHConfig, instanceID int64, ci
 		if port == 0 {
 			return 0, fmt.Errorf("no free public SSH port in %d-%d", cfg.PortFirst, cfg.PortLast)
 		}
-		res, err := db.Exec(`UPDATE reverse_tunnels SET public_port=?, public_cidrs=?, public_max_connections=?, public_firewall='' WHERE instance_id=? AND public_port=0`, port, cidrs, max, instanceID)
+		res, err := db.Exec(`UPDATE reverse_tunnels SET public_port=?, public_cidrs=?, public_max_connections=?, public_firewall='', public_paused=0 WHERE instance_id=? AND public_port=0`, port, cidrs, max, instanceID)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n != 1 {
 				return 0, errors.New("public SSH changed concurrently; retry")
@@ -438,6 +557,7 @@ func emitPublicSSHChanged(ctx *sdk.AppCtx, inst *Instance, state *PublicSSH) {
 // ─── Proxy ─────────────────────────────────────────────────────────
 
 type publicSSHProxy struct {
+	ctx        *sdk.AppCtx // for logging; may be nil
 	instanceID int64
 	target     int
 	listener   net.Listener
@@ -445,15 +565,22 @@ type publicSSHProxy struct {
 	mu      sync.Mutex
 	allowed []netip.Prefix
 	max     int
-	conns   map[net.Conn]struct{}
-	recent  map[netip.Addr][]time.Time
-	closed  bool
+	// Both ends of every session, so closing the proxy closes all of them.
+	// True marks the customer's end; only those count towards max.
+	conns     map[net.Conn]bool
+	customers int
+	recent    map[netip.Addr][]time.Time
+	closed    bool
+}
+
+func publicSSHStateOf(t *reverseTunnel, host string) *PublicSSH {
+	return &PublicSSH{Enabled: true, Host: host, Port: t.PublicPort, AllowedCIDRs: splitCIDRs(t.PublicCIDRs), MaxConnections: t.PublicMaxConnections, Firewall: t.PublicFirewall}
 }
 
 // Starts the proxy for a tunnel, or applies new limits to a running one, and
 // records the state reported to callers.
 func startPublicSSHProxy(t *reverseTunnel, host string) *PublicSSH {
-	state := &PublicSSH{Enabled: true, Host: host, Port: t.PublicPort, AllowedCIDRs: splitCIDRs(t.PublicCIDRs), MaxConnections: t.PublicMaxConnections, Firewall: t.PublicFirewall}
+	state := publicSSHStateOf(t, host)
 	var allowed []netip.Prefix
 	for _, raw := range state.AllowedCIDRs {
 		if p, err := parseSourcePrefix(raw); err == nil {
@@ -483,7 +610,7 @@ func startPublicSSHProxy(t *reverseTunnel, host string) *PublicSSH {
 		setPublicSSHState(t.InstanceID, state)
 		return state
 	}
-	p := &publicSSHProxy{instanceID: t.InstanceID, target: t.Port, listener: ln, allowed: allowed, max: max, conns: map[net.Conn]struct{}{}, recent: map[netip.Addr][]time.Time{}}
+	p := &publicSSHProxy{ctx: globalCtx, instanceID: t.InstanceID, target: t.Port, listener: ln, allowed: allowed, max: max, conns: map[net.Conn]bool{}, recent: map[netip.Addr][]time.Time{}}
 	publicSSHStateMu.Lock()
 	publicSSHProxies[t.InstanceID] = p
 	publicSSHStateMu.Unlock()
@@ -575,15 +702,19 @@ func (p *publicSSHProxy) admit(conn net.Conn, now time.Time) (ok bool, reason st
 	if len(window) > publicSSHRatePerSource {
 		return false, "too many new connections from this source", log
 	}
-	if len(p.conns) >= p.max {
+	if p.customers >= p.max {
 		return false, "connection limit reached", log
 	}
-	p.conns[conn] = struct{}{}
+	p.conns[conn] = true
+	p.customers++
 	return true, "", true
 }
 
 func (p *publicSSHProxy) release(conn net.Conn) {
 	p.mu.Lock()
+	if p.conns[conn] {
+		p.customers--
+	}
 	delete(p.conns, conn)
 	p.mu.Unlock()
 	_ = conn.Close()
@@ -591,11 +722,11 @@ func (p *publicSSHProxy) release(conn net.Conn) {
 
 func (p *publicSSHProxy) handle(conn net.Conn) {
 	ok, reason, log := p.admit(conn, time.Now())
-	if log && globalCtx != nil {
+	if log && p.ctx != nil {
 		if ok {
-			globalCtx.Logger().Info("public ssh connection", "instance_id", p.instanceID, "source", conn.RemoteAddr().String())
+			p.ctx.Logger().Info("public ssh connection", "instance_id", p.instanceID, "source", conn.RemoteAddr().String())
 		} else {
-			globalCtx.Logger().Warn("public ssh connection refused", "instance_id", p.instanceID, "source", conn.RemoteAddr().String(), "reason", reason)
+			p.ctx.Logger().Warn("public ssh connection refused", "instance_id", p.instanceID, "source", conn.RemoteAddr().String(), "reason", reason)
 		}
 	}
 	if !ok {
@@ -613,7 +744,7 @@ func (p *publicSSHProxy) handle(conn net.Conn) {
 		_ = upstream.Close()
 		return
 	}
-	p.conns[upstream] = struct{}{}
+	p.conns[upstream] = false
 	p.mu.Unlock()
 	defer p.release(upstream)
 	done := make(chan struct{}, 2)
@@ -671,6 +802,23 @@ func setPublicSSH(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	result["provider_firewall"] = fmt.Sprintf("If a cloud firewall sits in front of this server, allow TCP %d there.", state.Port)
 	return result, nil
+}
+
+func setPublicSSHPaused(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	paused, ok := args["paused"].(bool)
+	if !ok {
+		return nil, errors.New("paused (boolean) is required")
+	}
+	id := int64Arg(args, "id")
+	state, err := pausePublicSSH(ctx, id, paused)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"id": id, "public_ssh": state}, nil
+}
+
+func (a *App) toolPublicSSHPause(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return setPublicSSHPaused(ctx, args)
 }
 
 func (a *App) toolPublicSSHSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {

@@ -306,7 +306,7 @@ func TestPublicCommandsStillRequireReadyDuringSetup(t *testing.T) {
 	if err := saveSetup(ctx, inst); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (&App{}).toolRunCommand(ctx, map[string]any{"id": inst.ID, "cmd": "true"}); err == nil {
+	if _, err := (&App{}).toolRunCommand(context.Background(), ctx, map[string]any{"id": inst.ID, "cmd": "true"}); err == nil {
 		t.Fatal("public command accepted before setup finished")
 	}
 }

@@ -42,7 +42,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: instances
 display_name: Instances
-version: 0.23.0
+version: 0.24.0
 description: |
   Compute-host inventory for Apteva. Manages local machine + VPS
   instances through a generic provider binding. Compatible provider
@@ -183,11 +183,12 @@ provides:
     - { name: instance_list,         description: "List instances with online status. Args: provider?, status?, connected? (filters)." }
     - { name: instance_destroy,      description: "Terminate a managed instance and remove its row, or forget an external host without modifying it (refused for local id 0 and Contabo); registered machines get a cleanup_command to run on them. Args: id." }
     - { name: instance_public_ssh_set, description: "Turn public SSH on or off for a reverse-tunnel machine (key-only check, public port, server firewall, proxy to the tunnel). Args: id, enabled, allowed_cidrs?, max_connections?." }
+    - { name: instance_public_ssh_pause, description: "Pause or resume public SSH for a reverse-tunnel machine without contacting it; keeps the port, limits and firewall rule. Args: id, paused." }
     - { name: instance_compare_provider, description: "Read provider state and compare it with the tracked server, IP, and volume inventory without making changes." }
     - { name: instance_provider_inventory, description: "Read full provider resource inventory, including Scaleway Instances, Elastic Metal servers, Flexible IPs, and tracked storage." }
     - { name: instance_storage_benchmark, description: "Run an optional bounded 256 MiB post-provision write benchmark and save its result. Args: id, target_path?." }
     - { name: instance_upgrade,      description: "In-place resize of a remote instance where the provider adapter supports it. Hetzner is implemented today. Args: id, size, upgrade_disk?. Always waits for SSH readiness." }
-    - { name: instance_run_command,  description: "Execute a shell command. Local: exec; remote: SSH. Args: id, cmd, timeout_s?." }
+    - { name: instance_run_command,  description: "Execute a shell command. Local: exec; remote: SSH. Args: id, cmd, timeout_s?, stdin? (calls from other apps only)." }
     - { name: instance_upload_file,  description: "Write a file. Local: filesystem (path-allowlisted); remote: SCP. Args: id, path, content_b64." }
     - { name: instance_download_file, description: "Read a file. Local: filesystem (path-allowlisted); remote: SSH cat. Args: id, path." }
     - { name: instance_open_tunnel,  description: "Open or reuse a loopback-only TCP tunnel through remote SSH. Args: id, target_port." }
@@ -268,7 +269,7 @@ provides:
         last_seen_at: string
         connect_mode: string
     - name: instance.public_ssh_changed
-      description: Public SSH was turned on, changed or turned off for a reverse-tunnel machine.
+      description: Public SSH was turned on, changed, paused, resumed or turned off for a reverse-tunnel machine.
       payload:
         id: integer
         name: string
@@ -371,7 +372,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.23.0
+    ref: instances/v0.24.0
     entry: mcp/instances
   port: 8080
   health_check: /health

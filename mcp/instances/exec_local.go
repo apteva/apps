@@ -40,6 +40,14 @@ func localFilesRoot(ctx *sdk.AppCtx) string {
 // timeout is best-effort — sub-shells respect SIGTERM, but a
 // non-responsive child will get SIGKILL after timeout+5s.
 func runLocal(cmd string, timeout time.Duration) (output string, exitCode int, err error) {
+	return runLocalWithStdin(cmd, "", timeout)
+}
+
+// runLocalWithStdin also sends stdin to the command, then closes its input.
+func runLocalWithStdin(cmd, stdin string, timeout time.Duration) (output string, exitCode int, err error) {
+	if len(stdin) > maxCommandStdinBytes {
+		return "", -1, errCommandStdinTooLarge
+	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -52,6 +60,9 @@ func runLocal(cmd string, timeout time.Duration) (output string, exitCode int, e
 	writer := &lockedWriter{max: maxCommandOutputBytes}
 	c.Stdout = writer
 	c.Stderr = writer
+	if stdin != "" {
+		c.Stdin = strings.NewReader(stdin)
+	}
 	runErr := c.Run()
 	out := writer.String()
 	exit := -1

@@ -174,7 +174,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name: "instance_public_ssh_set",
 			Description: "Turn public SSH on or off for a reverse-tunnel machine. On: checks that the machine's SSH server accepts keys only (and sets it when the management account has sudo), picks a port from reverse_tunnel_public_ports, opens it in the server's own firewall (ufw/firewalld when active) and forwards it to the tunnel. " +
-				"The tunnel key stays limited to its loopback port. Calling it again while on updates allowed_cidrs and max_connections. Off: closes the port and its live sessions. Emits instance.public_ssh_changed.",
+				"The tunnel key stays limited to its loopback port. Calling it again while on updates allowed_cidrs and max_connections (omitted values return to any source and 10); on a paused machine it saves them without resuming. Off: closes the port and its live sessions. Emits instance.public_ssh_changed.",
 			InputSchema: schemaObject(map[string]any{
 				"id":              map[string]any{"type": "integer"},
 				"enabled":         map[string]any{"type": "boolean"},
@@ -182,6 +182,16 @@ func (a *App) MCPTools() []sdk.Tool {
 				"max_connections": map[string]any{"type": "integer", "description": "Concurrent connections allowed through the port (1-100, default 10). New connections are also limited to 20 per minute per source."},
 			}, []string{"id", "enabled"}),
 			Handler: a.toolPublicSSHSet,
+		},
+		{
+			Name: "instance_public_ssh_pause",
+			Description: "Pause or resume public SSH for a reverse-tunnel machine without contacting it. Pause closes the public port and its live sessions but keeps the port number, limits and firewall rule; the management tunnel keeps running and a restart stays paused. " +
+				"Resume reopens the same port; if it cannot be opened, public SSH stays paused. Safe to repeat. Fails when public SSH is off. Emits instance.public_ssh_changed on a change.",
+			InputSchema: schemaObject(map[string]any{
+				"id":     map[string]any{"type": "integer"},
+				"paused": map[string]any{"type": "boolean", "description": "true pauses, false resumes."},
+			}, []string{"id", "paused"}),
+			Handler: a.toolPublicSSHPause,
 		},
 		{
 			Name:        "instance_destroy",
@@ -206,13 +216,14 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name: "instance_run_command",
 			Description: "Execute a shell command on the instance. Local: in-process exec. Remote: SSH. " +
-				"Output is stdout+stderr combined, capped at 1 MB. Args: id, cmd, timeout_s? (default 30).",
+				"Output is stdout+stderr combined, capped at 1 MB. Args: id, cmd, timeout_s? (default 30). stdin is for calls from other apps only: agent calls that set it are refused, because the platform records agents' tool inputs.",
 			InputSchema: schemaObject(map[string]any{
 				"id":        map[string]any{"type": "integer"},
 				"cmd":       map[string]any{"type": "string"},
 				"timeout_s": map[string]any{"type": "integer"},
+				"stdin":     map[string]any{"type": "string", "writeOnly": true, "description": "Apps only; never set this as an agent. Text sent to the command's standard input exactly as given (UTF-8, up to 64 KiB, no newline added), then closed. The command's output is returned as is, so it must not print a secret."},
 			}, []string{"id", "cmd"}),
-			Handler: a.toolRunCommand,
+			HandlerCtx: a.toolRunCommand,
 		},
 		{
 			Name: "instance_upload_file",
@@ -454,11 +465,26 @@ func (a *App) toolUpgrade(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	return res, nil
 }
 
-func (a *App) toolRunCommand(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRunCommand(callCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := int64Arg(args, "id")
 	cmd := strArg(args, "cmd")
 	if cmd == "" {
 		return nil, errors.New("cmd required")
+	}
+	stdin := ""
+	if raw := args["stdin"]; raw != nil {
+		// Agent tool inputs are kept in the platform's telemetry, so a secret
+		// must not come this way. Calls from other apps are not recorded.
+		if c := sdk.CallerFrom(callCtx); c != nil && c.AgentID > 0 && c.AppInstallID == 0 {
+			return nil, errors.New("stdin is only accepted from other apps: agent tool inputs are recorded by the platform. If you sent a secret, replace it")
+		}
+		var ok bool
+		if stdin, ok = raw.(string); !ok {
+			return nil, errors.New("stdin must be a string")
+		}
+		if len(stdin) > maxCommandStdinBytes {
+			return nil, errCommandStdinTooLarge
+		}
 	}
 	timeout := time.Duration(intArg(args, "timeout_s", 30)) * time.Second
 	inst, err := dbGetInstance(ctx.AppDB(), id)
@@ -468,12 +494,12 @@ func (a *App) toolRunCommand(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	var output string
 	var exit int
 	if inst.IsLocal() {
-		output, exit, err = runLocal(cmd, timeout)
+		output, exit, err = runLocalWithStdin(cmd, stdin, timeout)
 	} else {
 		if inst.Status != "ready" {
 			return nil, fmt.Errorf("instance not ready (status=%s)", inst.Status)
 		}
-		output, exit, err = runSSH(inst, cmd, timeout)
+		output, exit, err = runSSHWithStdin(inst, cmd, stdin, timeout)
 	}
 	res := map[string]any{
 		"id":        id,

@@ -35,9 +35,13 @@ import (
 
 const (
 	maxCommandOutputBytes = 1 << 20
+	maxCommandStdinBytes  = 64 << 10
 	maxFileTransferBytes  = 16 << 20
 	maxEncodedFileBytes   = ((maxFileTransferBytes + 2) / 3) * 4
 )
+
+// stdin may hold a secret, so errors about it never include its content.
+var errCommandStdinTooLarge = fmt.Errorf("stdin exceeds the %d byte limit", maxCommandStdinBytes)
 
 // generateSSHKeypair creates a fresh Ed25519 keypair. Private key is
 // PEM-encoded OpenSSH format; public key is OpenSSH authorized_keys
@@ -342,6 +346,14 @@ var dialAdministrativeSSH = dialSSH
 // runSSH executes exactly once on a dedicated connection. A timeout can
 // safely close this transport without affecting another command or tunnel.
 func runSSH(inst *Instance, cmd string, timeout time.Duration) (output string, exitCode int, err error) {
+	return runSSHWithStdin(inst, cmd, "", timeout)
+}
+
+// runSSHWithStdin also sends stdin to the command, then closes its input.
+func runSSHWithStdin(inst *Instance, cmd, stdin string, timeout time.Duration) (output string, exitCode int, err error) {
+	if len(stdin) > maxCommandStdinBytes {
+		return "", -1, errCommandStdinTooLarge
+	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -359,7 +371,7 @@ func runSSH(inst *Instance, cmd string, timeout time.Duration) (output string, e
 		stop := context.AfterFunc(inst.workContext, func() { _ = boundClient.Close() })
 		defer stop()
 	}
-	return runSSHOnce(client, cmd, timeout-time.Since(started))
+	return runSSHOnceWithStdin(client, cmd, stdin, timeout-time.Since(started))
 }
 
 type sshSessionOpenError struct{ error }
@@ -385,6 +397,10 @@ func boundedSSHSession(client *ssh.Client, timeout time.Duration) (*ssh.Session,
 // on the supplied client, run cmd, return combined output + exit
 // code. Doesn't touch the pool.
 func runSSHOnce(client *ssh.Client, cmd string, timeout time.Duration) (string, int, error) {
+	return runSSHOnceWithStdin(client, cmd, "", timeout)
+}
+
+func runSSHOnceWithStdin(client *ssh.Client, cmd, stdin string, timeout time.Duration) (string, int, error) {
 	started := time.Now()
 	session, cleanup, err := boundedSSHSession(client, timeout)
 	if err != nil {
@@ -403,7 +419,28 @@ func runSSHOnce(client *ssh.Client, cmd string, timeout time.Duration) (string, 
 		return "", -1, err
 	}
 	done := make(chan error, 1)
-	go func() { done <- session.Run(wrapSSHCommand(cmd, marker)) }()
+	if stdin == "" {
+		go func() { done <- session.Run(wrapSSHCommand(cmd, marker)) }()
+	} else {
+		// session.Stdin would report a command that exits without reading
+		// all of its input as failed (EOF) even when it exited 0. Writing
+		// the input here leaves the exit status as the only result.
+		input, err := session.StdinPipe()
+		if err != nil {
+			return "", -1, err
+		}
+		go func() {
+			if err := session.Start(wrapSSHCommand(cmd, marker)); err != nil {
+				done <- err
+				return
+			}
+			go func() {
+				_, _ = io.WriteString(input, stdin)
+				_ = input.Close()
+			}()
+			done <- session.Wait()
+		}()
+	}
 	select {
 	case <-ctx.Done():
 		// Closing the transport bounds session/channel waits. The remote

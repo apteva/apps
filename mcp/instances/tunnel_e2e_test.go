@@ -63,7 +63,7 @@ func TestReverseTunnelEndToEnd(t *testing.T) {
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null
 apt-get install -y -qq openssh-server openssh-client sudo iproute2 procps netcat-openbsd socat curl >/dev/null
-mkdir -p /run/sshd
+mkdir -p /run/sshd && chmod 0755 /run/sshd
 /usr/sbin/sshd
 `
 	for _, name := range []string{server, machine} {

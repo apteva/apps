@@ -180,16 +180,48 @@ Turning it on:
 Limits on each port:
 
 - `allowed_cidrs`: up to 16 source addresses or CIDRs. Empty means any source.
-- `max_connections`: concurrent connections, 1-100, default 10.
+- `max_connections`: concurrent customer connections, 1-100, default 10. (Before
+  0.24.0 each one counted twice, so 10 allowed about 5.)
 - New connections: at most 20 per minute per source address.
 - New connections are logged with their source; repeated refusals from one
   source are logged once per minute.
 
-Calling it again while on updates the limits without changing the port.
+Calling it again while on updates the limits without changing the port. Send
+both limits every time: omitted ones return to any source and 10 connections.
 Turning it off closes the port, its live sessions and its firewall rule.
 `instance_get` and `instance_list` report `public_ssh: {enabled, host, port,
-allowed_cidrs, max_connections, firewall}` for tunnel machines, and every
-change emits `instance.public_ssh_changed`.
+allowed_cidrs, max_connections, firewall}` for tunnel machines, with
+`paused: true` while paused, and every change emits
+`instance.public_ssh_changed`.
+
+### Pause and resume
+
+`instance_public_ssh_pause(id, paused)`, or `POST
+/api/instances/<id>/public-ssh/pause` with `{"paused": true}`, cuts and restores
+access without contacting the machine, so it works when the machine's
+administrator is the person being cut off.
+
+- Pause closes the public port and all live sessions. The port number, limits
+  and firewall rule are kept, and the management tunnel keeps running. A
+  restart stays paused.
+- Resume reopens the same port. If the port cannot be opened, public SSH stays
+  paused and the call returns the reason.
+- `instance_public_ssh_set(enabled: true)` on a paused machine saves the new
+  limits without resuming. `enabled: false` and destroy free the port.
+- Both calls are safe to repeat. They fail when public SSH is off.
+- `enabled` stays true while paused: check `paused` before giving out the
+  address.
+
+Limits to know about:
+
+- Resume does not check again that the machine accepts keys only. Someone with
+  `sudo` on the machine can allow password logins, which then work through the
+  public port.
+- Pause closes connections through the public port only. Programs left running
+  on the machine, and other ways in such as its own VPN, are not affected.
+
+If turning public SSH off fails at the server's firewall, the port stays closed
+and paused, including after a restart. Repeat `enabled: false` to finish.
 
 ## Online status
 
@@ -237,7 +269,7 @@ back at its gateway URL, which must be HTTPS or a loopback address.
 
 `go test ./...` covers the command builders, registration, port allocation,
 resume, destroy, presence, migrations, public SSH (on and off, limits,
-restore after a restart, port reuse) and host key checks.
+restore after a restart, port reuse, pause and resume), command input and host key checks.
 
 `RUN_TUNNEL_E2E=1 go test -run TestReverseTunnelEndToEnd` runs the server
 setup and the machine enrollment against real OpenSSH in Docker. It checks:

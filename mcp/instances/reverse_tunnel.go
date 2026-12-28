@@ -62,6 +62,8 @@ type reverseTunnel struct {
 	PublicCIDRs          string
 	PublicMaxConnections int
 	PublicFirewall       string
+	// Paused (0.24.0): the port stays reserved but nothing listens on it.
+	PublicPaused bool
 }
 
 func loadReverseTunnelConfig(config sdk.Config) (reverseTunnelConfig, error) {
@@ -433,7 +435,7 @@ func installIdentity(db *sql.DB) (string, error) {
 }
 
 func listReverseTunnels(db *sql.DB) ([]reverseTunnel, error) {
-	rows, err := db.Query(`SELECT instance_id, port, local_ssh_port, public_key, credential_ref, server_host, server_port, server_known_hosts, public_port, public_cidrs, public_max_connections, public_firewall FROM reverse_tunnels ORDER BY port`)
+	rows, err := db.Query(`SELECT instance_id, port, local_ssh_port, public_key, credential_ref, server_host, server_port, server_known_hosts, public_port, public_cidrs, public_max_connections, public_firewall, public_paused FROM reverse_tunnels ORDER BY port`)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +443,7 @@ func listReverseTunnels(db *sql.DB) ([]reverseTunnel, error) {
 	var out []reverseTunnel
 	for rows.Next() {
 		var t reverseTunnel
-		if err := rows.Scan(&t.InstanceID, &t.Port, &t.LocalSSHPort, &t.PublicKey, &t.CredentialRef, &t.ServerHost, &t.ServerPort, &t.ServerKnownHosts, &t.PublicPort, &t.PublicCIDRs, &t.PublicMaxConnections, &t.PublicFirewall); err != nil {
+		if err := rows.Scan(&t.InstanceID, &t.Port, &t.LocalSSHPort, &t.PublicKey, &t.CredentialRef, &t.ServerHost, &t.ServerPort, &t.ServerKnownHosts, &t.PublicPort, &t.PublicCIDRs, &t.PublicMaxConnections, &t.PublicFirewall, &t.PublicPaused); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -451,8 +453,8 @@ func listReverseTunnels(db *sql.DB) ([]reverseTunnel, error) {
 
 func getReverseTunnel(db *sql.DB, instanceID int64) (*reverseTunnel, error) {
 	var t reverseTunnel
-	err := db.QueryRow(`SELECT instance_id, port, local_ssh_port, public_key, credential_ref, server_host, server_port, server_known_hosts, public_port, public_cidrs, public_max_connections, public_firewall FROM reverse_tunnels WHERE instance_id=?`, instanceID).
-		Scan(&t.InstanceID, &t.Port, &t.LocalSSHPort, &t.PublicKey, &t.CredentialRef, &t.ServerHost, &t.ServerPort, &t.ServerKnownHosts, &t.PublicPort, &t.PublicCIDRs, &t.PublicMaxConnections, &t.PublicFirewall)
+	err := db.QueryRow(`SELECT instance_id, port, local_ssh_port, public_key, credential_ref, server_host, server_port, server_known_hosts, public_port, public_cidrs, public_max_connections, public_firewall, public_paused FROM reverse_tunnels WHERE instance_id=?`, instanceID).
+		Scan(&t.InstanceID, &t.Port, &t.LocalSSHPort, &t.PublicKey, &t.CredentialRef, &t.ServerHost, &t.ServerPort, &t.ServerKnownHosts, &t.PublicPort, &t.PublicCIDRs, &t.PublicMaxConnections, &t.PublicFirewall, &t.PublicPaused)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
