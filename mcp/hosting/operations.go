@@ -49,6 +49,9 @@ var stepTimeouts = map[string]time.Duration{
 	"device_handover": 5 * time.Minute,
 	"device_stop":     15 * time.Minute,
 	"device_close":    15 * time.Minute,
+	// Mobile was cut off mid-reboot, or the phone has not come back yet.
+	"device_reboot":       15 * time.Minute,
+	"device_verify_clean": 15 * time.Minute,
 }
 
 // errPending means the step has not finished yet and should be polled again.
@@ -175,7 +178,7 @@ func (a *App) drive(ctx *sdk.AppCtx, id string) {
 			a.finishOperation(ctx, op, token)
 			return
 		}
-		step := op.Steps[op.Step]
+		step, failed := op.Steps[op.Step], op
 		stop := keepLease(db, op.ID, token)
 		runErr := a.runStep(ctx, op, step)
 		stop()
@@ -197,7 +200,11 @@ func (a *App) drive(ctx *sdk.AppCtx, id string) {
 		case errors.As(runErr, &p):
 			if started, ok := parseSQLTime(op.StepStartedAt); ok {
 				if limit, has := stepTimeouts[step]; has && now().Sub(started) > limit {
-					a.failOperation(ctx, op, token, step, fmt.Errorf("%s did not finish within %s (%s)", step, limit, p.reason))
+					cause := fmt.Errorf("%s did not finish within %s (%s)", step, limit, p.reason)
+					if op = a.retryReset(ctx, op, token, step, cause); op != nil {
+						continue
+					}
+					a.failOperation(ctx, failed, token, step, cause)
 					return
 				}
 			}
@@ -208,7 +215,10 @@ func (a *App) drive(ctx *sdk.AppCtx, id string) {
 			waitOperation(db, op, token, step, p.reason, next)
 			return
 		default:
-			a.failOperation(ctx, op, token, step, runErr)
+			if op = a.retryReset(ctx, op, token, step, runErr); op != nil {
+				continue
+			}
+			a.failOperation(ctx, failed, token, step, runErr)
 			return
 		}
 	}
@@ -276,6 +286,38 @@ func waitOperation(db *sql.DB, op *Operation, token, step, reason string, next t
 	_, _ = db.Exec(`UPDATE hosting_operations SET status='waiting', not_before=?, lease_token='', lease_until=NULL, log_json=?, error=?, updated_at=?
 		WHERE id=? AND lease_token=? AND status='running'`,
 		sqlTime(next), logJSON, "", sqlTime(now()), op.ID, token)
+}
+
+// maxResetRetries is how often a phone reset starts over by itself.
+const maxResetRetries = 1
+
+// retryReset starts a phone reset over from its first step after a failed
+// clean, reboot or verify, once per run, and returns the restarted run. It
+// returns nil when the failure stands: another kind of run, no retry left, or
+// a cause a second clean cannot cure.
+func (a *App) retryReset(ctx *sdk.AppCtx, op *Operation, token, step string, cause error) *Operation {
+	var final *errFinal
+	if !isPhoneReset(op.Steps) || op.AutoRetries >= maxResetRetries || errors.As(cause, &final) {
+		return nil
+	}
+	switch step {
+	case "device_clean", "device_reboot", "device_verify_clean":
+	default:
+		return nil
+	}
+	db, t := ctx.AppDB(), now()
+	res, err := db.Exec(`UPDATE hosting_operations SET step=0, auto_retries=auto_retries+1, step_started_at=?, lease_until=?, error='', log_json=?, updated_at=?
+		WHERE id=? AND lease_token=? AND status='running' AND auto_retries<?`,
+		sqlTime(t), sqlTime(t.Add(leaseDuration)), appendLog(op, step, "retrying", "starting the reset over: "+cause.Error()), sqlTime(t), op.ID, token, maxResetRetries)
+	if rowsAffected(res, err) != 1 {
+		return nil
+	}
+	ctx.Logger().Warn("hosting phone reset failed; trying once more", "operation_id", op.ID, "machine_id", op.MachineID, "step", step, "err", cause)
+	fresh, err := dbOperationGet(db, op.ID)
+	if err != nil || fresh == nil || fresh.LeaseToken != token {
+		return nil
+	}
+	return fresh
 }
 
 // failOperation stops the run for operator review. A pool machine involved
@@ -535,13 +577,19 @@ func (a *App) retryOperation(ctx *sdk.AppCtx, id string, reviewed bool, actorNam
 	if op.Kind == OpPassword {
 		return nil, errPasswordAgain
 	}
+	step, steps := op.Step, op.Steps
+	if isPhoneReset(op.Steps) {
+		// Someone may have used the phone to fix it, and the session is likely
+		// gone: do the whole reset again, with today's steps.
+		step, steps = 0, deviceResetSteps
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE hosting_operations SET status='queued', attempts=attempts+1, error='', not_before=NULL, step_started_at=NULL, finished_at=NULL,
-		log_json=?, actor=?, updated_at=? WHERE id=? AND status='failed'`, appendLog(op, op.Current, "retry", "reviewed by "+actorName), actorName, sqlTime(now()), id); err != nil {
+	if _, err := tx.Exec(`UPDATE hosting_operations SET status='queued', step=?, steps_json=?, auto_retries=0, attempts=attempts+1, error='', not_before=NULL, step_started_at=NULL, finished_at=NULL,
+		log_json=?, actor=?, updated_at=? WHERE id=? AND status='failed'`, step, jsonOrEmpty(steps, "[]"), appendLog(op, op.Current, "retry", "reviewed by "+actorName), actorName, sqlTime(now()), id); err != nil {
 		return nil, err
 	}
 	if op.MachineID > 0 {

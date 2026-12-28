@@ -12,7 +12,7 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-// ─── Fake Mobile (as of Mobile 0.10.0, unchanged by Hosting) ─────────────
+// ─── Fake Mobile (as of Mobile 0.17.2, unchanged by Hosting) ─────────────
 
 type fakeSession struct {
 	ID, Device, Status, CallerRef, EndReason string
@@ -38,6 +38,11 @@ type fakeMobile struct {
 	notUndone map[string][]string // device → what clean reports it cannot undo
 	system    map[string]bool     // Mobile's clean_system_apps
 	wakes     []string            // devices woken
+	actions   []string            // mobile_device actions, in order
+	reboots   []string            // devices rebooted
+	rebootErr []error             // what the next reboots return (nil: fine)
+	onReboot  func(device string) // the phone after its restart
+	onStop    func()              // each mobile_session stop
 }
 
 func newFakeMobile(ids ...string) *fakeMobile {
@@ -137,6 +142,9 @@ func (f *fakeMobile) handle(tool string, in map[string]any) (any, error) {
 			}
 			f.end(sid, map[string]string{"close": "closed", "stop": "stopped"}[strFromAny(in["action"])])
 			if in["action"] == "stop" {
+				if f.onStop != nil {
+					f.onStop()
+				}
 				return map[string]any{"stopped": []string{sid}, "count": 1}, nil
 			}
 			return map[string]any{"session": f.view(s)}, nil
@@ -147,7 +155,21 @@ func (f *fakeMobile) handle(tool string, in map[string]any) (any, error) {
 			return nil, errors.New("session_inactive: session is not active")
 		}
 		dev := s.Device
+		f.actions = append(f.actions, strFromAny(in["action"])+" "+s.ID)
 		switch strFromAny(in["action"]) {
+		case "reboot":
+			f.reboots = append(f.reboots, dev)
+			if len(f.rebootErr) > 0 {
+				err := f.rebootErr[0]
+				f.rebootErr = f.rebootErr[1:]
+				if err != nil {
+					return nil, err
+				}
+			}
+			if f.onReboot != nil {
+				f.onReboot(dev)
+			}
+			return map[string]any{"ready": true, "session_id": s.ID}, nil
 		case "baseline_capture":
 			f.baselines[dev] = []string{"com.whatsapp", "org.mozilla.firefox"}
 			if f.apps != nil {
@@ -550,7 +572,7 @@ func TestMigration009KeepsMachines(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	for _, f := range []string{"migrations/009_app_managed.sql", "migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql"} {
+	for _, f := range []string{"migrations/009_app_managed.sql", "migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql", "migrations/013_phone_reset_retry.sql"} {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
@@ -787,7 +809,7 @@ func TestMigration010RecordsRentedPhoneOwner(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	for _, f := range []string{"migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql"} {
+	for _, f := range []string{"migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql", "migrations/013_phone_reset_retry.sql"} {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

@@ -815,6 +815,7 @@ type Operation struct {
 	NotBefore     string          `json:"not_before,omitempty"`
 	StepStartedAt string          `json:"step_started_at,omitempty"`
 	Attempts      int             `json:"attempts"`
+	AutoRetries   int             `json:"auto_retries,omitempty"`
 	Error         string          `json:"error"`
 	Log           []OperationLog  `json:"log"`
 	Actor         string          `json:"actor"`
@@ -833,14 +834,14 @@ type OperationLog struct {
 }
 
 const operationSelect = `SELECT id, kind, COALESCE(tenant_id,''), COALESCE(machine_id,0), COALESCE(instance_id,0), steps_json, step, status, lease_token,
-	COALESCE(lease_until,''), COALESCE(not_before,''), COALESCE(step_started_at,''), attempts, error, log_json, actor, created_at, updated_at, COALESCE(finished_at,'')
+	COALESCE(lease_until,''), COALESCE(not_before,''), COALESCE(step_started_at,''), attempts, auto_retries, error, log_json, actor, created_at, updated_at, COALESCE(finished_at,'')
 	FROM hosting_operations`
 
 func scanOperation(row rowScanner) (*Operation, error) {
 	var o Operation
 	var steps, logs string
 	if err := row.Scan(&o.ID, &o.Kind, &o.TenantID, &o.MachineID, &o.InstanceID, &steps, &o.Step, &o.Status, &o.LeaseToken,
-		&o.LeaseUntil, &o.NotBefore, &o.StepStartedAt, &o.Attempts, &o.Error, &logs, &o.Actor, &o.CreatedAt, &o.UpdatedAt, &o.FinishedAt); err != nil {
+		&o.LeaseUntil, &o.NotBefore, &o.StepStartedAt, &o.Attempts, &o.AutoRetries, &o.Error, &logs, &o.Actor, &o.CreatedAt, &o.UpdatedAt, &o.FinishedAt); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(steps), &o.Steps)

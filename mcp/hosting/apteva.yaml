@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: hosting
 display_name: Hosting
-version: 2.8.0
+version: 2.9.0
 description: |
   Tenants on containers and machines. Hosting gives each customer a
   container or a whole machine and runs its lifecycle: set up, grant SSH
@@ -48,9 +48,9 @@ requires:
       optional: true
       reason: pool machines and on-demand machines
     - name: mobile
-      version: ">=0.12.0"
+      version: ">=0.17.2"
       optional: true
-      reason: phone pools (managed_by mobile); 0.12.0 for wake, lock state and the full baseline
+      reason: phone pools (managed_by mobile); 0.17.2 to reboot a phone after cleaning it, in the same session
 
 provides:
   http_routes:
@@ -117,7 +117,7 @@ provides:
     - name: hosting_machine_inspect
       description: "Check a machine without a tenant: install Hosting's SSH profile and reset helpers, run preflight, and confirm no customer account survives. On a phone: record its baseline the first time (capture_baseline records it again) and verify it matches. A phone with a PIN, pattern or password, more than one user, or a baseline from before Mobile 0.12.0 is refused."
     - name: hosting_machine_clean
-      description: "Erase a macOS machine (or clean a phone back to its baseline) without a tenant, verify it is clean and put it back on sale. Needs confirm equal to the machine id."
+      description: "Erase a macOS machine (or clean a phone back to its baseline and reboot it) without a tenant, verify it is clean and put it back on sale. Needs confirm equal to the machine id."
     - name: hosting_machine_set_maintenance
       description: "Take an available machine off sale (maintenance=true) or put it back (false) without re-inspecting."
     - name: hosting_machine_quarantine
@@ -131,7 +131,7 @@ provides:
     - name: hosting_operation_list
       description: "List runs. Filters: tenant_id, machine_id, status."
     - name: hosting_operation_retry
-      description: "Retry a failed run after reviewing the machine and the log. Needs reviewed=true."
+      description: "Retry a failed run after reviewing the machine and the log. A phone reset starts over from its first step. Needs reviewed=true."
   ui_panels:
     - slot: project.page
       label: Hosting

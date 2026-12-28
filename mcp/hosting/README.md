@@ -154,13 +154,21 @@ Phone pools need Mobile 0.12.0 or later.
 - **Release** (and `hosting_machine_clean`): stop the session, open a new
   one, run Mobile's `clean` with `clear_data` = every third-party app in the
   baseline plus the system apps in the pool's profiles' `clear_system_apps`
-  (in batches of 50, Mobile's limit), then `verify_clean`. Each system app
-  must also be in Mobile's `clean_system_apps` operator setting; Mobile
-  refuses any other, and the release fails. `verify_clean` cannot see app
+  (in batches of 50, Mobile's limit), then `reboot`, then `verify_clean` in
+  the same session. The reboot closes anything still running, so the check
+  covers the state the next renter gets. Each system app must also be in
+  Mobile's `clean_system_apps` (with a remote runner: its
+  `-clean-system-apps` flag, the app setting only covers local phones);
+  Mobile refuses any other, and the release fails. `verify_clean` cannot see app
   data, so the release fails if Mobile does not report every app's data
   cleared, and also if `clean` lists anything in `not_undone` (a PIN or a
-  Bluetooth pairing the renter added, which Mobile cannot remove). A failed
-  release quarantines the phone; a phone that still differs from its
+  Bluetooth pairing the renter added, which Mobile cannot remove).
+  When clean, reboot or verify fails, the whole reset runs once more by
+  itself (`auto_retries` and a `retrying` line in the run log). It does not
+  when a second try cannot help: a system app missing from Mobile's list, a
+  PIN, a Bluetooth pairing, an extra user, a session someone ended, or a
+  Mobile without `reboot`. After that a failed
+  release quarantines the phone and emits `hosting.machine.quarantined`; a phone that still differs from its
   baseline (including `lock_changed`) is quarantined with the differences;
   otherwise it goes back on sale.
 - **Inspect** records the baseline only when the phone has none. Pass
@@ -390,6 +398,30 @@ reinstall, swap phone, release, run log), machines (pools, phone pools,
 execution switch, add, inspect, validate, maintenance, quarantine, clean,
 remove, reviewed retry, resolve a stuck tenant, confirm a wipe)
 and profiles (with availability).
+
+## Upgrading to 2.9.0
+
+Phone resets (release, `hosting_machine_clean`, `force_clean`) now restart
+the phone between clean and verify, and start over once by themselves when
+that fails. Macs and containers are unchanged. Migration 013 adds one column.
+
+1. Upgrade the Mobile app and its runner together to 0.17.2 or later first.
+   With an older one every reset fails at `device_reboot` and quarantines
+   the phone.
+2. A phone must reconnect by itself after a restart. Test one release per
+   model and connection: wireless debugging can switch off on a restart.
+3. To clear system apps, list them in Mobile first, then in the profile's
+   `clear_system_apps`. `hosting_profile_upsert` replaces all settings, so
+   send the existing ones too.
+
+`hosting_operation_retry` on a phone reset now repeats the whole reset
+instead of continuing at the failed step. Runs already in progress keep the
+steps they started with.
+
+Hosting sends no email or push itself: subscribe to
+`hosting.machine.quarantined` (`machine_id`, `pool_key`, `device_ref`,
+`reason`) for alerts. It fires after the second failure, not the first, and
+not for `hosting_machine_quarantine`.
 
 ## Upgrading to 2.8.0
 
