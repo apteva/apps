@@ -205,8 +205,8 @@ func (a *App) syncSocialReleaseWith(ctx *sdk.AppCtx, original Release, post map[
 
 // Retry parent aggregation even when release data is unchanged after a restart.
 // The rule itself lives in settleItem, shared with every release write.
-func (a *App) syncSocialParent(ctx *sdk.AppCtx, itemID int64) error {
-	_, _, err := a.settleItem(ctx, ctx.CurrentProject(), itemID)
+func (a *App) syncSocialParent(ctx *sdk.AppCtx, itemID int64, before []Release) error {
+	_, _, err := a.settleItem(ctx, ctx.CurrentProject(), itemID, before)
 	return err
 }
 
@@ -281,12 +281,13 @@ func (a *App) runSocialSync(runCtx context.Context, ctx *sdk.AppCtx) error {
 		}
 		failure := a.socialFailure(ctx, r, post)
 		a.writes.Lock()
+		before := releasesOf(ctx.AppDB(), ctx.CurrentProject(), r.ItemID)
 		saved, changed, syncErr := a.syncSocialReleaseWith(ctx, r, post, failure)
 		if syncErr == nil {
 			if changed {
 				a.emitRelease(ctx, ctx.CurrentProject(), "release.refreshed", saved)
 			}
-			syncErr = a.syncSocialParent(ctx, r.ItemID)
+			syncErr = a.syncSocialParent(ctx, r.ItemID, before)
 		}
 		a.writes.Unlock()
 		if syncErr != nil {
@@ -299,5 +300,5 @@ func (a *App) runSocialSync(runCtx context.Context, ctx *sdk.AppCtx) error {
 func (a *App) runMaintenance(runCtx context.Context, ctx *sdk.AppCtx) error {
 	syncErr := a.runSocialSync(runCtx, ctx)
 	dueErr := a.runDueScanner(runCtx, ctx)
-	return errors.Join(syncErr, dueErr)
+	return errors.Join(syncErr, dueErr, a.runReadyScanner(runCtx, ctx))
 }

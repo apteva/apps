@@ -10,7 +10,7 @@ type Props = {
 };
 
 export type AttentionEntry = {
-  kind: "failed" | "needs_approval" | "overdue" | "broken_media" | "gap" | "status_behind";
+  kind: "failed" | "needs_approval" | "overdue" | "deadline" | "broken_media" | "gap" | "status_behind";
   label: string;
   item_id?: number;
   release_id?: number;
@@ -40,7 +40,7 @@ const setting = <T,>(settings: Record<string, unknown> | undefined, key: string,
 };
 
 const tone: Record<string, string> = {
-  failed: "error", needs_approval: "warn", overdue: "warn", broken_media: "warn", gap: "info", status_behind: "muted",
+  failed: "error", needs_approval: "warn", overdue: "warn", deadline: "warn", broken_media: "warn", gap: "info", status_behind: "muted",
 };
 
 export const whenLabel = (value?: string, now = new Date()) => {
@@ -85,9 +85,9 @@ const css = `
 .ea-widget .ea-more{padding:7px 14px;font-size:10px;color:var(--color-text-muted,#999);border-top:1px solid var(--color-border,#303030)}
 `;
 
-const ORDER: AttentionEntry["kind"][] = ["failed", "needs_approval", "overdue", "broken_media", "gap", "status_behind"];
+const ORDER: AttentionEntry["kind"][] = ["failed", "needs_approval", "overdue", "deadline", "broken_media", "gap", "status_behind"];
 const COUNT_LABEL: Record<string, string> = {
-  failed: "failed", needs_approval: "need approval", overdue: "overdue", broken_media: "broken media", gap: "gaps", status_behind: "status behind",
+  failed: "failed", needs_approval: "need approval", overdue: "overdue", deadline: "past deadline", broken_media: "broken media", gap: "gaps", status_behind: "status behind",
 };
 
 export default function EditorialAttentionWidget(props: Props) {

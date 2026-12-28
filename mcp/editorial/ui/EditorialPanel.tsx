@@ -66,6 +66,8 @@ type Item = {
   tags: string[];
   fields: Record<string, unknown>;
   archived: boolean;
+  // Computed by the server: where the post's channels stand.
+  delivery?: { state: string; label: string };
   // Computed by the server: the item's own date, else its earliest release date.
   effective_planned_at?: string;
   // Optional media. Reads also list attachments as entries marked
@@ -312,6 +314,18 @@ function ChannelChips({ releases, compact = false }: { releases?: readonly Chann
   );
 }
 
+// Says how far delivery got, only when the status does not already say it.
+const deliveryTones: Record<string, string> = { failed: "error", partial: "info", scheduled: "info", published: "success" };
+export function DeliveryLabel({ item }: { item: Pick<Item, "status" | "delivery"> }) {
+  const d = item.delivery;
+  if (!d || d.state === "planned" || d.label.toLowerCase() === item.status.toLowerCase()) return null;
+  return (
+    <span className="delivery" data-tone={deliveryTones[d.state]}>
+      {d.label}
+    </span>
+  );
+}
+
 // Results keys Editorial understands. Everything else is shown read-only and
 // never written back from the panel.
 const knownResultKeys = new Set(["execution", "social_delivery", "social", "campaigns", "metrics"]);
@@ -374,6 +388,7 @@ const styles = `
 .editorial .shell-header{display:flex;align-items:center;gap:12px;min-height:45px;padding:0 16px;border-bottom:1px solid var(--border);flex-shrink:0}.editorial .identity{display:flex;gap:7px;align-items:center;font-weight:600}.editorial .identity-divider{height:20px;width:1px;background:var(--border)}.editorial .tabs{display:flex;align-self:stretch;gap:4px;align-items:stretch}.editorial .tab{padding:10px 12px 8px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--text-muted);white-space:nowrap}.editorial .tab:hover{color:var(--text);background:var(--bg-hover)}.editorial .tab.selected{color:var(--accent);border-bottom-color:var(--accent)}.editorial .actions{margin-left:auto;display:flex;align-items:center;gap:8px}.editorial .button{border:1px solid var(--border);border-radius:4px;background:transparent;padding:5px 10px;white-space:nowrap}.editorial .button:hover{background:var(--bg-hover)}.editorial .primary{background:var(--accent);color:var(--bg);border-color:transparent;font-weight:600}.editorial .primary:hover{background:var(--accent-hover)}.editorial .quiet{border-color:transparent;color:var(--text-muted)}.editorial .link-button{padding:0;border:0;background:transparent;color:var(--accent);text-align:left}.editorial .icon-button{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;padding:0}.editorial .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--border);flex-shrink:0}.editorial .search{width:230px}.editorial input,.editorial select,.editorial textarea{min-width:0;max-width:100%;background:var(--bg-input);border:1px solid var(--border);border-radius:4px;padding:6px 8px;color:var(--text)}.editorial input::placeholder,.editorial textarea::placeholder{color:var(--text-dim)}.editorial textarea{resize:vertical}.editorial .summary{display:flex;gap:16px;align-items:center;padding:7px 16px;border-bottom:1px solid var(--border);color:var(--text-muted);font-size:11px}.editorial .summary strong{color:var(--text);font-weight:500}.editorial .workspace{display:flex;flex:1;min-height:0;overflow:hidden}.editorial .main{flex:1;min-width:0;overflow:auto}.editorial .pad{padding:16px}.editorial .pill{display:inline-flex;align-items:center;border-radius:4px;padding:2px 6px;font-size:10px;white-space:nowrap;background:var(--bg-hover);color:var(--text-muted)}.editorial .error{padding:8px 12px;border:1px solid color-mix(in srgb,var(--error) 40%,var(--border));background:color-mix(in srgb,var(--error) 8%,var(--bg));color:var(--error);margin:10px 16px;border-radius:4px}.editorial .empty{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;padding:64px 24px;color:var(--text-muted)}.editorial .empty h2{color:var(--text)}
 .editorial .month-header{padding:12px 16px;display:flex;gap:8px;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;background:var(--bg);border-bottom:1px solid var(--border)}.editorial .calendar{display:grid;grid-template-columns:repeat(7,minmax(95px,1fr));min-width:665px}.editorial .weekday{padding:7px 10px;font-size:11px;color:var(--text-muted);border-bottom:1px solid var(--border);text-align:right}.editorial .calendar-day{min-height:100px;border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:6px}.editorial .calendar-day:nth-child(7n){border-right:0}.editorial .outside{background:var(--bg-card);color:var(--text-dim)}.editorial .day-number{display:flex;justify-content:flex-end;margin-bottom:5px}.editorial .day-number span{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:4px}.editorial .day-number .today{background:var(--accent);color:var(--bg);font-weight:600}.editorial .event{display:block;width:100%;text-align:left;border:1px solid var(--border);border-left:2px solid var(--accent);border-radius:3px;background:var(--bg-card);padding:5px 6px;margin-bottom:4px;font-size:11px}.editorial .event:hover{background:var(--bg-hover)}.editorial .event.release-event{border-left-color:var(--info)}.editorial .event.chosen{outline:1px solid var(--accent)}.editorial .board{display:flex;align-items:flex-start;gap:12px;padding:16px;min-height:100%}.editorial .column{width:240px;min-width:240px}.editorial .column-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;color:var(--text-muted)}.editorial .content-card{border:1px solid var(--border);border-radius:6px;background:var(--bg-card);padding:12px;margin-bottom:8px}.editorial .content-card.chosen{border-color:var(--accent)}.editorial .card-title{display:block;width:100%;text-align:left;border:0;background:transparent;padding:8px 0;color:var(--text);font-weight:500}.editorial .card-footer{display:flex;justify-content:space-between;align-items:center;margin-top:10px;color:var(--text-muted);font-size:11px}.editorial table{width:100%;border-collapse:collapse;white-space:nowrap}.editorial th{text-align:left;font-size:11px;font-weight:500;color:var(--text-muted);background:var(--bg-card);position:sticky;top:0}.editorial th,.editorial td{padding:10px 12px;border-bottom:1px solid var(--border)}.editorial tbody tr:hover{background:var(--bg-hover)}.editorial tr.chosen{background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .record-title{border:0;background:transparent;text-align:left;padding:0;font-weight:500;max-width:340px;display:block;color:var(--text)}
 .editorial .inspector{width:440px;max-width:100%;flex-shrink:0;border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;background:var(--bg)}.editorial .inspector-header{padding:12px 16px;border-bottom:1px solid var(--border)}.editorial .inspector-title{width:100%;font-size:16px;font-weight:600;margin-top:10px}.editorial .inspector-tabs{display:flex;gap:2px;padding:0 12px;border-bottom:1px solid var(--border)}.editorial .inspector-body{flex:1;overflow:auto;padding:16px}.editorial .inspector-footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-card)}.editorial .field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--text-muted);min-width:0}.editorial .field input,.editorial .field select,.editorial .field textarea{color:var(--text);font-size:12px}.editorial .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.editorial .wide{grid-column:1/-1}.editorial .stack{display:flex;flex-direction:column;gap:14px}.editorial .section{padding-top:16px;margin-top:16px;border-top:1px solid var(--border)}.editorial .brief{width:100%;min-height:300px;line-height:1.7}.editorial .key-value{display:grid;grid-template-columns:1fr 1.4fr 28px;gap:6px}.editorial .release-form{padding:12px;border-top:1px solid var(--border)}.editorial .history-row{padding:10px 0;border-bottom:1px solid var(--border)}.editorial .history-row summary{cursor:pointer}.editorial pre{font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--text-muted);padding:8px;background:var(--bg-input);border-radius:4px}.editorial .settings{padding:24px;max-width:900px;margin:auto}.editorial .settings-section{display:grid;grid-template-columns:220px 1fr;gap:24px;padding:20px 0;border-bottom:1px solid var(--border)}.editorial .settings-section textarea{width:100%}.editorial .connection{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}.editorial .date-picker{border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:5px;background:var(--bg-card)}.editorial .date-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-top:6px}.editorial .date-cell{border:0;background:transparent;padding:5px 0;text-align:center;border-radius:3px;font-size:11px}.editorial .date-cell:hover{background:var(--bg-hover)}.editorial .date-cell.selected{background:var(--accent);color:var(--bg)}.editorial .discard{padding:12px;background:var(--bg-card);border-bottom:1px solid var(--border)}
+.editorial .delivery{font-size:11px;color:var(--text-muted)}.editorial .delivery[data-tone=error]{color:var(--error)}.editorial .delivery[data-tone=info]{color:var(--info)}.editorial .delivery[data-tone=success]{color:var(--success)}
 .editorial .channel-chips{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}.editorial .channel-chip{display:inline-flex;align-items:center;gap:3px;--tone:var(--text-muted)}.editorial .channel-chip[data-tone=success]{--tone:var(--success)}.editorial .channel-chip[data-tone=info]{--tone:var(--info)}.editorial .channel-chip[data-tone=error]{--tone:var(--error)}.editorial .channel-chip[data-tone=dim]{--tone:var(--text-dim);opacity:.6}.editorial .state-dot{width:6px;height:6px;border-radius:50%;background:var(--tone);flex:none}.editorial .channel-chips.compact .ed-destination-name{position:absolute;clip-path:inset(50%);width:1px;height:1px}.editorial .event.part-event{border-left-color:var(--info);border-style:dashed;border-left-style:solid}.editorial .event .part-of{display:block;color:var(--text-muted);overflow-wrap:anywhere}.editorial .list-head{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--border)}.editorial .toggle{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:4px;padding:4px 9px;background:transparent;color:var(--text-muted)}.editorial .toggle[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .calendar-foot{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px}.editorial .channel-line{border:1px solid var(--border);border-radius:5px;background:var(--bg-card);margin-top:8px}.editorial .channel-line-main{display:flex;align-items:center;gap:8px;padding:9px 10px;flex-wrap:wrap}.editorial .channel-line-error{padding:0 10px 9px;color:var(--error);font-size:11px;overflow-wrap:anywhere}.editorial .channel-line .release-form{border-top:1px solid var(--border)}.editorial .quick-picks{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;padding:10px;border:1px dashed var(--border);border-radius:5px}.editorial .readout{display:grid;grid-template-columns:minmax(90px,auto) 1fr;gap:3px 12px;font-size:11px}.editorial .readout dt{color:var(--text-muted)}.editorial .readout dd{margin:0;overflow-wrap:anywhere}.editorial .result-block{border-top:1px solid var(--border);padding-top:10px}.editorial .result-block summary{cursor:pointer;color:var(--text-muted)}.editorial .note{padding:7px 10px;border-radius:4px;border:1px solid color-mix(in srgb,var(--warn) 40%,var(--border));background:color-mix(in srgb,var(--warn) 8%,var(--bg));font-size:11px}.editorial .more-details{margin-top:16px;border-top:1px solid var(--border);padding-top:12px}.editorial .more-details>summary{cursor:pointer;font-weight:600}.editorial .follow{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted)}
 @media(max-width:1000px){.editorial .identity span.app-title{display:none}.editorial .shell-header{gap:6px;padding:0 12px}.editorial .tab{padding-left:8px;padding-right:8px}.editorial .inspector{width:380px}}@media(max-width:760px){.editorial .shell-header{flex-wrap:wrap;padding:8px 12px}.editorial .tabs{order:3;width:100%;overflow:auto}.editorial .identity span.app-title{display:inline}.editorial .identity-divider{display:none}.editorial .inspector{position:absolute;right:0;top:0;bottom:0;z-index:5;width:min(440px,100%);box-shadow:-12px 0 24px var(--bg-overlay)}.editorial .settings-section{grid-template-columns:1fr;gap:10px}.editorial .toolbar .search{width:100%}}
 `;
@@ -648,7 +663,7 @@ function Planner({ appName, installId, projectId }: Props) {
       </button>
       <BrandBadge brands={settings?.brands || []} id={i.brand_id} />
       <div style={{ marginTop: 6 }}>
-        <ChannelChips releases={releasesByItem.get(i.id)} />
+        <ChannelChips releases={releasesByItem.get(i.id)} /> <DeliveryLabel item={i} />
       </div>
       {i.campaign && <p className="small muted truncate">{i.campaign}</p>}
       <div className="card-footer">
@@ -1019,7 +1034,7 @@ function Planner({ appName, installId, projectId }: Props) {
                             {label(i.format)}
                             {i.campaign && ` · ${i.campaign}`}
                           </span>
-                          <div><ChannelChips releases={releasesByItem.get(i.id)} /></div>
+                          <div><ChannelChips releases={releasesByItem.get(i.id)} /> <DeliveryLabel item={i} /></div>
                         </td>
                         <td>
                           <BrandBadge brands={brandList} id={i.brand_id} />
@@ -1347,6 +1362,7 @@ function Inspector({
       })),
     );
   const [detail, setDetail] = useState<{
+      item?: Item;
       releases: Release[];
       history: History[];
       history_truncated: boolean;
@@ -1604,6 +1620,7 @@ function Inspector({
           {draft.approval !== "not_required" && <Pill value={draft.approval} />}
           {draft.archived && <span className="pill">Archived</span>}
           <ChannelChips releases={active} />
+          <DeliveryLabel item={{ status: base.current.status, delivery: detail.item?.delivery }} />
         </div>
       </div>
       <nav className="inspector-tabs" aria-label="Content sections">
@@ -1761,7 +1778,8 @@ function Inspector({
             </div>
             <p className="small muted">
               Channels without their own date go out with the post. Editing
-              reviewed content resets approval to pending.
+              reviewed content resets approval to pending. Scheduled and
+              Published follow the channels, and need an approved post.
             </p>
             <details className="more-details">
               <summary>More details</summary>
@@ -2502,6 +2520,7 @@ function SettingsView({
       channels: settings.channels.join("\n"),
     }),
     [brands, setBrands] = useState<Brand[]>(settings.brands || []),
+    [stored, setStored] = useState({ statuses: settings.statuses, formats: settings.formats }),
     [revision, setRevision] = useState(settings.revision),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -2519,10 +2538,34 @@ function SettingsView({
         channels: split(draft.channels),
       });
       setRevision(s.revision);
+      setStored({ statuses: s.statuses, formats: s.formats });
       setMessage("Settings saved");
       await onSaved();
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Renaming saves at once, because it also moves the content using the name.
+  // Other unsaved edits on this page stay as they are.
+  const rename = async (kind: "statuses" | "formats", from: string, to: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      const s = await api("/settings", "PATCH", { revision, rename: { [kind]: { [from]: to } } });
+      setRevision(s.revision);
+      setStored({ statuses: s.statuses, formats: s.formats });
+      setDraft((d) => ({
+        ...d,
+        [kind]: [...new Set(split(d[kind]).map((v) => (v === from ? to : v)))].join("\n"),
+      }));
+      setMessage(`${label(from)} is now ${label(to)}`);
+      await onSaved();
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -2604,12 +2647,13 @@ function SettingsView({
             <h3>{k === "statuses" ? "Workflow statuses" : label(k)}</h3>
             <p className="small muted" style={{ marginTop: 5 }}>
               {k === "statuses"
-                ? "Board columns in display order. Keep statuses currently used by content."
+                ? "Board columns in display order. Ready, Scheduled and Published drive automation, so keep those names. To change a name that content uses, rename it here."
                 : k === "formats"
                   ? "Content types available to your team. The first entry is the default."
                   : "Suggested release channels. Releases can also use a custom channel."}
             </p>
           </div>
+          <div className="stack">
           <Field name={`${label(k)} · one per line`}>
             <textarea
               rows={6}
@@ -2620,6 +2664,15 @@ function SettingsView({
               }}
             />
           </Field>
+          {k !== "channels" && (
+            <RenameValue
+              name={k}
+              values={stored[k]}
+              disabled={busy}
+              onRename={(from, to) => rename(k, from, to)}
+            />
+          )}
+          </div>
         </section>
       ))}
       <section className="settings-section">
@@ -2659,6 +2712,54 @@ function SettingsView({
           </Button>
         </div>
       </section>
+    </div>
+  );
+}
+function RenameValue({
+  name,
+  values,
+  disabled,
+  onRename,
+}: {
+  name: string;
+  values: string[];
+  disabled: boolean;
+  onRename: (from: string, to: string) => Promise<boolean>;
+}) {
+  const [from, setFrom] = useState(""),
+    [to, setTo] = useState("");
+  const next = to.trim();
+  return (
+    <div className="row wrap">
+      <select aria-label={`Rename one of ${name}`} value={from} onChange={(e) => setFrom(e.target.value)}>
+        <option value="">Rename…</option>
+        {values.map((v) => (
+          <option key={v} value={v}>
+            {v}
+          </option>
+        ))}
+      </select>
+      {from && (
+        <>
+          <input
+            aria-label={`New name in ${name}`}
+            placeholder="New name"
+            value={to}
+            onChange={(e) => setTo(e.target.value)}
+          />
+          <Button
+            disabled={disabled || !next || next === from || /[,\n]/.test(next)}
+            onClick={async () => {
+              if (await onRename(from, next)) {
+                setFrom("");
+                setTo("");
+              }
+            }}
+          >
+            {values.includes(next) && next !== from ? "Merge content" : "Rename and move content"}
+          </Button>
+        </>
+      )}
     </div>
   );
 }

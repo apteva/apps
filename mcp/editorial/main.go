@@ -160,6 +160,9 @@ func properties(keys []string) map[string]any {
 				"persona_id":           map[string]any{"type": "integer", "minimum": 0, "description": "Optional Persona Studio identity; zero means no persona."},
 				"operating_profile":    map[string]any{"type": "object", "description": operatingProfileDoc},
 			}, "id", "name")}
+		case "rename":
+			names := map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}}
+			t = object(map[string]any{"statuses": names, "formats": names})
 		case "fields", "results":
 			t = map[string]any{"type": "object"}
 		case "media":
@@ -215,12 +218,12 @@ type toolSpec struct {
 // parameters against it.
 func toolSpecs() []toolSpec {
 	specs := []toolSpec{
-		{"items_list", "List planning items and releases with pagination. archived: false, true or all. brand_id: a brand ID, unassigned, or omit for all brands. unscheduled=true lists only posts nothing dates yet. Each item carries effective_planned_at: its own date, else the earliest date of its active releases. A release without its own date shows its item's date with planned_at_source item.", object(itemProperties([]string{"q", "brand_id", "status", "format", "owner", "campaign", "approval", "unscheduled", "limit", "offset"}))},
+		{"items_list", "List planning items and releases with pagination. archived: false, true or all. brand_id: a brand ID, unassigned, or omit for all brands. unscheduled=true lists only posts nothing dates yet. Each item carries effective_planned_at: its own date, else the earliest date of its active releases. A release without its own date shows its item's date with planned_at_source item. delivery sums up the post's channels, for example 2 of 3 published.", object(itemProperties([]string{"q", "brand_id", "status", "format", "owner", "campaign", "approval", "unscheduled", "limit", "offset"}))},
 		{"items_get", "Read an item and releases. Set include_history=false and include_results=false for bounded execution reads; field_keys optionally projects custom fields. Omitted options preserve legacy full detail.", object(detailProperties(), "id")},
 		{"items_create", "Create a planning item (a post) and, optionally, its channel releases in the same call: releases is a list like [{channel: \"Facebook\"}, {channel: \"TikTok\", planned_at: \"2026-12-05T18:00:00Z\"}]. A release without planned_at follows the item's date. Only title is required. Omit status and format to use the project's first configured values; call editorial_settings_get before supplying either. The approved value requires a reviewer. Finish reviewable content before approving because later content changes reset approval to pending. Dates: YYYY-MM-DD or RFC3339. No external action. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(itemProperties(itemFields), "title")},
-		{"items_update", "Patch with current revision. Content changes invalidate an existing approval. Setting approval to approved requires an existing reviewer or one in the patch. media replaces the whole list; changing which files are attached resets approval. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(itemProperties(itemFields))}, "id", "revision", "patch")},
-		{"releases_create", "Plan a release; never schedules delivery. Release status is separate from content workflow status and defaults to planned. Omit planned_at to follow the item's date. Optional app/external_id links an existing record. When every active release is scheduled or published, the item's status follows. media is this channel's own cut (for example a vertical video for TikTok); omit it to use the post's media.", object(releaseProperties(append(append([]string{}, releaseFields...), "item_id")), "item_id", "channel")},
-		{"releases_update", "Update using current revision. Release status is separate from content workflow status. Set planned_at to \"\" (or to the item's date) to follow the item's date again. Does not change the linked publisher record. To record a publish outcome, prefer editorial_releases_record.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(releaseProperties(releaseFields))}, "id", "revision", "patch")},
+		{"items_update", "Patch with current revision. Content changes invalidate an existing approval. A post cannot be set to scheduled or published while approval is pending or changes_requested. Setting approval to approved requires an existing reviewer or one in the patch. media replaces the whole list; changing which files are attached resets approval. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(itemProperties(itemFields))}, "id", "revision", "patch")},
+		{"releases_create", "Plan a release; never schedules delivery. Release status is separate from content workflow status and defaults to planned. Omit planned_at to follow the item's date. Optional app/external_id links an existing record. When every active release is scheduled or published, the item's status follows, and it steps back when a release write undoes that. media is this channel's own cut (for example a vertical video for TikTok); omit it to use the post's media.", object(releaseProperties(append(append([]string{}, releaseFields...), "item_id")), "item_id", "channel")},
+		{"releases_update", "Update using current revision. Release status is separate from content workflow status. Set planned_at to \"\" (or to the item's date) to follow the item's date again. Does not change the linked publisher record. To record a publish outcome, prefer editorial_releases_record. To take a release before publishing it, set status to scheduled with the revision from release.ready: a conflict means someone else has it. Setting a failed release back to planned asks for another attempt.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(releaseProperties(releaseFields))}, "id", "revision", "patch")},
 		{"releases_get", "Read one release without history. Results are omitted by default; results_keys selects exact top-level result keys. include_results=true explicitly reads all results.", object(releaseReadProperties(), "id")},
 		{"releases_merge_results", "Atomically recursively merge only supplied result keys with a current revision. Unspecified keys/history remain untouched; arrays replace, null is a literal value. Returns compact receipt; never changes the publisher binding or external delivery.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "merge": map[string]any{"type": "object"}}, "id", "revision", "merge")},
 		{"releases_record", "Record what happened to a release after publishing or trying to: status (scheduled, published, failed...), url, app + external_id of the publisher record, published_at, error. No revision needed and safe to repeat. published sets published_at to now when missing and clears error. Moves the item to published once every active release is published.", object(map[string]any{"id": properties([]string{"id"})["id"], "status": releaseProperties([]string{"status"})["status"], "url": map[string]any{"type": "string"}, "app": map[string]any{"type": "string"}, "external_id": properties([]string{"external_id"})["external_id"], "published_at": map[string]any{"type": "string"}, "error": map[string]any{"type": "string", "description": "Why the release failed; shown in Needs attention. Empty clears it."}}, "id")},
@@ -234,7 +237,7 @@ func toolSpecs() []toolSpec {
 			"brand_id": map[string]any{"type": "string", "description": "Return only this brand, with its operating_profile."},
 			"profiles": map[string]any{"type": "string", "enum": []string{"full", "summary"}, "description": "full (default) returns operating profiles; summary replaces each with its sections and size. Use summary whenever you do not need profile text."},
 		})},
-		{"settings_update", "Configure the whole brand list, formats, statuses, channels and when a bare date falls due (timezone as an IANA name, due_time as HH:MM). brands replaces the full list: a brand left out is removed (refused while items use it). To change one brand use editorial_brand_update instead. Brand IDs are stable; keep brands and values used by existing items.", object(properties([]string{"revision", "brands", "statuses", "formats", "channels", "timezone", "due_time"}), "revision", "statuses", "formats", "channels")},
+		{"settings_update", "Configure the whole brand list, formats, statuses, channels and when a bare date falls due (timezone as an IANA name, due_time as HH:MM). brands replaces the full list: a brand left out is removed (refused while items use it). To change one brand use editorial_brand_update instead. Brand IDs are stable; keep brands and values used by existing items. Lists you omit stay as stored. rename changes a status or format name and moves every item that uses it, for example {formats: {brief: \"content_brief\"}}; renaming to a name already in the list merges the two. ready, scheduled and published drive automation, so keep those names.", object(properties([]string{"revision", "brands", "statuses", "formats", "channels", "timezone", "due_time", "rename"}), "revision")},
 		{"brand_update", "Change one brand without sending the others: fields you pass replace that field, fields you omit stay as stored. Use this instead of settings_update for any per-brand edit. profile_patch merges into the stored operating_profile (JSON merge patch: objects merge key by key, null deletes a key, other values replace), so adding one production profile is {production_profiles: {my_profile: {asset_type: video, ...}}}. operating_profile replaces the whole profile ({} clears it); pass one or the other. An unknown brand_id adds a new brand and needs name. revision is optional; when given it must match settings_get's.", object(brandUpdateProperties(), "brand_id")},
 		{"integrations", "Check optional bindings (social, campaigns, storage); pass app social or campaigns to browse existing records, with optional brand_id to apply saved mappings. Never publishes.", object(properties([]string{"app", "brand_id"}))},
 	}
@@ -538,6 +541,11 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 				return nil, e
 			}
 		}
+		status, _ := args["status"].(string)
+		approval, _ := args["approval"].(string)
+		if e = checkApprovalGate("", ItemData{Status: status, Approval: approval}); e != nil {
+			return nil, e
+		}
 		i, e := saveItem(db, pid, 0, 0, args)
 		if e != nil {
 			return i, e
@@ -552,7 +560,7 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 			i.Releases = append(i.Releases, r)
 		}
 		if len(inline) > 0 {
-			if settled, changed, e := a.settleItem(ctx, pid, i.ID); e == nil && changed {
+			if settled, changed, e := a.settleItem(ctx, pid, i.ID, nil); e == nil && changed {
 				i.ItemData, i.Revision, i.UpdatedAt = settled.ItemData, settled.Revision, settled.UpdatedAt
 			}
 		}
@@ -562,6 +570,11 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		if id <= 0 {
 			return nil, invalid("positive id required")
 		}
+		current, e := readRelease(db, pid, id)
+		if e != nil {
+			return nil, e
+		}
+		before := releasesOf(db, pid, current.ItemID)
 		r, changed, e := recordRelease(db, pid, id, args, a.clock())
 		if e != nil {
 			return nil, e
@@ -569,7 +582,7 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		if changed {
 			a.emitRelease(ctx, pid, "release.updated", r)
 		}
-		return a.afterReleaseWrite(ctx, pid, r)
+		return a.afterReleaseWrite(ctx, pid, r, before)
 	case "cleanup":
 		return a.cleanup(ctx, pid, boolArg(args, "apply", false))
 	case "items_update", "releases_update":
@@ -593,6 +606,16 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 			if e != nil {
 				return nil, e
 			}
+			next := before.ItemData
+			if v, ok := patch["status"].(string); ok {
+				next.Status = v
+			}
+			if v, ok := patch["approval"].(string); ok {
+				next.Approval = v
+			}
+			if e = checkApprovalGate(before.Status, next); e != nil {
+				return nil, e
+			}
 			i, e := saveItem(db, pid, id, revision, patch)
 			if e != nil {
 				return i, e
@@ -603,12 +626,23 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 			}
 			return withHints(presentedItem(db, pid, i))
 		}
+		current, e := readRelease(db, pid, id)
+		if e != nil {
+			return nil, e
+		}
+		before := releasesOf(db, pid, current.ItemID)
+		// An error describes the failed attempt; leaving that state drops it.
+		if next, ok := patch["status"].(string); ok && next != "failed" && current.Error != "" {
+			if _, given := patch["error"]; !given {
+				patch["error"] = ""
+			}
+		}
 		r, e := saveRelease(db, pid, id, 0, revision, patch, false)
 		if e != nil {
 			return r, e
 		}
 		a.emitRelease(ctx, pid, "release.updated", r)
-		return a.afterReleaseWrite(ctx, pid, r)
+		return a.afterReleaseWrite(ctx, pid, r, before)
 	case "releases_create":
 		id := number(args, "item_id")
 		if id <= 0 {
@@ -618,12 +652,13 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		if e := prepareMediaPatch(ctx, pid, args, maxReleaseMedia); e != nil {
 			return nil, e
 		}
+		before := releasesOf(db, pid, id)
 		r, e := saveRelease(db, pid, 0, id, 0, args, false)
 		if e != nil {
 			return r, e
 		}
 		a.emitRelease(ctx, pid, "release.created", r)
-		return a.afterReleaseWrite(ctx, pid, r)
+		return a.afterReleaseWrite(ctx, pid, r, before)
 	case "brand_update":
 		next, e := brandUpdateArgs(db, pid, args)
 		if e != nil {
@@ -662,9 +697,22 @@ func withHints(i Item, e error) (Item, error) {
 // afterReleaseWrite settles the parent item's status and presents the release.
 // The release is already committed, so a settle failure becomes a warning
 // rather than failing the write.
-func (a *App) afterReleaseWrite(ctx *sdk.AppCtx, pid string, r Release) (Release, error) {
-	if _, _, e := a.settleItem(ctx, pid, r.ItemID); e != nil {
+func (a *App) afterReleaseWrite(ctx *sdk.AppCtx, pid string, r Release, before []Release) (Release, error) {
+	previous := Release{}
+	for _, b := range before {
+		if b.ID == r.ID {
+			previous = b
+		}
+	}
+	if e := rearmReady(ctx.AppDB(), pid, previous, r); e != nil {
+		r.Warnings = append(r.Warnings, "the retry was saved but will not be announced: "+e.Error())
+	}
+	i, _, e := a.settleItem(ctx, pid, r.ItemID, before)
+	if e != nil {
 		r.Warnings = append(r.Warnings, "item status was not updated from its releases: "+e.Error())
+	}
+	if r.Status != previous.Status && (r.Status == "scheduled" || r.Status == "published") && unapproved(i.Approval) {
+		r.Warnings = append(r.Warnings, fmt.Sprintf("this channel is %s but the post is not approved (%s)", r.Status, strings.ReplaceAll(i.Approval, "_", " ")))
 	}
 	return presentedRelease(ctx.AppDB(), pid, r)
 }

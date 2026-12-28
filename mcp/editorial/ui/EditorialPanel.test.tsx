@@ -511,3 +511,35 @@ test("new content from the board keeps the brand filter", async () => {
   await click(buttons("+ Add content")[0]);
   expect((document.querySelector('[aria-label="Content brand"]') as unknown as HTMLSelectElement).value).toBe("b1");
 });
+
+test("delivery is spelled out only when the status does not say it", async () => {
+  await mountPanel(
+    [
+      item({ id: 1, title: "Partly out", status: "draft", delivery: { state: "partial", label: "2 of 3 published" } }),
+      item({ id: 2, title: "All out", status: "published", delivery: { state: "published", label: "Published" } }),
+      item({ id: 3, title: "Not yet", status: "draft", delivery: { state: "planned", label: "Planned" } }),
+    ],
+    [],
+  );
+  await click(buttons("List")[0]);
+  expect([...document.querySelectorAll("tbody .delivery")].map((d) => d.textContent)).toEqual(["2 of 3 published"]);
+});
+
+test("renaming a format saves at once and keeps other unsaved settings", async () => {
+  const calls = await mountPanel([item()], []);
+  await click(buttons("Settings")[0]);
+  const area = (name: string) =>
+    [...document.querySelectorAll("label.field")].find((l) => l.textContent?.startsWith(name))!.querySelector("textarea") as unknown as HTMLTextAreaElement;
+  await typeInto(area("Channels"), "Facebook\nBlog");
+  const from = document.querySelector('[aria-label="Rename one of formats"]') as unknown as HTMLSelectElement;
+  await act(async () => {
+    from.value = "article";
+    from.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  await typeInto(document.querySelector('[aria-label="New name in formats"]')!, "guide");
+  await click(buttons("Rename and move content")[0]);
+  const sent = calls.filter((c) => c.method === "PATCH" && c.url.includes("/settings"));
+  expect(sent.map((c) => JSON.parse(c.body!))).toEqual([{ revision: 1, rename: { formats: { article: "guide" } } }]);
+  expect(area("Formats").value).toBe("guide");
+  expect(area("Channels").value).toBe("Facebook\nBlog");
+});

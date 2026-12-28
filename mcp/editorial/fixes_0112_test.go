@@ -110,9 +110,13 @@ func TestAttentionCoversLateAndWaitingWork(t *testing.T) {
 		{"title": "far pending", "approval": "pending", "planned_at": "2027-03-01"},
 		{"title": "missed deadline", "deadline": "2026-12-20"},
 		{"title": "met deadline", "deadline": "2026-12-20", "status": "ready"},
-		{"title": "done pending", "planned_at": "2026-12-29", "approval": "pending", "status": "published"},
+		{"title": "done pending", "planned_at": "2026-12-29", "status": "published"},
 	} {
 		create(t, a, c, args)
+	}
+	// A live post whose approval reopened is not waiting work.
+	if _, e := c.AppDB().Exec(`UPDATE editorial_items SET data=json_set(data,'$.approval','pending') WHERE json_extract(data,'$.title')='done pending'`); e != nil {
+		t.Fatal(e)
 	}
 	v, e := attention(c.AppDB(), "alpha", map[string]any{}, now)
 	if e != nil {

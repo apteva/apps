@@ -106,11 +106,12 @@ func (a *App) refresh(ctx *sdk.AppCtx, id int64) (any, error) {
 	a.writes.Lock()
 	defer a.writes.Unlock()
 	if r.App == "social" {
+		before := releasesOf(ctx.AppDB(), pid, r.ItemID)
 		saved, _, err := a.syncSocialReleaseWith(ctx, r, record, failure)
 		if err != nil {
 			return nil, err
 		}
-		if err = a.syncSocialParent(ctx, saved.ItemID); err != nil {
+		if err = a.syncSocialParent(ctx, saved.ItemID, before); err != nil {
 			return nil, err
 		}
 		return saved, nil

@@ -71,6 +71,7 @@ func applyEffective(pid string, items []Item, releases []Release) {
 		items[n].EffectivePlannedAt = effectiveItemDate(items[n].ItemData, byItem[items[n].ID])
 		items[n].Media = presentedMedia(items[n].ItemData, pid)
 		items[n].Cover = coverOf(items[n].Media)
+		items[n].Delivery = deliveryOf(byItem[items[n].ID])
 		dates[items[n].ID] = items[n].EffectivePlannedAt
 	}
 	for n := range releases {
@@ -181,40 +182,25 @@ func jsonValue(v any) any {
 	return out
 }
 
-// settleTarget is the status an item's releases imply, or "" for no change.
-// Every active release published means published; every one scheduled or
-// published means scheduled. A status the project does not use is skipped, and
-// an item never moves back from published.
+// settleTarget is the status an item's releases move it forward to, or "" for no
+// change. Every active release published means published; every one scheduled or
+// published means scheduled. A status the project does not use is skipped.
+// Moving back is steppedBack's job, which needs to know what a write changed.
 func settleTarget(i ItemData, releases []ReleaseData, s Settings) string {
-	active := 0
-	allPublished, allScheduled := true, true
-	for _, r := range releases {
-		if !activeRelease(r) {
-			continue
-		}
-		active++
-		allPublished = allPublished && r.Status == "published"
-		allScheduled = allScheduled && (r.Status == "scheduled" || r.Status == "published")
-	}
-	if active == 0 || i.Archived {
+	target := impliedStatus(releases)
+	if target == "" || i.Archived || target == i.Status || !has(s.Statuses, target) {
 		return ""
 	}
-	target := ""
-	switch {
-	case allPublished:
-		target = "published"
-	case allScheduled && i.Status != "published":
-		target = "scheduled"
-	}
-	if target == "" || target == i.Status || !has(s.Statuses, target) {
+	if target == "scheduled" && i.Status == "published" {
 		return ""
 	}
 	return target
 }
 
-// settleItem moves an item's status to what its releases imply. Callers hold
-// a.writes. A status-only save leaves approval alone.
-func (a *App) settleItem(ctx *sdk.AppCtx, pid string, itemID int64) (Item, bool, error) {
+// settleItem moves an item's status to what its releases imply. before holds the
+// releases as they were ahead of the write, or nil when nothing was written.
+// Callers hold a.writes. A status-only save leaves approval alone.
+func (a *App) settleItem(ctx *sdk.AppCtx, pid string, itemID int64, before []Release) (Item, bool, error) {
 	db := ctx.AppDB()
 	i, releases, e := loadPost(db, pid, itemID)
 	if e != nil {
@@ -224,11 +210,10 @@ func (a *App) settleItem(ctx *sdk.AppCtx, pid string, itemID int64) (Item, bool,
 	if e != nil {
 		return i, false, e
 	}
-	data := []ReleaseData{}
-	for _, r := range releases {
-		data = append(data, r.ReleaseData)
+	target := settleTarget(i.ItemData, releaseData(releases), s)
+	if target == "" {
+		target = steppedBack(i.ItemData, releaseData(before), releaseData(releases), s)
 	}
-	target := settleTarget(i.ItemData, data, s)
 	if target == "" {
 		return i, false, nil
 	}
@@ -484,9 +469,9 @@ func attention(db *sql.DB, pid string, args map[string]any, now time.Time) (any,
 			planned[i.BrandID] = true
 		}
 		done := doneStatus(s, i.Status)
-		unapproved := !done && (i.Approval == "pending" || i.Approval == "changes_requested")
+		waiting := !done && unapproved(i.Approval)
 		past := dated && at.Before(now) && at.After(overdueFloor)
-		if unapproved && (!dated || past || !at.Before(now) && !at.After(approvalUntil)) {
+		if waiting && (!dated || past || !at.Before(now) && !at.After(approvalUntil)) {
 			msg := "Not approved"
 			if i.Approval == "changes_requested" {
 				msg = "Changes requested"
@@ -530,11 +515,11 @@ func attention(db *sql.DB, pid string, args map[string]any, now time.Time) (any,
 			case r.Status == "scheduled" && rDated && rAt.Before(now.Add(-scheduledGrace)) && rAt.After(overdueFloor):
 				entries = append(entries, AttentionEntry{Kind: "overdue", ItemID: i.ID, ReleaseID: r.ID, Title: i.Title, BrandID: i.BrandID, Channel: r.Channel, At: r.PlannedAt, Message: "Past its date, still scheduled"})
 			// Waiting for approval already explains a planned release that is late.
-			case r.Status == "planned" && !unapproved && rDated && rAt.Before(now) && rAt.After(overdueFloor):
+			case r.Status == "planned" && !waiting && rDated && rAt.Before(now) && rAt.After(overdueFloor):
 				entries = append(entries, AttentionEntry{Kind: "overdue", ItemID: i.ID, ReleaseID: r.ID, Title: i.Title, BrandID: i.BrandID, Channel: r.Channel, At: r.PlannedAt, Message: "Past its date, still planned"})
 			}
 		}
-		if channels == 0 && past && !done && !unapproved {
+		if channels == 0 && past && !done && !waiting {
 			entries = append(entries, AttentionEntry{Kind: "overdue", ItemID: i.ID, Title: i.Title, BrandID: i.BrandID, At: i.EffectivePlannedAt, Message: "Past its date, not published and no channel planned"})
 		}
 		if target := settleTarget(i.ItemData, data, s); target == "published" {
@@ -684,7 +669,7 @@ func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, e
 		a.emitRelease(ctx, pid, "release.updated", r)
 	}
 	for _, id := range settle {
-		if _, _, e := a.settleItem(ctx, pid, id); e != nil {
+		if _, _, e := a.settleItem(ctx, pid, id, nil); e != nil {
 			return report, fmt.Errorf("item %d: %w", id, e)
 		}
 	}

@@ -1,5 +1,9 @@
 # Validation
 
+## v0.12.0 statuses and publishing signal
+
+`status_0120_test.go` covers delivery labels, items following their channels forward and back, statuses chosen by hand, the approval rule, `release.ready` (upgrade baseline, late approval, claims, retries, the 7 day limit), renaming, merging and swapping names, and migration 003 on default, customised and unsaved settings. No production installation was changed and nothing was published.
+
 ## v0.4.3 native calendar widget
 
 The existing `editorial-calendar` Home contribution now advertises an `apteva-native-surface/v1` renderer. Its native presentation is a project-scoped agenda, not a month grid, and binds the shared date, brand, release and horizon settings to a dedicated `GET /mobile/calendar-summary` source. The endpoint returns stable native row IDs, normalized timestamps, display-ready detail and brand text, and a non-nil `events` array. It derives project scope from the pinned app context or trusted gateway header and ignores caller-controlled `project_id` query parameters.

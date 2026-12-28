@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: editorial
 display_name: Editorial
-version: 0.11.2
+version: 0.12.0
 description: Standalone editorial calendar and content operations. Plan ideas, briefs, articles, videos, podcasts, campaigns and refreshes with owners, approvals and channel-specific releases. No other apps required.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/editorial
@@ -122,8 +122,8 @@ provides:
         brand_id: "string: brand id from settings; empty when unassigned"
         brand: "string: brand name; empty when unassigned"
         title: string
-        format: "string: idea, brief, article, video, podcast, social_post, newsletter, campaign, refresh (or a custom format from settings)"
-        status: "string: idea, brief, in_progress, review, ready, published (or a custom status from settings)"
+        format: "string: article, video, podcast, social_post, newsletter, campaign, refresh (or a custom format from settings)"
+        status: "string: idea, brief, in_progress, review, ready, scheduled, published (or a custom status from settings)"
         approval: "string: not_required, pending, approved or changes_requested"
         owner: string
         reviewer: string
@@ -138,7 +138,7 @@ provides:
       description: "Content fields changed, including status, planning dates, approval and media. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
       payload: *item_payload
     - name: content.published
-      description: "Every active release of a content item is published, so the item moved to published. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      description: "A content item moved to published, because every active release is or because someone set it. Sent again if the post gains a channel and is published once more. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
       payload: *item_payload
     - name: content.archived
       description: "A content item was archived and left every calendar. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
@@ -211,6 +211,25 @@ provides:
         tags: "array of strings"
         tags_text: "string: tags as \",a,b,\" for filters; contains \",launch,\" matches the tag launch"
         due_at: "string: RFC3339 instant that was reached"
+    - name: release.ready
+      description: "A channel release should go out now: its date arrived, the content is ready, no approval is open and the release is still planned. Sent once per release and date; a post approved late is announced then, up to 7 days after its date. Start publishing from this one, not from release.due. Filter on data.channel, data.format, data.brand_id or data.tags_text; for example data.channel eq Website."
+      payload:
+        id: "integer: release id"
+        item_id: integer
+        revision: "integer: release revision; set status to scheduled with it to take the release"
+        brand_id: string
+        brand: string
+        title: string
+        format: string
+        channel: string
+        status: "string: always planned"
+        approval: "string: approved or not_required"
+        owner: string
+        tags: "array of strings"
+        tags_text: "string: tags as \",a,b,\" for filters; contains \",launch,\" matches the tag launch"
+        has_media: "boolean: the release or its post has media"
+        due_at: "string: RFC3339 instant that was reached"
+        late: "boolean: more than an hour past its date, usually because approval came late"
     - name: settings.updated
       description: "Brands, workflow statuses, formats or channels changed."
       payload:
@@ -218,7 +237,7 @@ provides:
         brands: "integer: number of brands"
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: editorial/v0.11.2, entry: mcp/editorial }
+  source: { repo: github.com/apteva/apps, ref: editorial/v0.12.0, entry: mcp/editorial }
   port: 8080
   health_check: /health
 db:
