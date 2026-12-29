@@ -93,8 +93,8 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 		if tradingReadDeferred(a.PortfolioID, now) {
 			continue
 		}
-		var monthly *liveRuleResult
-		if def.Selector == blendID {
+		var rotation *liveRuleResult
+		if def.Selector != "" {
 			if !usEquityRegularSession(now) || runtimeDef.Cadence != "1d" {
 				continue
 			}
@@ -105,19 +105,19 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 				}
 			} else {
 				end := blendClose(now)
-				if !blendMonthEnd(end) {
+				if !rotationDue(def.Selector, end) {
 					continue
 				}
-				rank, err := blendLookup(app, a.ProjectID, end)
+				snapshot, err := paperRotation(app, a.ProjectID, def.Selector, end)
 				if now.Before(usEquitySessionAt(now).Close.Add(-15 * time.Minute)) {
 					continue
 				}
 				if err != nil {
-					e.logger.Warn("S&P 500 paper rotation deferred", "err", err)
+					e.logger.Warn("equity paper rotation deferred", "err", err)
 					continue
 				}
-				monthly = blendResult(rank, end)
-				targets = monthly.Targets.TargetAllocations
+				rotation = snapshot
+				targets = rotation.Targets.TargetAllocations
 			}
 			for _, t := range targets {
 				runtimeDef.Universe = append(runtimeDef.Universe, t.Symbol)
@@ -140,7 +140,7 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 			continue
 		}
 		pf := state.Portfolio
-		if def.Selector == blendID {
+		if def.Selector != "" {
 			if !blendPaper(pf) || validateStrategyUniverse(pf, runtimeDef, state.Violations) != nil || !stockStrategyExecutionReady(e, state, runtimeDef, now) {
 				continue
 			}
@@ -180,8 +180,8 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 		}
 		var tape []sim.Input
 		var marketBarAt time.Time
-		if monthly != nil {
-			marketBarAt = monthly.BarAt
+		if rotation != nil {
+			marketBarAt = rotation.BarAt
 		} else {
 			tape, marketBarAt, err = liveRuleTape(runtimeDef, now)
 		}
@@ -203,7 +203,7 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 			e.logger.Warn("strategy rule state lookup failed", "assignment_id", a.ID, "err", err)
 			continue
 		}
-		result := monthly
+		result := rotation
 		if result == nil {
 			result, err = evaluateRulesOnTape(runtimeDef, state, checkpoint, tape, marketBarAt)
 		}
@@ -356,7 +356,7 @@ func strategyAssignmentCheckDue(a *StrategyAssignment, slot time.Time) bool {
 
 func strategyAssignmentCheckSlot(def *StrategyDefinition, now time.Time) (time.Time, bool) {
 	cadence := strategyHistoryInterval(def)
-	hasStocks := def.Selector == blendID
+	hasStocks := def.Selector != ""
 	for _, symbol := range def.Universe {
 		class := inferAssetClass(symbol)
 		if class == "equity" || class == "etf" {

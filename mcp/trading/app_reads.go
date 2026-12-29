@@ -439,6 +439,32 @@ func toolFillsFeed(call context.Context, ctx *sdk.AppCtx, args map[string]any) (
 func (a *App) appReadTools() []sdk.Tool {
 	symbols := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	return []sdk.Tool{
+		{Name: "market_weekly_breakout", Exposure: sdk.ToolExposureAppOnly, Description: "Latest complete weekly IWV breakout ranking from public daily bars.",
+			InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+				caller, _, err := appReadCaller(call, args)
+				if err != nil {
+					return nil, err
+				}
+				if caller.AppName != "strategies" {
+					return nil, errors.New("Strategies caller required")
+				}
+				end := blendClose(time.Now())
+				rank, err := weeklyLookup(end)
+				if err != nil {
+					return map[string]any{"problem": err.Error()}, nil
+				}
+				now := time.Now()
+				session := usEquitySessionAt(now)
+				if session.OpenDay && !now.Before(session.Close.Add(-20*time.Minute)) && now.Before(session.Close) {
+					for _, symbol := range rank.Leaders {
+						mark, issue := ensureExecutableMark(ctx, nil, symbol)
+						if issue != nil || !markFresh(mark, time.Now()) {
+							return map[string]any{"problem": "waiting for fresh Trading quote for " + symbol}, nil
+						}
+					}
+				}
+				return map[string]any{"rank": rank, "date": end.Format(time.DateOnly)}, nil
+			}},
 		{Name: "market_sp500_blend", Exposure: sdk.ToolExposureAppOnly, Description: "Latest complete S&P 500 paper momentum ranking from public daily bars.",
 			InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 				caller, _, err := appReadCaller(call, args)

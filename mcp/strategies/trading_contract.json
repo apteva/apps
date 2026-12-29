@@ -9,6 +9,7 @@
     "fills_feed",
     "market_bars_capture",
     "market_sp500_blend",
+    "market_weekly_breakout",
     "portfolio_policy_check",
     "portfolio_state",
     "research_legacy_export",

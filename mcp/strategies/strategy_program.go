@@ -31,8 +31,8 @@ func parseStrategyDefinition(raw map[string]any) (*StrategyDefinition, error) {
 	if raw == nil {
 		return nil, errors.New("definition required")
 	}
-	if raw["selector"] == blendID && len(raw) == 1 {
-		return &StrategyDefinition{Selector: blendID, Cadence: "1d", Program: &rules.Program{Timeframe: "1d", Timezone: "America/New_York"}}, nil
+	if selector, _ := raw["selector"].(string); (selector == blendID || selector == breakoutID) && len(raw) == 1 {
+		return &StrategyDefinition{Selector: selector, Cadence: "1d", Program: &rules.Program{Timeframe: "1d", Timezone: "America/New_York"}}, nil
 	}
 	for key := range raw {
 		switch key {
@@ -67,8 +67,8 @@ func validateStrategyDefinition(raw map[string]any) (*StrategyDefinition, []stri
 	if err != nil {
 		return nil, nil, err
 	}
-	if def.Selector == blendID {
-		return def, []string{"Dynamic monthly selector. Simulation only. Historical evaluation uses the stock scanner."}, nil
+	if def.Selector != "" {
+		return def, []string{"Dynamic equity selector. Simulation only. Historical evaluation uses the stock scanner."}, nil
 	}
 	var warnings []string
 	if err := liveSupport(def); err != nil {
@@ -86,7 +86,7 @@ func validateStrategyDefinition(raw map[string]any) (*StrategyDefinition, []stri
 // portfolio's state, so it supports bar-close rules, set, flatten, target and
 // market entries. Shorts, protective orders and features need Trading support.
 func liveSupport(def *StrategyDefinition) error {
-	if def.Selector == blendID {
+	if def.Selector != "" {
 		return nil
 	}
 	p := def.Program
