@@ -35,7 +35,7 @@ beforeEach(() => {
       entities_list: [], content_opportunities: { items: [] },
       "keyword-metric-jobs": { jobs: [] }, settings: { enabled: true, monthly_budget_usd: 5, daily_depth: 20, weekly_depth: 100 },
       domains_get: { domain: domain(args.id), metrics: { organic_traffic: args.id * 100 } },
-      rankings_for_domain: [], backlink_movement: null, backlinks_list: [],
+      rankings_for_domain: [], backlink_movement: { points: [], active_links: 0, lost_links: 0, net_change: 0 }, backlinks_list: [],
       keywords_get: { metrics: null }, rankings_for_keyword: [], "rank-tracking": { trackers: [] },
     } as Record<string, any>)[tool] ?? [];
     return new Response(JSON.stringify(value), { status: 200 });
@@ -285,4 +285,49 @@ test("tracked results are searched on the server", async () => {
   await type(container.querySelector('input[placeholder="Find a tracked result"]')!, "acme");
   await settle(400);
   expect(requests.slice(before).map((r) => [r.tool, r.args.query])).toEqual([["entities_list", "acme"]]);
+});
+
+const linkStatus = {
+  run: {id: 4, own: true, status: "limited", updated_at: 1700000000, pages: 1, total: 3456, fetched: 1000, charged_usd: 0.06},
+  settings: {monthly:false, monthly_budget_usd: 1, row_limit: 1000},
+  spent_usd: 0.06, held_usd: 0, active: 820, referring_domains: 201,
+};
+test("backlinks show partial coverage, allow resume and compare cached articles without purchasing", async () => {
+  delayed = tool => tool === "backlink_status" ? Promise.resolve(linkStatus)
+    : tool === "backlink_referring_domains" ? Promise.resolve({items:[{domain:"source.test",links:3,follow:2,pages:2}]})
+    : tool === "backlink_events" ? Promise.resolve({items:[{event:"recovered",source_url:"source",dest_url:"dest",observed_at:1700000000}]})
+    : tool === "backlink_gaps" ? Promise.resolve({coverage:{complete:false}, competitor_coverage:{complete:true},items:[
+      {keyword:"test term", missing_count:1, missing_domains:["example.test"], referring_domains:1, competitor_referring_domains:2}]})
+    : undefined;
+  await mount();
+  await click("Domains");
+  await click("Backlinks");
+  expect(container.textContent).toContain("Partial · row limit");
+  expect(container.textContent).toContain("source.test");
+  await click("Change history");
+  expect(container.textContent).toContain("Recovered");
+  await click("Article gaps");
+  const selector = Array.from(container.querySelectorAll("select")).find(el=>el.textContent?.includes("Select a tracked competitor"));
+  await type(selector!, "2");
+  expect(container.textContent).toContain("Coverage is incomplete");
+  expect(container.textContent).toContain("example.test");
+  expect(requests.find(r=>r.tool==="backlink_gaps")?.args).toMatchObject({domain_id:1,competitor_domain_id:2,_project_id:"p"});
+  expect(requests.some(r=>r.tool==="refresh"||r.tool==="resume")).toBe(false);
+  await click("Resume import");
+  expect(requests.filter(r=>r.tool==="resume")).toHaveLength(1);
+});
+
+test("backlink settings are opt-in and separate from rank tracking", async () => {
+  delayed = tool => tool==="backlink_status" || tool==="settings" ? Promise.resolve(linkStatus)
+    : tool==="backlink_referring_domains" ? Promise.resolve({items:[]}) : undefined;
+  await mount();
+  await click("Domains");
+  await click("Backlinks");
+  const toggle = container.querySelector<HTMLInputElement>('form input[type="checkbox"]')!;
+  expect(toggle.checked).toBe(false);
+  await act(async()=>toggle.click());
+  expect(toggle.checked).toBe(true);
+  await act(async () => { toggle.closest("form")!.dispatchEvent(new window.Event("submit", { bubbles:true, cancelable:true }) as unknown as Event); });
+  expect(container.textContent).toContain("Settings saved");
+  expect(requests.some(r=>r.tool==="refresh")).toBe(false);
 });

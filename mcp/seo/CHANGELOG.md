@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.0
+
+- Import DataForSEO backlinks in the background with pagination, checkpoints,
+  per-domain row limits and monthly spending caps. Monitor coverage and
+  charges in Domains → Backlinks. Monthly schedules default to off.
+- Share recent results and in-progress imports across projects while keeping
+  budgets and schedules local to each tracked domain.
+- Group active links by referring domain, inspect observed changes and
+  compare article URLs or pages ranking for shared keywords. Four cached
+  MCP tools expose these reports to agents.
+- Preserve existing backlinks through migration 015 and index legacy rows
+  without generating false events. Keep YepAPI imports manual.
+- Use one manifest for discovery and runtime. Update the SEO module's SDK
+  pin to v0.135.0.
+
 ## 0.9.0
 
 - Keyword ideas show volume, difficulty and CPC, with Add and Add all. SERP

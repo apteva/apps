@@ -97,16 +97,26 @@ func callDfsRows(ctx *sdk.AppCtx, connID int64, tool string, input map[string]an
 func callDfsRowsWithIntegrationInput(ctx *sdk.AppCtx, connID int64, tool string, integrationInput map[string]any) (resultRows []json.RawMessage, taskRaw []byte, err error) {
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, tool, integrationInput)
 	if err != nil {
-		return nil, nil, fmt.Errorf("dataforseo: ExecuteIntegrationTool(%s): %w", tool, err)
+		return nil, taskRaw, fmt.Errorf("dataforseo: ExecuteIntegrationTool(%s): %w", tool, err)
 	}
 	var env dfsEnvelope
+	// Backlinks need the original task to distinguish a reported zero
+	// from a missing cost, even when the provider rejects the task.
+	if tool == "backlinks_list" {
+		var raw struct {
+			Tasks []json.RawMessage `json:"tasks"`
+		}
+		if json.Unmarshal(res.Data, &raw) == nil && len(raw.Tasks) > 0 {
+			taskRaw = raw.Tasks[0]
+		}
+	}
 	parseErr := json.Unmarshal(res.Data, &env)
 	if parseErr == nil && env.StatusCode != 0 && env.StatusCode != 20000 {
-		return nil, nil, classifyProviderError(env.StatusCode, env.StatusMsg)
+		return nil, taskRaw, classifyProviderError(env.StatusCode, env.StatusMsg)
 	}
 	if parseErr == nil && len(env.Tasks) > 0 && env.Tasks[0].StatusCode != 20000 {
 		t := env.Tasks[0]
-		return nil, nil, classifyProviderError(t.StatusCode, t.StatusMsg)
+		return nil, taskRaw, classifyProviderError(t.StatusCode, t.StatusMsg)
 	}
 	if !res.Success || res.Status >= 400 {
 		status := res.Status
@@ -118,18 +128,20 @@ func callDfsRowsWithIntegrationInput(ctx *sdk.AppCtx, connID int64, tool string,
 			if status == http.StatusTooManyRequests {
 				retryAfter = 60
 			}
-			return nil, nil, &providerRequestError{Provider: "dataforseo", HTTPStatus: status, RetryAfter: retryAfter, Message: fmt.Sprintf("%s returned HTTP %d", tool, status)}
+			return nil, taskRaw, &providerRequestError{Provider: "dataforseo", HTTPStatus: status, RetryAfter: retryAfter, Message: fmt.Sprintf("%s returned HTTP %d", tool, status)}
 		}
-		return nil, nil, fmt.Errorf("dataforseo: %s returned HTTP %d", tool, status)
+		return nil, taskRaw, fmt.Errorf("dataforseo: %s returned HTTP %d", tool, status)
 	}
 	if parseErr != nil {
-		return nil, nil, fmt.Errorf("dataforseo: parse envelope: %w", parseErr)
+		return nil, taskRaw, fmt.Errorf("dataforseo: parse envelope: %w", parseErr)
 	}
 	if len(env.Tasks) == 0 {
-		return nil, nil, fmt.Errorf("dataforseo: %s returned zero tasks", tool)
+		return nil, taskRaw, fmt.Errorf("dataforseo: %s returned zero tasks", tool)
 	}
 	t := env.Tasks[0]
-	taskRaw, _ = json.Marshal(t)
+	if taskRaw == nil {
+		taskRaw, _ = json.Marshal(t)
+	}
 	return t.Result, taskRaw, nil
 }
 
@@ -621,73 +633,62 @@ type dfsBacklinkItem struct {
 	LastSeen       string   `json:"last_seen"`
 }
 
-func refreshBacklinksViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain) (any, error) {
-	rowRaw, _, err := callDfs(ctx, connID, "backlinks_list", map[string]any{
-		"target":                d.Host,
-		"mode":                  "as_is",
-		"limit":                 100, // v0.2 cap; v0.3 paginates
-		"backlinks_status_type": "all",
-	})
-	if err != nil {
-		return nil, err
-	}
-	if rowRaw == nil {
-		return map[string]any{"domain_id": d.ID, "rows_upserted": 0, "note": "no backlinks reported"}, nil
-	}
-	var parsed struct {
-		Items []dfsBacklinkItem `json:"items"`
-	}
-	if err := json.Unmarshal(rowRaw, &parsed); err != nil {
-		return nil, fmt.Errorf("parse backlinks_list: %w", err)
-	}
-	tx, err := ctx.AppDB().Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+type dfsLinkPage struct {
+	Items []dfsBacklinkItem `json:"items"`
+	Total *int              `json:"total_count"`
+	Token string            `json:"search_after_token"`
+}
 
-	upserts := 0
-	for _, b := range parsed.Items {
-		// Per-row raw_json so post-hoc analyses (anchor diversity,
-		// link types) don't require re-fetching.
-		raw, _ := json.Marshal(b)
-		isUGC := containsAttr(b.Attributes, "ugc")
-		isSponsored := containsAttr(b.Attributes, "sponsored")
-		isNofollow := !b.Dofollow
-		_, err := tx.Exec(
-			`INSERT INTO backlinks
-			   (host_id, provider, source_url, dest_url, anchor,
-			    is_dofollow, is_nofollow, is_ugc, is_sponsored,
-			    source_authority, first_seen, last_seen, is_lost, raw_json)
-			 VALUES (?, 'dataforseo', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(host_id, provider, source_url, dest_url, anchor)
-			 DO UPDATE SET
-			    last_seen = excluded.last_seen,
-			    is_lost   = excluded.is_lost,
-			    raw_json  = excluded.raw_json`,
-			d.HostID, b.URLFrom, b.URLTo, b.Anchor,
-			boolToInt(b.Dofollow), boolToInt(isNofollow),
-			boolToInt(isUGC), boolToInt(isSponsored),
-			b.DomainFromRank,
-			parseDfsTime(b.FirstSeen),
-			parseDfsTime(b.LastSeen),
-			boolToInt(b.IsLost),
-			string(raw),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("upsert backlink: %w", err)
+func fetchLinkPage(ctx *sdk.AppCtx, connID int64, host string, run linkRun) (dfsLinkPage, *float64, error) {
+	input := map[string]any{"target": host, "mode": "as_is", "limit": run.Size, "backlinks_status_type": "all"}
+	if run.Cursor != "" {
+		input["search_after_token"] = run.Cursor
+	} else if run.Fetched > 0 {
+		input["offset"] = run.Fetched
+	}
+	var page dfsLinkPage
+	raw, task, err := callDfs(ctx, connID, "backlinks_list", input)
+	var bill struct {
+		Cost *float64 `json:"cost"`
+	}
+	_ = json.Unmarshal(task, &bill)
+	if err != nil {
+		return page, bill.Cost, err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return page, bill.Cost, fmt.Errorf("missing backlink result")
+	}
+	if err = json.Unmarshal(raw, &page); err != nil {
+		return page, bill.Cost, err
+	}
+	if len(page.Items) > run.Size || (len(page.Items) == 0 && (page.Total == nil || *page.Total > run.Fetched)) {
+		return page, bill.Cost, fmt.Errorf("incomplete or invalid provider page")
+	}
+	return page, bill.Cost, nil
+}
+
+func storeLinkPage(tx *sql.Tx, host int64, items []dfsBacklinkItem) error {
+	for _, b := range items {
+		if b.URLFrom == "" || b.URLTo == "" {
+			return fmt.Errorf("missing backlink source or destination")
 		}
-		upserts++
+		raw, _ := json.Marshal(b)
+		_, err := tx.Exec(`INSERT INTO backlinks
+            (host_id,provider,source_url,dest_url,anchor,is_dofollow,is_nofollow,is_ugc,is_sponsored,source_authority,first_seen,last_seen,is_lost,raw_json,referring_domain,target_page)
+            VALUES (?,'dataforseo',?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(host_id,provider,source_url,dest_url,anchor) DO UPDATE SET
+            first_seen=COALESCE(MIN(backlinks.first_seen,excluded.first_seen),backlinks.first_seen,excluded.first_seen),
+            last_seen=COALESCE(excluded.last_seen,backlinks.last_seen),is_lost=excluded.is_lost,
+            is_dofollow=excluded.is_dofollow,is_nofollow=excluded.is_nofollow,is_ugc=excluded.is_ugc,
+            is_sponsored=excluded.is_sponsored,source_authority=excluded.source_authority,
+            raw_json=excluded.raw_json,referring_domain=excluded.referring_domain,target_page=excluded.target_page`,
+			host, b.URLFrom, b.URLTo, b.Anchor, boolInt(b.Dofollow), boolInt(!b.Dofollow), boolInt(containsAttr(b.Attributes, "ugc")), boolInt(containsAttr(b.Attributes, "sponsored")), b.DomainFromRank,
+			parseDfsTime(b.FirstSeen), parseDfsTime(b.LastSeen), boolInt(b.IsLost), string(raw), referrer(b.URLFrom), normalizeTrackingURL(b.URLTo))
+		if err != nil {
+			return err
+		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"domain_id":     d.ID,
-		"provider":      "dataforseo",
-		"rows_upserted": upserts,
-		"capped_at":     100,
-	}, nil
+	return nil
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────

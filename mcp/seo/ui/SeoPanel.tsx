@@ -1,3 +1,4 @@
+import BacklinkMonitor, {type LinkAccess} from "./BacklinkMonitor";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 interface NativePanelProps {
@@ -698,7 +699,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
 
   const mergeMetricJobs = useCallback((rows: KeywordMetricJob[]) => {
     setMetricJobs((current) => {
-      const byId = new Map(current.map((job) => [job.id, job]));
+      const byId = new Map<number, KeywordMetricJob>(current.map((job) => [job.id, job]));
       for (const job of rows) byId.set(job.id, job);
       return Array.from(byId.values()).sort((a, b) => b.id - a.id).slice(0, 20);
     });
@@ -923,7 +924,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function refreshDomain(domain: Domain, backlinks = false, force = false) {
+  async function refreshDomain(domain: Domain, force = false) {
     setBusy(true);
     setErr("");
     try {
@@ -936,23 +937,19 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       };
       const outcome = await api<FetchOutcome>(
         "POST",
-        backlinks ? `/domains/${domain.id}/backlinks/refresh` : `/domains/${domain.id}/refresh`,
+        `/domains/${domain.id}/refresh`,
         params,
       );
       await reloadDomains();
       setSelectedDomain(domain);
-      if (!backlinks) {
-        const [detail, rows] = await Promise.all([
-          callTool<{ domain: Domain; metrics: DomainMetrics | null }>("domains_get", { id: domain.id, ...(provider ? { provider } : {}) }),
-          callTool<Ranking[]>("rankings_for_domain", { domain_id: domain.id, ...(provider ? { provider } : {}), limit: 500 }),
-        ]);
-        setDomainMetrics(detail.metrics || null);
-        setDomainRankings(rows || []);
-      } else {
-        await reloadBacklinkInsights(domain.id);
-      }
-      const label = backlinks ? "Backlinks" : "Domain metrics";
-      const note = noteOutcome(outcome, `${label} for ${domain.host}`, () => refreshDomain(domain, backlinks, true));
+      const [detail, rows] = await Promise.all([
+        callTool<{ domain: Domain; metrics: DomainMetrics | null }>("domains_get", { id: domain.id, ...(provider ? { provider } : {}) }),
+        callTool<Ranking[]>("rankings_for_domain", { domain_id: domain.id, ...(provider ? { provider } : {}), limit: 500 }),
+      ]);
+      setDomainMetrics(detail.metrics || null);
+      setDomainRankings(rows || []);
+      const label = "Domain metrics";
+      const note = noteOutcome(outcome, `${label} for ${domain.host}`, () => refreshDomain(domain, true));
       setStatus(note ? `${label} ${note}` : `${label} refreshed`);
       pushActivity(`${label} ${note || "refreshed"} for ${domain.host}`);
     } catch (e) {
@@ -1295,6 +1292,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
 
       {view === "domains" && (
         <DomainsView
+          links={{api, callTool, provider, reload: reloadBacklinkInsights}}
           domains={domains}
           locations={googleLocations}
           selected={selectedDomain}
@@ -2438,6 +2436,7 @@ function EntitiesView(props: {
 }
 
 function DomainsView(props: {
+  links: LinkAccess;
   domains: Domain[];
   locations: SEOLocation[];
   selected: Domain | null;
@@ -2453,7 +2452,7 @@ function DomainsView(props: {
   defaultLocation?: SEOLocation;
   onAdd(host: string, label: string, locationId?: number): Promise<boolean>;
   onRemove(id: number): Promise<boolean>;
-  onRefresh(d: Domain, backlinks?: boolean): Promise<void>;
+  onRefresh(d: Domain): Promise<void>;
   onBrowseBacklinks(domainId: number, args: BacklinkBrowseArgs): Promise<BacklinkPage>;
   locationById: Map<number, SEOLocation>;
   busy: boolean;
@@ -2555,7 +2554,7 @@ function DomainsView(props: {
               movement={props.backlinkMovement}
               busy={props.busy}
               onBack={() => setShowAllBacklinks(false)}
-              onRefresh={() => props.onRefresh(props.selected!, true)}
+              onRefresh={() => {setShowAllBacklinks(false);setDetailTab("backlinks");}}
               onLoad={props.onBrowseBacklinks}
             />
           ) : (
@@ -2570,7 +2569,7 @@ function DomainsView(props: {
               </div>
               <div className="flex flex-wrap gap-2">
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh metrics</button>
-                <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!, true)}>Refresh backlinks</button>
+                {detailTab !== "backlinks" && <button className={buttonCls} onClick={() => setDetailTab("backlinks")}>Manage backlinks</button>}
                 <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
               </div>
             </div>
@@ -2617,6 +2616,7 @@ function DomainsView(props: {
               </div>
             )}
             {detailTab === "rankings" && <RankingExplorer rankings={props.rankings} selectedURL={props.selectedRankURL} pageSerpRows={props.pageSerpRows} onSelectURL={props.onSelectRankURL} />}
+            {detailTab === "backlinks" && <BacklinkMonitor key={`${props.selected.project_id}-${props.selected.id}-${props.links.provider}`} {...props.links} site={props.selected} domains={props.domains} />}
             {detailTab === "backlinks" && <BacklinkInsights movement={props.backlinkMovement} active={props.activeBacklinks} lost={props.lostBacklinks} onViewAll={() => setShowAllBacklinks(true)} />}
           </div>
           )
@@ -2639,7 +2639,7 @@ function BacklinkInsights(props: { movement: BacklinkMovement | null; active: Ba
     return (
       <section className="border border-border rounded p-4">
         <h3 className="text-sm font-semibold">Backlink Movement</h3>
-        <div className="mt-2 text-sm text-text-dim">No cached backlink history yet. Use Refresh Links to import provider history.</div>
+        <div className="mt-2 text-sm text-text-dim">No cached backlink history yet. Use Refresh backlinks to import provider history.</div>
       </section>
     );
   }
@@ -2705,7 +2705,7 @@ function BacklinkDetail(props: {
   movement: BacklinkMovement | null;
   busy: boolean;
   onBack(): void;
-  onRefresh(): Promise<void>;
+  onRefresh(): void;
   onLoad(domainId: number, args: BacklinkBrowseArgs): Promise<BacklinkPage>;
 }) {
   const pageSize = 25;
@@ -2717,7 +2717,6 @@ function BacklinkDetail(props: {
   const [page, setPage] = useState<BacklinkPage | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -2744,7 +2743,7 @@ function BacklinkDetail(props: {
         if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };
-  }, [follow, offset, props.domain.id, props.onLoad, query, reloadToken, status]);
+  }, [follow, offset, props.domain.id, props.onLoad, query, status]);
 
   const total = page?.total || 0;
   const rows = page?.rows || [];
@@ -2767,13 +2766,9 @@ function BacklinkDetail(props: {
           type="button"
           className={buttonCls}
           disabled={props.busy}
-          onClick={async () => {
-            await props.onRefresh();
-            setOffset(0);
-            setReloadToken((value) => value + 1);
-          }}
+          onClick={props.onRefresh}
         >
-          Refresh Links
+          Manage imports
         </button>
       </div>
 

@@ -437,7 +437,7 @@ func decodeYepBacklinks(dataRaw []byte) ([]yepBacklink, error) {
 	return direct, nil
 }
 
-func (p *yepAPIProvider) RefreshBacklinks(ctx *sdk.AppCtx, d *Domain) (any, error) {
+func (p *yepAPIProvider) refreshManualBacklinks(ctx *sdk.AppCtx, d *Domain) (any, error) {
 	dataRaw, _, err := callYepAPI(ctx, p.connID, "seo_backlinks_list", map[string]any{"target": d.Host, "limit": 100})
 	if err != nil {
 		return nil, err
@@ -477,13 +477,17 @@ func (p *yepAPIProvider) RefreshBacklinks(ctx *sdk.AppCtx, d *Domain) (any, erro
 		_, err := tx.Exec(
 			`INSERT INTO backlinks
 			   (host_id, provider, source_url, dest_url, anchor, is_dofollow, is_nofollow,
-			    source_authority, first_seen, last_seen, is_lost, raw_json)
-			 VALUES (?, 'yepapi', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(host_id, provider, source_url, dest_url, anchor)
-			 DO UPDATE SET last_seen = excluded.last_seen, is_lost = excluded.is_lost, raw_json = excluded.raw_json`,
+			    source_authority, first_seen, last_seen, is_lost, raw_json,referring_domain,target_page)
+			 VALUES (?, 'yepapi', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(host_id, provider, source_url, dest_url, anchor)
+             DO UPDATE SET last_seen=coalesce(excluded.last_seen,backlinks.last_seen),
+                is_lost=excluded.is_lost, is_dofollow=excluded.is_dofollow,
+                is_nofollow=excluded.is_nofollow, source_authority=excluded.source_authority,
+                referring_domain=excluded.referring_domain,target_page=excluded.target_page,
+                raw_json=excluded.raw_json`,
 			d.HostID, sourceURL, destURL, anchor, boolToInt(dofollow), boolToInt(!dofollow),
 			authority, parseDfsTime(item.FirstSeen), parseDfsTime(item.LastSeen),
-			boolToInt(strings.EqualFold(item.Status, "lost")), string(raw))
+			boolToInt(strings.EqualFold(item.Status, "lost")), string(raw), referrer(sourceURL), normalizeTrackingURL(destURL))
 		if err != nil {
 			return nil, fmt.Errorf("upsert yepapi backlink: %w", err)
 		}

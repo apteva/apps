@@ -21,6 +21,7 @@ package main
 
 import (
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,82 +37,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const manifestYAML = `schema: apteva-app/v1
-name: seo
-display_name: SEO
-version: 0.9.0
-description: Generic SEO research workbench — locale-aware domains, keywords, rankings, backlinks behind one pluggable provider integration. A global install shares market data and a keyword library across projects.
-author: Apteva
-scopes: [project, global]
-requires:
-  permissions: [db.write.app, net.egress, platform.connections.execute]
-  integrations:
-    - role: seo_data_provider
-      kind: integration
-      mode: multiple
-      compatible_slugs: [dataforseo, yepapi]
-      capabilities: []
-      required: false
-      label: "SEO data providers (optional)"
-      hint: "Bind DataForSEO, YepAPI, or both. The default binding is used unless a provider is requested."
-provides:
-  http_routes:
-    - prefix: /
-  workers:
-    - { name: rank_tracking_scheduler, schedule: "@every 15m" }
-    - { name: rank_tracking_collector, schedule: "@every 1m" }
-  mcp_tools:
-    - { name: search_engines_list, description: "List supported search engines and generic SEO capabilities. Google is the default." }
-    - { name: providers_list, description: "List bound SEO providers and the default provider." }
-    - { name: entities_add, description: "Add a tracked search entity. Args: search_engine? (google default, youtube), entity_type, identifier, label?, url?, location_id? or country_iso+language_code?." }
-    - { name: entities_list, description: "List tracked search entities. Args: search_engine?, entity_type?, limit?." }
-    - { name: entities_get, description: "Read one tracked search entity. Args: id." }
-    - { name: entities_remove, description: "Remove one tracked search entity. Args: id." }
-    - { name: serp_search, description: "Run a provider SERP search, or reuse a shared result from the last 24 hours at no charge. Args: search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?, force?, max_age_hours?. YouTube stores video results only." }
-    - { name: keyword_ideas, description: "Find keyword/content ideas; shared results from the last 30 days are reused at no charge. Args: search_engine? (google default or youtube), seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?, force?, max_age_hours?." }
-    - { name: rankings_for_entity, description: "List cached ranking rows for a generic search entity. Args: entity_id, since?, limit?." }
-    - { name: rankings_for_keywords, description: "List cached SERP rankings for multiple keywords. Args: keyword_ids, since?, limit?, history?." }
-    - { name: rank_trackers_list, description: "List automatic rank trackers, refresh frequency, and status. Args: keyword_id?." }
-    - { name: rank_history, description: "Read durable scheduled rank/not-found observations. Args: tracker_id, limit?." }
-    - { name: content_opportunities, description: "Summarize latest cached SERP snapshots into provider- and locale-specific content opportunities. Missing metrics return an explicit status and no score. Args: provider? (default binding; all for every provider), search_engine? (google default), limit?. YouTube uses video results only." }
-    - { name: locations_list, description: "List active SEO provider locations." }
-    - { name: domains_add,    description: "Add a domain (hostname) to track; accepts location_id or country_iso+language_code for the default locale." }
-    - { name: domains_list,   description: "List tracked domains in this scope." }
-    - { name: domains_get,    description: "Read one domain plus latest metrics." }
-    - { name: domains_remove, description: "Remove a domain from this project. Shared market data stays for other projects." }
-    - { name: keywords_add,    description: "Add a keyword to track; requires location_id or country_iso+language_code." }
-    - { name: keywords_list,   description: "List keywords in this scope. Args: search_engine?, country_iso?, limit?." }
-    - { name: keywords_get,    description: "Read one keyword plus latest metrics." }
-    - { name: keywords_remove, description: "Remove a keyword from this project. Shared metrics and SERPs stay for other projects." }
-    - { name: keyword_library_search, description: "Search the shared keyword library: every keyword any project has seen, with the latest volume, difficulty and CPC. Free; no provider call." }
-    - { name: keywords_add_from_library, description: "Add library keywords to this project by term_ids. Free; reuses existing metrics." }
-    - { name: domain_library_search, description: "Search the shared domain library with the latest cached metrics. Free; no provider call." }
-    - { name: spend_summary, description: "This month's provider calls, cache hits and charged amounts for this project." }
-    - { name: library_settings, description: "Read or set whether this project's new discoveries are shared to the library (share_to_library, default true)." }
-    - { name: rankings_for_domain,    description: "Cached current rankings for a domain; pass history=true for daily observations." }
-    - { name: rankings_for_keyword,   description: "Cached SERP rankings for a keyword with one uniform Google/YouTube result shape." }
-    - { name: backlinks_list,         description: "Cached backlinks pointing at a domain." }
-    - { name: backlink_movement,      description: "Cached gained/lost backlink trend computed from provider first_seen and last_seen timestamps; no refresh or snapshot." }
-    - { name: keyword_volume_history, description: "Monthly search-volume series (cached)." }
-  ui_panels:
-    - slot: project.page
-      label: SEO
-      icon: trending-up
-      entry: /ui/SeoPanel.mjs
-runtime:
-  kind: source
-  source:
-    repo: github.com/apteva/apps
-    ref: seo/v0.9.0
-    entry: mcp/seo
-  port: 8080
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/seo.db
-  migrations: migrations/
-upgrade_policy: manual
-`
+//go:embed apteva.yaml
+var manifestYAML string
 
 // providerRole is the role name in requires.integrations. Refresh
 // dispatch reads ctx.IntegrationFor(providerRole) at call time so a
@@ -133,6 +60,12 @@ func (a *App) Manifest() sdk.Manifest {
 func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if ctx.AppDB() == nil {
 		return errors.New("seo requires a db block")
+	}
+	if err := recoverBacklinkRuns(ctx.AppDB()); err != nil {
+		return err
+	}
+	if err := indexLegacyLinks(ctx.AppDB()); err != nil {
+		return err
 	}
 	globalCtx = ctx
 	// A process restart interrupts in-flight goroutines. Preserve their item
@@ -163,6 +96,7 @@ func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
+		{Name: "backlink_scheduler", Schedule: "@every 15m", Run: a.runBacklinkScheduler},
 		{Name: "rank_tracking_scheduler", Schedule: "@every 15m", Run: a.runRankTrackingScheduler},
 		{Name: "rank_tracking_collector", Schedule: "@every 1m", Run: a.runRankTrackingCollector},
 	}
@@ -205,7 +139,7 @@ func (a *App) MCPTools() []sdk.Tool {
 }
 
 func (a *App) mcpTools() []sdk.Tool {
-	return []sdk.Tool{
+	return append(backlinkTools(), []sdk.Tool{
 		{Name: "search_engines_list",
 			Description: "List supported search engines and their generic SEO capabilities. Args: none. Google is the default search_engine.",
 			InputSchema: schemaObject(map[string]any{}, nil),
@@ -497,7 +431,7 @@ func (a *App) mcpTools() []sdk.Tool {
 				"limit":         map[string]any{"type": "integer"},
 			}, nil),
 			Handler: a.toolLocationsList},
-	}
+	}...)
 }
 
 // ─── Models ──────────────────────────────────────────────────────
@@ -3481,6 +3415,9 @@ func (a *App) handleDomainsItem(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 2 && parts[1] == "refresh":
 		out, err := refreshDomain(ctx, id, args)
 		writeJSONOrErr(w, out, err)
+	case len(parts) == 3 && parts[1] == "backlinks" && (parts[2] == "settings" || parts[2] == "resume"):
+		out, err := handleBacklinkAction(ctx, r, id, parts[2])
+		writeJSONOrErr(w, out, err)
 	case len(parts) == 3 && parts[1] == "backlinks" && parts[2] == "refresh":
 		out, err := refreshBacklinks(ctx, id, args)
 		writeJSONOrErr(w, out, err)
@@ -3758,10 +3695,15 @@ func refreshBacklinks(ctx *sdk.AppCtx, domainID int64, args map[string]any) (any
 	if err != nil {
 		return nil, err
 	}
+	return provider.RefreshBacklinks(ctx.WithProject(pid), d, args)
+}
+
+func (provider *yepAPIProvider) RefreshBacklinks(ctx *sdk.AppCtx, d *Domain, args map[string]any) (any, error) {
+	db, pid := ctx.AppDB(), d.ProjectID
 	var fetched map[string]any
 	outcome, err := runSharedFetch(db, pid, fetchKindBacklinks, strconv.FormatInt(d.HostID, 10), provider.Slug(), "desktop", 0,
 		freshnessFromArgs(fetchKindBacklinks, args), func() error {
-			out, err := provider.RefreshBacklinks(ctx, d)
+			out, err := provider.refreshManualBacklinks(ctx, d)
 			if err != nil {
 				return err
 			}

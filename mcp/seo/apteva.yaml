@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: seo
 display_name: SEO
-version: 0.9.0
+version: 0.10.0
 description: |
   Generic SEO research workbench. Track domains, keywords, rankings,
   and backlinks; pull metrics from any provider behind one pluggable
@@ -107,6 +107,8 @@ description: |
         the project; keywords show and sort by metrics; bulk refreshes run in
         the background with progress and Resume; finished rank checks reach
         every waiting project even after an error; clearer HTTP errors.
+  v0.10.0: budgeted, resumable DataForSEO backlink imports with opt-in monthly
+        scheduling, observed changes, referring domains and article comparisons.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/seo
@@ -147,6 +149,8 @@ provides:
   http_routes:
     - prefix: /
   workers:
+    - name: backlink_scheduler
+      schedule: "@every 15m"
     - name: rank_tracking_scheduler
       schedule: "@every 15m"
     - name: rank_tracking_collector
@@ -189,6 +193,10 @@ provides:
     - { name: rankings_for_keyword,  description: "List cached SERP rankings for a keyword with one uniform Google/YouTube result shape. Args: keyword_id (required), provider? (default binding; all for every provider), since? (unix), limit? (default 200), history?." }
     - { name: backlinks_list,        description: "List backlinks pointing at a domain (cached). Args: domain_id (required), provider? (default binding; all for every provider), lost? (bool, default false), dofollow? (bool, optional filter), limit? (default 200)." }
     - { name: backlinks_browse,      description: "Browse cached backlinks with pagination and search. Args: domain_id (required), provider? (default binding; all for every provider), status? (all, active, lost), query?, dofollow?, limit?, offset?." }
+    - { name: backlink_status, description: "Read DataForSEO progress, monthly budget and coverage for domain_id. Cached only." }
+    - { name: backlink_referring_domains, description: "Group active cached backlinks by registrable domain for domain_id. Optional page_url, provider, limit, offset." }
+    - { name: backlink_events, description: "Read observed discoveries, losses and recoveries for domain_id. Optional since (Unix seconds), page_url, provider, limit, offset." }
+    - { name: backlink_gaps, description: "Prioritize articles by missing referring domains using cached rankings and backlinks. Pass domain_id and competitor_domain_id. Optionally specify both page_url and competitor_page_url, provider, limit, offset. Check coverage first." }
     - { name: backlink_movement,     description: "Summarize cached backlink gains and losses from provider first_seen/last_seen timestamps without a refresh or snapshot. Args: domain_id (required), provider? (default binding; all for every provider), days? (default 90, max 730)." }
     - { name: keyword_volume_history, description: "Monthly search-volume series for a keyword (cached). Args: keyword_id (required), provider? (default binding; all for every provider)." }
   ui_panels:
@@ -201,7 +209,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: seo/v0.9.0
+    ref: seo/v0.10.0
     entry: mcp/seo
   port: 8080
   health_check: /health
