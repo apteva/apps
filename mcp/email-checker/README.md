@@ -43,6 +43,31 @@ for the bound default. A provider call shares the address with that provider
 and may consume credits. The checker never retries a paid call automatically.
 Use `email_verification_providers` or GET `/providers` for discovery.
 
+## Provider fallback
+
+For a single optional provider call after an inconclusive local check, select
+a connected provider and enable SMTP in the dashboard. Leave the fallback
+checkbox selected. The equivalent `email_check` arguments are
+
+```json
+{"email":"user@example.org","smtp":true,"provider":"auto","provider_mode":"fallback"}
+```
+
+Replace the example address with an authorized test mailbox. The example
+domain publishes Null MX, so the example itself skips the provider.
+Supply a specific provider slug and connection ID to choose a binding.
+
+Fallback handles a DNS failure, SMTP block, timeout, temporary error or
+inconclusive control. It skips confirmed acceptance and rejection, domain
+failures, disposable addresses, suspected typos, catch-alls and conflicts.
+The result preserves all SMTP attempts. Check `provider.checked` to see
+whether a call was attempted. If the binding is unavailable, the result
+stays unverified and includes a provider error.
+
+For compatibility, API calls that select a provider without `provider_mode`
+use `always`. This checks every address that passes the initial local gate.
+Omitting the provider keeps checks local.
+
 ## Deployment checks
 
 1. Test a known mail domain with SMTP off. If several known domains return

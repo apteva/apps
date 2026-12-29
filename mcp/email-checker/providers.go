@@ -16,6 +16,7 @@ type CheckOptions struct {
 	SMTP         bool
 	Timeout      time.Duration
 	Provider     string
+	ProviderMode string
 	ConnectionID int64
 	IPAddress    string
 }
@@ -108,11 +109,21 @@ func (v localVerifier) runCheck(call context.Context, ctx *sdk.AppCtx, input str
 	if _, known := providerSpecs[requested]; !known && requested != "" && requested != "local" && requested != "auto" {
 		return CheckResult{}, fmt.Errorf("unsupported verification provider %q", requested)
 	}
+	external := requested != "" && requested != "local"
+	switch opts.ProviderMode {
+	case "", "always":
+	case "fallback":
+		if !opts.SMTP || !external {
+			return CheckResult{}, fmt.Errorf("provider_mode=fallback requires smtp=true and an explicit verification provider")
+		}
+	default:
+		return CheckResult{}, fmt.Errorf("provider_mode must be always or fallback")
+	}
 	result := v.check(call, input, opts.SMTP, opts.Timeout)
 	if err := call.Err(); err != nil {
 		return CheckResult{}, err
 	}
-	if requested == "" || requested == "local" {
+	if !external {
 		return result, nil
 	}
 
@@ -130,9 +141,18 @@ func (v localVerifier) runCheck(call context.Context, ctx *sdk.AppCtx, input str
 		return result, nil
 	}
 
+	if opts.ProviderMode == "fallback" && !needsProviderFallback(result) {
+		result.Provider = &ProviderResult{Provider: requested, Reason: "fallback_not_needed"}
+		return result, nil
+	}
 	bound, err := selectVerificationProvider(ctx, requested, opts.ConnectionID)
 	if err != nil {
-		return result, err
+		if opts.ProviderMode != "fallback" {
+			return result, err
+		}
+		// Preserve the local diagnosis even if the configured binding has gone away.
+		mergeProvider(&result, ProviderResult{Provider: requested, Error: err.Error(), Verdict: "unknown", Recommendation: "review"})
+		return result, nil
 	}
 	if err := call.Err(); err != nil {
 		return result, err
@@ -143,6 +163,20 @@ func (v localVerifier) runCheck(call context.Context, ctx *sdk.AppCtx, input str
 	}
 	mergeProvider(&result, providerResult)
 	return result, nil
+}
+
+// Only escalate transient or inconclusive checks. A catch-all, independent
+// risk or disagreement between MX hosts requires a separate decision.
+func needsProviderFallback(r CheckResult) bool {
+	if r.Verdict != "unknown" || r.RiskLevel == "elevated" {
+		return false
+	}
+	switch r.MailboxStatus {
+	case "probe_blocked", "temporarily_unavailable", "unverified":
+		return true
+	default:
+		return false
+	}
 }
 
 // Preserve independent local evidence. In particular a service error cannot

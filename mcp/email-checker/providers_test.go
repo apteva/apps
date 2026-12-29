@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ type providerPlatform struct {
 	bindings    map[string]any
 	connections map[int64]string
 	response    *sdk.ExecuteResult
+	calls       int
 	calledID    int64
 	calledTool  string
 	calledInput map[string]any
@@ -33,6 +35,7 @@ func (p *providerPlatform) GetConnection(id int64) (*sdk.PlatformConnection, err
 }
 
 func (p *providerPlatform) ExecuteIntegrationToolContext(_ context.Context, id int64, tool string, input map[string]any) (*sdk.ExecuteResult, error) {
+	p.calls++
 	p.calledID = id
 	p.calledTool = tool
 	p.calledInput = input
@@ -235,5 +238,86 @@ func TestLocalInvalidAddressDoesNotNeedAProvider(t *testing.T) {
 	}
 	if result.Provider == nil || result.Provider.Checked || result.Provider.Reason != "local_checks_failed" {
 		t.Fatalf("expected provider credit-saving skip, got %#v", result.Provider)
+	}
+}
+
+func TestFallbackOnlyCallsOnceForInconclusiveResults(t *testing.T) {
+	for _, tc := range []struct {
+		local, provider, want string
+		calls                 int
+	}{
+		{"blocked", "deliverable", "verified", 1},
+		{"blocked", "undeliverable", "rejected", 1},
+		{"blocked", "unknown", "provider_unverified", 1},
+		{"timeout", "deliverable", "verified", 1},
+		{"dns_error", "deliverable", "verified", 1},
+		{"unverified", "deliverable", "verified", 1},
+		{"reject", "deliverable", "rejected", 0},
+		{"ok", "undeliverable", "verified", 0},
+		{"catch_all", "deliverable", "catch_all", 0},
+		{"conflict", "deliverable", "conflict", 0},
+		{"typo", "deliverable", "probe_blocked", 0},
+		{"null_mx", "deliverable", "domain_unroutable", 0},
+		{"disposable", "deliverable", "not_checked", 0},
+	} {
+		t.Run(tc.local+"-"+tc.provider, func(t *testing.T) {
+			resolver := &fakeResolver{mxs: []*net.MX{{Host: "a.test."}}}
+			email := "user@example.org"
+			switch tc.local {
+			case "null_mx":
+				resolver.mxs = []*net.MX{{Host: "."}}
+			case "dns_error":
+				resolver.mxs = nil
+				resolver.mxErr = context.DeadlineExceeded
+			case "conflict":
+				resolver.mxs = append(resolver.mxs, &net.MX{Host: "b.test."})
+			case "disposable":
+				email = "user@mailinator.com"
+			case "typo":
+				email = "user@gamil.com"
+			}
+			v := verifierForTest(resolver, func(_ context.Context, mx, addr string, _ time.Duration) SMTPAttempt {
+				switch tc.local {
+				case "ok", "conflict":
+					if addr != email || tc.local == "conflict" && mx == "a.test" {
+						return SMTPAttempt{Status: "reject", Code: 550}
+					}
+					return SMTPAttempt{Status: "ok", Code: 250}
+				case "catch_all":
+					return SMTPAttempt{Status: "ok", Code: 250}
+				case "unverified":
+					if addr == email {
+						return SMTPAttempt{Status: "ok", Code: 250}
+					}
+					return SMTPAttempt{Status: "unknown", Code: 252}
+				case "blocked", "typo":
+					return SMTPAttempt{Status: "blocked", Code: 550, EnhancedCode: "5.7.1"}
+				default:
+					return SMTPAttempt{Status: tc.local}
+				}
+			})
+			data, _ := json.Marshal(map[string]string{"result": tc.provider})
+			platform := &providerPlatform{bindings: map[string]any{verificationProviderRole: float64(8)}, connections: map[int64]string{8: "kickbox"}, response: &sdk.ExecuteResult{Success: true, Status: 200, Data: data}}
+			got, err := v.runCheck(context.Background(), providerTestContext(platform), email, CheckOptions{SMTP: true, Provider: "auto", ProviderMode: "fallback"})
+			if err != nil || got.Provider == nil || got.Provider.Checked != (tc.calls > 0) || platform.calls != tc.calls || got.MailboxStatus != tc.want || got.MailboxVerified != (tc.want == "verified") {
+				t.Fatalf("calls=%d result=%+v err=%v", platform.calls, got, err)
+			}
+			if tc.calls == 1 && platform.calledInput["email"] != email {
+				t.Error("wrong recipient sent to provider")
+			}
+			if tc.local == "blocked" && (len(got.SMTP.Attempts) != 1 || got.SMTP.Attempts[0].EnhancedCode != "5.7.1") {
+				t.Error("lost original block")
+			}
+		})
+	}
+}
+
+func TestFallbackWithUnavailableBindingRetainsLocalCheck(t *testing.T) {
+	v := verifierForTest(&fakeResolver{mxs: []*net.MX{{Host: "mx.test."}}}, func(context.Context, string, string, time.Duration) SMTPAttempt {
+		return SMTPAttempt{Status: "blocked", Code: 550}
+	})
+	got, err := v.runCheck(context.Background(), nil, "me@example.org", CheckOptions{SMTP: true, Provider: "auto", ProviderMode: "fallback"})
+	if err != nil || got.Provider == nil || got.Provider.Checked || got.Provider.Error == "" || got.SMTP.RcptStatus != "blocked" || got.MailboxVerified || got.Verdict != "unknown" {
+		t.Fatalf("expected unverified local result %+v %v", got, err)
 	}
 }

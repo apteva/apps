@@ -88,3 +88,30 @@ test("provider discovery failure leaves local validation available", async () =>
   expect(text()).toContain("Mailbox not checked");
   expect(text()).not.toContain("Likely deliverable");
 });
+
+test("selected provider defaults to fallback with SMTP and honors explicit opt-out", async () => {
+  const submitted: URLSearchParams[] = [];
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes("/providers")) return Response.json({ providers: [{ provider: "kickbox", connection_id: 23, default: true }] });
+    submitted.push(init?.body as URLSearchParams);
+    return Response.json({
+      email: "hello@example.org", syntax_ok: true, reasons: [], routable: true, smtp: { checked: true },
+      mailbox_status: "verified", mailbox_verified: true, verdict: "deliverable", confidence: "high", recommendation: "send",
+      provider: { provider: "kickbox", checked: false, reason: "fallback_not_needed" },
+    });
+  }) as typeof fetch;
+  await act(async () => { panel = create(<EmailCheckerPanel {...props} />); });
+  await enterEmail("hello@example.org");
+  await act(async () => panel.root.findByType("select").props.onChange({ target: { value: "kickbox:23" } }));
+  const toggles = () => panel.root.findAllByProps({ type: "checkbox" });
+  await act(async () => toggles()[0].props.onChange({ target: { checked: true } }));
+  expect(toggles()[1].props.checked).toBe(true);
+  await act(async () => panel.root.findByType("button").props.onClick());
+  expect(submitted[0].get("provider_mode")).toBe("fallback");
+  expect(submitted[0].get("smtp")).toBe("true");
+  expect(text()).toContain("No fallback needed");
+  await act(async () => toggles()[1].props.onChange({ target: { checked: false } }));
+  await act(async () => panel.root.findByType("button").props.onClick());
+  expect(submitted[1].has("provider_mode")).toBe(false);
+  expect(submitted[1].get("provider")).toBe("kickbox");
+});

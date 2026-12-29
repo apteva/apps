@@ -245,7 +245,7 @@ function Result({ r }: { r: CheckResult }) {
 
       {r.domain_status === "dns_error" && (
         <p className="px-4 pb-3 text-sm text-warn">
-          Local DNS could not confirm a mail route. If this keeps happening, check the server’s DNS resolver or use a connected provider.
+          Local DNS could not confirm a mail route. If this keeps happening, check the server’s DNS resolver.
         </p>
       )}
       {r.reasons.length > 0 && (
@@ -336,7 +336,7 @@ function Result({ r }: { r: CheckResult }) {
           {r.smtp.catch_all !== undefined && (
             <SignalRow label="Catch-all" badge={<Badge text={r.smtp.catch_all ? "Yes" : "No"} cls={r.smtp.catch_all ? "text-info" : "text-success"} />} />
           )}
-          {r.smtp.retryable && <SignalRow label="Retry" badge={<Badge text="Recommended" cls="text-warn" />} />}
+          {r.smtp.retryable && r.recommendation === "retry" && <SignalRow label="Retry" badge={<Badge text="Recommended" cls="text-warn" />} />}
           {r.smtp.attempts && r.smtp.attempts.length > 0 && (
             <SignalRow label="SMTP attempts" badge={<span />} mono={String(r.smtp.attempts.length)} />
           )}
@@ -365,7 +365,7 @@ function Result({ r }: { r: CheckResult }) {
             />
           )}
           {r.provider.status && <SignalRow label="Provider status" badge={<span />} mono={r.provider.status} />}
-          {r.provider.reason && <SignalRow label="Reason" badge={<span />} mono={r.provider.reason} />}
+          {r.provider.reason && <SignalRow label="Reason" badge={<span />} mono={r.provider.reason === "fallback_not_needed" ? "No fallback needed" : r.provider.reason === "local_checks_failed" ? "Local checks failed" : r.provider.reason} />}
           {r.provider.score !== undefined && <SignalRow label="Score" badge={<span />} mono={String(r.provider.score)} />}
           {r.provider.suggested_email && <SignalRow label="Suggested email" badge={<span />} mono={r.provider.suggested_email} />}
           {r.provider.catch_all !== undefined && (
@@ -393,6 +393,7 @@ function Checker(props: NativePanelProps) {
   const [email, setEmail] = useState("");
   const [smtp, setSmtp] = useState(false);
   const [provider, setProvider] = useState("local");
+  const [fallback, setFallback] = useState(true);
   const [providers, setProviders] = useState<ProviderBinding[] | null>(null);
   const [result, setResult] = useState<CheckResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -442,6 +443,7 @@ function Checker(props: NativePanelProps) {
         const [slug, id] = provider.split(":");
         body.set("provider", slug);
         body.set("connection_id", id);
+        if (smtp && fallback) body.set("provider_mode", "fallback");
       }
       const res = await fetch(`${api}/check?${scopeQuery}`, {
         method: "POST", body, credentials: "same-origin", signal: controller.signal,
@@ -517,8 +519,19 @@ function Checker(props: NativePanelProps) {
                 </option>
               ))}
             </select>
-            {provider !== "local" && <span className="text-text-dim text-xs">May consume provider credits</span>}
+            {provider !== "local" && <span className="text-text-dim text-xs">Shares the address when called and may use credits</span>}
           </label>
+          {smtp && provider !== "local" && (
+            <label className="flex items-center gap-2 text-sm text-text-muted">
+              <input
+                type="checkbox"
+                checked={fallback}
+                disabled={loading}
+                onChange={(e) => { clearResult(); setFallback(e.target.checked); }}
+              />
+              <span>Use the provider only if DNS or SMTP is unavailable, blocked or inconclusive. Skip catch-all domains and conflicting replies.</span>
+            </label>
+          )}
           {providers?.length === 0 && !providerError && <p className="text-sm text-text-muted">No providers connected. To use one, connect it in the app settings.</p>}
           {providerError && <p role="alert" className="text-sm text-warn">Could not load providers. Local checks are still available.</p>}
         </section>

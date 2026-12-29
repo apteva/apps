@@ -85,8 +85,13 @@ func (a *App) httpCheck(w http.ResponseWriter, r *http.Request) {
 		SMTP:         withSMTP,
 		Timeout:      timeout,
 		Provider:     strings.TrimSpace(r.Form.Get("provider")),
+		ProviderMode: strings.TrimSpace(r.Form.Get("provider_mode")),
 		ConnectionID: parseInt64Query(r.Form.Get("connection_id")),
 		IPAddress:    strings.TrimSpace(r.Form.Get("ip_address")),
+	}
+	if values, ok := r.Form["provider_mode"]; ok && (len(values) != 1 || opts.ProviderMode == "") {
+		http.Error(w, "provide one provider_mode value", http.StatusBadRequest)
+		return
 	}
 	if r.Form.Get("connection_id") != "" && opts.ConnectionID <= 0 {
 		http.Error(w, "invalid connection_id", http.StatusBadRequest)
@@ -127,7 +132,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Validate an email locally with RFC-correct mail routing, classification, typo suggestions, and optional multi-MX SMTP/catch-all probing; optionally use a bound provider. " +
 				"Args: email, smtp? (default false), provider? (local|auto|provider slug; default local), " +
 				"connection_id?, timeout_seconds? (default 5), ip_address? (ZeroBounce only). " +
-				"External provider calls may consume credits and therefore run only when provider is explicit. " +
+				"Set provider_mode=fallback with smtp=true and an explicit provider to use it only after an inconclusive check. Provider calls may consume credits. " +
 				"Returns normalized verdict/recommendation, routability, mailbox status, risk level, local signals, and provider details. " +
 				"Use mailbox_verified for confirmed positive checks. The legacy valid flag can include routable but unverified addresses. Catch-all and role signals alone do not prove delivery.",
 			InputSchema: schemaObject(map[string]any{
@@ -137,7 +142,8 @@ func (a *App) MCPTools() []sdk.Tool {
 					"type": "string",
 					"enum": []string{"local", "auto", "zerobounce", "bouncer", "neverbounce", "kickbox", "millionverifier", "hunter"},
 				},
-				"connection_id":   map[string]any{"type": "integer"},
+				"provider_mode":   map[string]any{"type": "string", "enum": []string{"always", "fallback"}, "description": "With a selected provider, always checks passing addresses (default). Fallback requires smtp=true and only uses the provider after a block, temporary failure or inconclusive check. Skips catch-all and conflicting results."},
+				"connection_id":   map[string]any{"type": "integer", "minimum": 1},
 				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 60},
 				"ip_address":      map[string]any{"type": "string", "description": "Optional signup IP forwarded only to ZeroBounce."},
 			}, []string{"email"}),
@@ -147,6 +153,10 @@ func (a *App) MCPTools() []sdk.Tool {
 					return nil, errors.New("email required")
 				}
 				withSMTP, _ := args["smtp"].(bool)
+				mode := stringArg(args, "provider_mode")
+				if _, present := args["provider_mode"]; present && mode == "" {
+					return nil, errors.New("invalid provider_mode")
+				}
 				if _, present := args["connection_id"]; present && int64Arg(args, "connection_id") <= 0 {
 					return nil, errors.New("invalid connection_id")
 				}
@@ -154,6 +164,7 @@ func (a *App) MCPTools() []sdk.Tool {
 					SMTP:         withSMTP,
 					Timeout:      durationArg(args, "timeout_seconds", 5*time.Second),
 					Provider:     stringArg(args, "provider"),
+					ProviderMode: mode,
 					ConnectionID: int64Arg(args, "connection_id"),
 					IPAddress:    stringArg(args, "ip_address"),
 				})

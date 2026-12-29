@@ -105,3 +105,50 @@ func TestProviderErrorIsNotEvidenceAboutMailbox(t *testing.T) {
 		}
 	}
 }
+
+func TestFallbackHTTPAndMCP(t *testing.T) {
+	old := defaultLocalVerifier
+	t.Cleanup(func() { defaultLocalVerifier = old })
+	defaultLocalVerifier = verifierForTest(&fakeResolver{mxs: []*net.MX{{Host: "mx.test."}}}, func(context.Context, string, string, time.Duration) SMTPAttempt {
+		return SMTPAttempt{Status: "ok", Code: 250}
+	})
+	p := &providerPlatform{bindings: map[string]any{verificationProviderRole: float64(7)}, connections: map[int64]string{7: "kickbox"}}
+	ctx := providerTestContext(p)
+	app := &App{}
+	if err := app.OnMount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		mode, provider string
+		smtp, valid    bool
+	}{
+		{"fallback", "auto", true, true}, {"unexpected", "auto", true, false}, {"fallback", "local", true, false}, {"fallback", "auto", false, false}, {"", "auto", true, false},
+	} {
+		args := map[string]any{"email": "user@example.org", "smtp": test.smtp, "provider": test.provider, "provider_mode": test.mode}
+		reply, err := app.MCPTools()[0].HandlerCtx(context.Background(), ctx, args)
+		if (err == nil) != test.valid {
+			t.Fatalf("unexpected MCP outcome for %+v: %v", test, err)
+		}
+		form := url.Values{"email": {"user@example.org"}, "provider": {test.provider}, "provider_mode": {test.mode}}
+		if test.smtp {
+			form.Set("smtp", "true")
+		}
+		req := httptest.NewRequest(http.MethodPost, "/check", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		app.httpCheck(w, req)
+		if p.calls != 0 {
+			t.Fatal("unwanted paid provider call")
+		}
+		if !test.valid {
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("invalid mode was accepted: %s", w.Body)
+			}
+			continue
+		}
+		var got CheckResult
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !reflect.DeepEqual(got, reply) || got.Provider == nil || got.Provider.Reason != "fallback_not_needed" {
+			t.Fatalf("inconsistent results: %s", w.Body)
+		}
+	}
+}
