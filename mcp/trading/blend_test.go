@@ -41,3 +41,15 @@ func TestBlendDataFilters(t *testing.T) {
 		t.Fatal("bad calendar")
 	}
 }
+
+func TestBlendQuoteWindow(t *testing.T) {
+	now := time.Date(2027, 1, 4, 20, 45, 0, 0, time.UTC)
+	if !blendQuoteWindow(now, blendClose(now)) {
+		t.Fatal("missing pre-rotation quote")
+	}
+	for _, other := range []time.Time{now.Add(-time.Hour), now.Add(time.Hour), now.AddDate(0, 0, 1), now.AddDate(0, 0, -1)} {
+		if blendQuoteWindow(other, blendClose(other)) {
+			t.Fatal("unexpected quote", other)
+		}
+	}
+}

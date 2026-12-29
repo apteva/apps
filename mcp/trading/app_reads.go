@@ -453,6 +453,15 @@ func (a *App) appReadTools() []sdk.Tool {
 				if err != nil {
 					return map[string]any{"problem": err.Error()}, nil
 				}
+				// A new winner may be absent from every watchlist. Warm just its
+				// executable quote before Strategies reads the account revision.
+				now := time.Now()
+				if rank.Leader != "" && blendQuoteWindow(now, end) {
+					mark, issue := ensureExecutableMark(ctx, nil, rank.Leader)
+					if issue != nil || !markFresh(mark, time.Now()) {
+						return map[string]any{"problem": "waiting for fresh Trading quote for " + rank.Leader}, nil
+					}
+				}
 				return map[string]any{"rank": rank, "date": end.Format(time.DateOnly)}, nil
 			}},
 		{Name: "portfolio_state", Exposure: sdk.ToolExposureAppOnly,

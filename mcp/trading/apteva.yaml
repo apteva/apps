@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: trading
 display_name: Trading
-version: 0.34.1-paper.3
+version: 0.34.1-paper.4
 description: Portfolio management and paper or broker-backed trade execution for humans, agents and connected apps.
   Owns balances, positions, orders, fills, performance, market data, broker connections and enforced portfolio risk
   limits. Automated strategies and research are provided by the separate Strategies app.
@@ -465,7 +465,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: 3fc653d362943fe48b1a0e4fef0d7670dca2f22b
+    ref: codex/sp500-paper-blend-20261229
     entry: mcp/trading
   port: 8080
   health_check: /health

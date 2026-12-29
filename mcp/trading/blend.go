@@ -262,3 +262,9 @@ func blendLookup(end time.Time) (blendRank, error) {
 	}
 	return blendRank{}, errors.New("S&P 500 ranking in progress")
 }
+
+func blendQuoteWindow(now, signal time.Time) bool {
+	session := usEquitySessionAt(now)
+	return session.OpenDay && !signal.IsZero() && signal.Month() != session.Open.Month() &&
+		!now.Before(session.Close.Add(-20*time.Minute)) && now.Before(session.Close)
+}
