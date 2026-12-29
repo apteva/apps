@@ -21,6 +21,7 @@ import (
 // program's symbols and base timeframe for the scheduling, capture and
 // governance code that reads them.
 type StrategyDefinition struct {
+	Selector string         `json:"selector,omitempty"`
 	Program  *rules.Program `json:"program"`
 	Universe []string       `json:"universe"`
 	Cadence  string         `json:"cadence"`
@@ -29,6 +30,9 @@ type StrategyDefinition struct {
 func parseStrategyDefinition(raw map[string]any) (*StrategyDefinition, error) {
 	if raw == nil {
 		return nil, errors.New("definition required")
+	}
+	if raw["selector"] == blendID && len(raw) == 1 {
+		return &StrategyDefinition{Selector: blendID, Cadence: "1d", Program: &rules.Program{Timeframe: "1d", Timezone: "America/New_York"}}, nil
 	}
 	for key := range raw {
 		switch key {
@@ -63,6 +67,9 @@ func validateStrategyDefinition(raw map[string]any) (*StrategyDefinition, []stri
 	if err != nil {
 		return nil, nil, err
 	}
+	if def.Selector == blendID {
+		return def, []string{"Dynamic monthly selector. Simulation only. Historical evaluation uses the stock scanner."}, nil
+	}
 	var warnings []string
 	if err := liveSupport(def); err != nil {
 		if checkPaperProgram(def.Program) == nil {
@@ -79,6 +86,9 @@ func validateStrategyDefinition(raw map[string]any) (*StrategyDefinition, []stri
 // portfolio's state, so it supports bar-close rules, set, flatten, target and
 // market entries. Shorts, protective orders and features need Trading support.
 func liveSupport(def *StrategyDefinition) error {
+	if def.Selector == blendID {
+		return nil
+	}
 	p := def.Program
 	var visit func(rules.Expr, int) error
 	visit = func(e rules.Expr, depth int) error {

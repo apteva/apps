@@ -8,6 +8,7 @@
     "backtest_market_step",
     "fills_feed",
     "market_bars_capture",
+    "market_sp500_blend",
     "portfolio_policy_check",
     "portfolio_state",
     "research_legacy_export",

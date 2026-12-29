@@ -251,6 +251,24 @@ func enrichStrategyRuntime(db *sql.DB, projectID string, strategies []*Strategy,
 }
 
 func decorateStrategyAssignmentSchedule(assignment *StrategyAssignment, def *StrategyDefinition, now time.Time) {
+	if def.Selector == blendID {
+		session := usEquitySessionAt(now)
+		assignment.Eligibility = "waiting"
+		assignment.EligibilityReason = "waiting_for_monthly_rotation"
+		for i := 0; i <= 40; i++ {
+			if session.OpenDay && session.Close.After(now) && blendMonthEnd(blendClose(session.Open)) && strategyAssignmentCheckDue(assignment, session.Open.UTC()) {
+				start := session.Close.Add(-15 * time.Minute)
+				assignment.NextEligibleAt = start.UTC().Format(time.RFC3339)
+				if !now.Before(start) {
+					assignment.Eligibility = "eligible"
+					assignment.EligibilityReason = "monthly_rotation_window"
+				}
+				return
+			}
+			session = usEquitySessionAt(now.AddDate(0, 0, i+1))
+		}
+		return
+	}
 	if !strategyHasStocks(def) {
 		slot, _ := strategyAssignmentCheckSlot(def, now)
 		if strategyAssignmentCheckDue(assignment, slot) {
@@ -386,7 +404,17 @@ func (a *App) toolStrategyEvaluate(ctx *sdk.AppCtx, args map[string]any) (any, e
 			return nil, err
 		}
 	}
-	result, err := evaluateRulesLive(def, state, nil, time.Now().UTC())
+	var result *liveRuleResult
+	if def.Selector == blendID {
+		end := blendClose(time.Now())
+		rank, issue := blendLookup(ctx, pid, end)
+		if issue != nil {
+			return map[string]any{"bar_at": end.UTC(), "reports": []map[string]any{{"status": "waiting_for_data", "reason": issue.Error()}}}, nil
+		}
+		result = blendResult(rank, end)
+	} else {
+		result, err = evaluateRulesLive(def, state, nil, time.Now().UTC())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -419,6 +447,9 @@ func (a *App) toolStrategyAssign(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	portfolio := state.Portfolio
+	if def.Selector == blendID && (!blendPaper(portfolio) || !contains(portfolio.AllowedClasses, "equity") || (strArg(args, "cadence") != "" && strArg(args, "cadence") != "1d")) {
+		return nil, errors.New("monthly blend requires daily cadence and simulated paper equities without a broker")
+	}
 	if err := validateStrategyUniverse(portfolio, def, state.Violations); err != nil {
 		return nil, err
 	}
@@ -464,6 +495,9 @@ func (a *App) toolStrategyBacktestCreate(ctx *sdk.AppCtx, args map[string]any) (
 	def, _, err := validateStrategyDefinition(strategy.Definition)
 	if err != nil {
 		return nil, err
+	}
+	if def.Selector == blendID {
+		return nil, errors.New("use the stock scanner for historical S&P membership")
 	}
 	if raw, ok := args["inputs"]; ok {
 		data, _ := json.Marshal(raw)
@@ -602,6 +636,9 @@ func (a *App) createStrategyValidation(ctx *sdk.AppCtx, args map[string]any) (*S
 	def, _, err := validateStrategyDefinition(strategy.Definition)
 	if err != nil {
 		return nil, err
+	}
+	if def.Selector == blendID {
+		return nil, errors.New("use the stock scanner for historical S&P membership")
 	}
 	interval, err := strategyInterval(def, strArg(args, "interval"))
 	if err != nil {

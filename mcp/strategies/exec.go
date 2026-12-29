@@ -12,6 +12,7 @@ import (
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
+	sim "github.com/apteva/apps/mcp/strategies/internal/backtest"
 )
 
 // engine bundles everything the tick loops need. Instantiated once
@@ -92,6 +93,36 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 		if tradingReadDeferred(a.PortfolioID, now) {
 			continue
 		}
+		var monthly *liveRuleResult
+		if def.Selector == blendID {
+			if !usEquityRegularSession(now) || runtimeDef.Cadence != "1d" {
+				continue
+			}
+			var targets []StrategyAllocation
+			if hasPendingRebalance {
+				if json.Unmarshal([]byte(pendingTargets), &targets) != nil {
+					continue
+				}
+			} else {
+				end := blendClose(now)
+				if !blendMonthEnd(end) {
+					continue
+				}
+				rank, err := blendLookup(app, a.ProjectID, end)
+				if now.Before(usEquitySessionAt(now).Close.Add(-15 * time.Minute)) {
+					continue
+				}
+				if err != nil {
+					e.logger.Warn("S&P 500 paper rotation deferred", "err", err)
+					continue
+				}
+				monthly = blendResult(rank, end)
+				targets = monthly.Targets.TargetAllocations
+			}
+			for _, t := range targets {
+				runtimeDef.Universe = append(runtimeDef.Universe, t.Symbol)
+			}
+		}
 		state, err := newTradingReader(app).State(a.ProjectID, a.PortfolioID, runtimeDef.Universe)
 		recordTradingRead(a.PortfolioID, now, err)
 		if err != nil {
@@ -109,6 +140,22 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 			continue
 		}
 		pf := state.Portfolio
+		if def.Selector == blendID {
+			if !blendPaper(pf) || validateStrategyUniverse(pf, runtimeDef, state.Violations) != nil || !stockStrategyExecutionReady(e, state, runtimeDef, now) {
+				continue
+			}
+			if _, live := e.provider.(*tradingProvider); live {
+				fresh := true
+				for _, p := range state.Positions {
+					if !markFresh(state.Mark(p.Symbol), now.UTC()) {
+						fresh = false
+					}
+				}
+				if !fresh {
+					continue
+				}
+			}
+		}
 		if pf.Status != "active" || !portfolioAllowsAutomatedExecution(pf) || state.UsesBacktestPricing() {
 			continue
 		}
@@ -131,7 +178,13 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 		if !stockStrategyExecutionReady(e, state, runtimeDef, now) {
 			continue
 		}
-		tape, marketBarAt, err := liveRuleTape(runtimeDef, now)
+		var tape []sim.Input
+		var marketBarAt time.Time
+		if monthly != nil {
+			marketBarAt = monthly.BarAt
+		} else {
+			tape, marketBarAt, err = liveRuleTape(runtimeDef, now)
+		}
 		if err != nil {
 			e.logger.Warn("strategy market load failed", "assignment_id", a.ID, "strategy_id", a.StrategyID, "err", err)
 			continue
@@ -150,7 +203,10 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 			e.logger.Warn("strategy rule state lookup failed", "assignment_id", a.ID, "err", err)
 			continue
 		}
-		result, err := evaluateRulesOnTape(runtimeDef, state, checkpoint, tape, marketBarAt)
+		result := monthly
+		if result == nil {
+			result, err = evaluateRulesOnTape(runtimeDef, state, checkpoint, tape, marketBarAt)
+		}
 		if err != nil {
 			e.logger.Warn("strategy evaluation failed", "assignment_id", a.ID, "strategy_id", a.StrategyID, "err", err)
 			continue
@@ -300,7 +356,7 @@ func strategyAssignmentCheckDue(a *StrategyAssignment, slot time.Time) bool {
 
 func strategyAssignmentCheckSlot(def *StrategyDefinition, now time.Time) (time.Time, bool) {
 	cadence := strategyHistoryInterval(def)
-	hasStocks := false
+	hasStocks := def.Selector == blendID
 	for _, symbol := range def.Universe {
 		class := inferAssetClass(symbol)
 		if class == "equity" || class == "etf" {

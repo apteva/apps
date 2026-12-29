@@ -73,6 +73,8 @@ func (p *fixtureTrading) CallAppResult(app, tool string, args map[string]any, ou
 	var result any
 	var err error
 	switch tool {
+	case "market_sp500_blend":
+		result = map[string]any{"date": "2026-12-31", "rank": blendRank{Leader: "AAPL", Members: 503, Eligible: 245, Score: .4}}
 	case "portfolio_state":
 		result, err = p.portfolioState(args)
 	case "portfolio_policy_check":

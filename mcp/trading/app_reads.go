@@ -439,6 +439,22 @@ func toolFillsFeed(call context.Context, ctx *sdk.AppCtx, args map[string]any) (
 func (a *App) appReadTools() []sdk.Tool {
 	symbols := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	return []sdk.Tool{
+		{Name: "market_sp500_blend", Exposure: sdk.ToolExposureAppOnly, Description: "Latest complete S&P 500 paper momentum ranking from public daily bars.",
+			InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+				caller, _, err := appReadCaller(call, args)
+				if err != nil {
+					return nil, err
+				}
+				if caller.AppName != "strategies" {
+					return nil, errors.New("Strategies caller required")
+				}
+				end := blendClose(time.Now())
+				rank, err := blendLookup(end)
+				if err != nil {
+					return map[string]any{"problem": err.Error()}, nil
+				}
+				return map[string]any{"rank": rank, "date": end.Format(time.DateOnly)}, nil
+			}},
 		{Name: "portfolio_state", Exposure: sdk.ToolExposureAppOnly,
 			Description: "Read one portfolio's current account state for automated sizing: cash, equity, positions, working orders, marks, venue profiles, policies and the account revision. No history.",
 			InputSchema: schemaObject(map[string]any{"portfolio_id": map[string]any{"type": "integer"}, "symbols": symbols}, []string{"portfolio_id"}),
