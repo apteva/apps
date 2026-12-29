@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/sp500-paper-blend-20261229
+    ref: 3fc653d362943fe48b1a0e4fef0d7670dca2f22b
     entry: mcp/strategies
   port: 8080
   health_check: /health
