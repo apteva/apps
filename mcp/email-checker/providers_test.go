@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func (p *providerPlatform) GetConnection(id int64) (*sdk.PlatformConnection, err
 	return &sdk.PlatformConnection{ID: id, AppSlug: p.connections[id], Status: "ready"}, nil
 }
 
-func (p *providerPlatform) ExecuteIntegrationTool(id int64, tool string, input map[string]any) (*sdk.ExecuteResult, error) {
+func (p *providerPlatform) ExecuteIntegrationToolContext(_ context.Context, id int64, tool string, input map[string]any) (*sdk.ExecuteResult, error) {
 	p.calledID = id
 	p.calledTool = tool
 	p.calledInput = input
@@ -112,7 +113,7 @@ func TestExecuteZeroBounceNormalizesAndForwardsSafeOptions(t *testing.T) {
 		response: &sdk.ExecuteResult{Success: true, Status: 200, Data: payload},
 	}
 	ctx := providerTestContext(platform)
-	result := executeVerificationProvider(ctx, &sdk.BoundIntegration{
+	result := executeVerificationProvider(context.Background(), ctx, &sdk.BoundIntegration{
 		ConnectionID: 42,
 		AppSlug:      "zerobounce",
 	}, "person@example.com", CheckOptions{
@@ -215,7 +216,7 @@ func TestProviderErrorInsideSuccessfulHTTPResponseIsNotTreatedAsAVerdict(t *test
 		response: &sdk.ExecuteResult{Success: true, Status: 200, Data: payload},
 	}
 	ctx := providerTestContext(platform)
-	result := executeVerificationProvider(ctx, &sdk.BoundIntegration{
+	result := executeVerificationProvider(context.Background(), ctx, &sdk.BoundIntegration{
 		ConnectionID: 42,
 		AppSlug:      "zerobounce",
 	}, "person@example.com", CheckOptions{Timeout: 5 * time.Second})
@@ -225,7 +226,7 @@ func TestProviderErrorInsideSuccessfulHTTPResponseIsNotTreatedAsAVerdict(t *test
 }
 
 func TestLocalInvalidAddressDoesNotNeedAProvider(t *testing.T) {
-	result, err := runCheck(nil, "not-an-email", CheckOptions{Provider: "auto"})
+	result, err := defaultLocalVerifier.runCheck(context.Background(), nil, "not-an-email", CheckOptions{Provider: "auto"})
 	if err != nil {
 		t.Fatal(err)
 	}

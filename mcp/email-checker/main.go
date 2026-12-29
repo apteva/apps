@@ -7,6 +7,8 @@
 package main
 
 import (
+	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -18,45 +20,8 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-const manifestYAML = `schema: apteva-app/v1
-name: email-checker
-display_name: Email Checker
-version: 0.5.2
-description: |
-  Standalone email checks with RFC-correct DNS, multi-MX SMTP and neutral catch-all detection, plus optional provider verification.
-author: Apteva
-icon: /ui/icon.svg
-icon_style: monochrome
-scopes: [project, global]
-requires:
-  permissions:
-    - net.egress
-    - platform.connections.execute
-  integrations:
-    - role: verification_providers
-      kind: integration
-      mode: multiple
-      compatible_slugs: [zerobounce, bouncer, neverbounce, kickbox, millionverifier, hunter]
-      capabilities: [email.verify]
-      required: false
-      label: "Email verification providers (optional)"
-      hint: "Provider checks may consume credits; local checks remain available without a connection."
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - { name: email_check, description: "Local email checks plus optional SMTP or bound provider verification." }
-    - { name: email_verification_providers, description: "List bound verification providers without consuming credits." }
-runtime:
-  kind: source
-  source:
-    repo: github.com/apteva/apps
-    ref: main
-    entry: mcp/email-checker
-  port: 8080
-  health_check: /health
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML string
 
 type App struct {
 	ctxMu sync.RWMutex
@@ -98,21 +63,36 @@ func (a *App) HTTPRoutes() []sdk.Route {
 }
 
 func (a *App) httpCheck(w http.ResponseWriter, r *http.Request) {
-	email := r.URL.Query().Get("email")
-	if email == "" {
-		http.Error(w, "?email= required", http.StatusBadRequest)
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "use GET or POST", http.StatusMethodNotAllowed)
 		return
 	}
-	withSMTP := parseBoolQuery(r.URL.Query().Get("smtp"))
-	timeout := parseTimeoutSeconds(r.URL.Query().Get("timeout_seconds"))
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid check parameters", http.StatusBadRequest)
+		return
+	}
+	email := strings.TrimSpace(r.Form.Get("email"))
+	if email == "" {
+		http.Error(w, "email required", http.StatusBadRequest)
+		return
+	}
+	withSMTP := parseBoolQuery(r.Form.Get("smtp"))
+	timeout := parseTimeoutSeconds(r.Form.Get("timeout_seconds"))
 	opts := CheckOptions{
 		SMTP:         withSMTP,
 		Timeout:      timeout,
-		Provider:     strings.TrimSpace(r.URL.Query().Get("provider")),
-		ConnectionID: parseInt64Query(r.URL.Query().Get("connection_id")),
-		IPAddress:    strings.TrimSpace(r.URL.Query().Get("ip_address")),
+		Provider:     strings.TrimSpace(r.Form.Get("provider")),
+		ConnectionID: parseInt64Query(r.Form.Get("connection_id")),
+		IPAddress:    strings.TrimSpace(r.Form.Get("ip_address")),
 	}
-	result, err := runCheck(a.requestCtx(r), email, opts)
+	if r.Form.Get("connection_id") != "" && opts.ConnectionID <= 0 {
+		http.Error(w, "invalid connection_id", http.StatusBadRequest)
+		return
+	}
+	result, err := defaultLocalVerifier.runCheck(r.Context(), a.requestCtx(r), email, opts)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -121,6 +101,7 @@ func (a *App) httpCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) httpProviders(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, listVerificationProviders(a.requestCtx(r)))
 }
 
@@ -148,7 +129,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"connection_id?, timeout_seconds? (default 5), ip_address? (ZeroBounce only). " +
 				"External provider calls may consume credits and therefore run only when provider is explicit. " +
 				"Returns normalized verdict/recommendation, routability, mailbox status, risk level, local signals, and provider details. " +
-				"Catch-all and role addresses are not treated as risky by themselves.",
+				"Use mailbox_verified for confirmed positive checks. The legacy valid flag can include routable but unverified addresses. Catch-all and role signals alone do not prove delivery.",
 			InputSchema: schemaObject(map[string]any{
 				"email": map[string]any{"type": "string"},
 				"smtp":  map[string]any{"type": "boolean"},
@@ -160,13 +141,16 @@ func (a *App) MCPTools() []sdk.Tool {
 				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 60},
 				"ip_address":      map[string]any{"type": "string", "description": "Optional signup IP forwarded only to ZeroBounce."},
 			}, []string{"email"}),
-			Handler: func(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+			HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 				email, _ := args["email"].(string)
-				if email == "" {
+				if strings.TrimSpace(email) == "" {
 					return nil, errors.New("email required")
 				}
 				withSMTP, _ := args["smtp"].(bool)
-				return runCheck(ctx, email, CheckOptions{
+				if _, present := args["connection_id"]; present && int64Arg(args, "connection_id") <= 0 {
+					return nil, errors.New("invalid connection_id")
+				}
+				return defaultLocalVerifier.runCheck(call, ctx, email, CheckOptions{
 					SMTP:         withSMTP,
 					Timeout:      durationArg(args, "timeout_seconds", 5*time.Second),
 					Provider:     stringArg(args, "provider"),
@@ -225,16 +209,16 @@ func parseTimeoutSeconds(v string) time.Duration {
 	if v == "" {
 		return 5 * time.Second
 	}
-	d, err := time.ParseDuration(v + "s")
-	if err != nil || d <= 0 {
+	seconds, err := strconv.Atoi(v)
+	if err != nil || seconds <= 0 {
 		return 5 * time.Second
 	}
-	return d
+	return time.Duration(min(60, seconds)) * time.Second
 }
 
 func parseInt64Query(v string) int64 {
-	n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if n < 0 {
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || n < 0 {
 		return 0
 	}
 	return n
@@ -263,6 +247,9 @@ func int64Arg(args map[string]any, key string) int64 {
 	case int64:
 		return value
 	case float64:
+		if float64(int64(value)) != value {
+			return 0
+		}
 		return int64(value)
 	case json.Number:
 		n, _ := value.Int64()

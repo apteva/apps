@@ -7,11 +7,16 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 type fakeResolver struct {
+	mxCalls   int
+	mu        sync.Mutex
+	byHost    map[string][]net.IPAddr
+	errByHost map[string]error
 	mxs       []*net.MX
 	mxErr     error
 	addresses []net.IPAddr
@@ -20,15 +25,24 @@ type fakeResolver struct {
 }
 
 func (r *fakeResolver) LookupMX(context.Context, string) ([]*net.MX, error) {
+	r.mxCalls++
 	return r.mxs, r.mxErr
 }
 
-func (r *fakeResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+func (r *fakeResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.ipCalls++
+	if r.byHost != nil {
+		return r.byHost[host], r.errByHost[host]
+	}
+	if r.addresses == nil && r.ipErr == nil && len(r.mxs) > 0 {
+		return []net.IPAddr{{IP: net.ParseIP("192.0.2.15")}}, nil
+	}
 	return r.addresses, r.ipErr
 }
 
-func verifierForTest(resolver mailResolver, probe smtpHostProbe) localVerifier {
+func verifierForTest(resolver mailResolver, probe func(context.Context, string, string, time.Duration) SMTPAttempt) localVerifier {
 	if probe == nil {
 		probe = func(_ context.Context, mx, _ string, _ time.Duration) SMTPAttempt {
 			testingPanic("unexpected SMTP probe for " + mx)
@@ -36,8 +50,16 @@ func verifierForTest(resolver mailResolver, probe smtpHostProbe) localVerifier {
 		}
 	}
 	return localVerifier{
-		resolver:  resolver,
-		probeHost: probe,
+		resolver: resolver,
+		probeHost: func(c context.Context, route mailRoute, email, control string) (SMTPAttempt, *SMTPAttempt) {
+			deadline, _ := c.Deadline()
+			first := probe(c, route.host, email, time.Until(deadline))
+			if first.Status != "ok" || control == "" {
+				return first, nil
+			}
+			second := probe(c, route.host, control, time.Until(deadline))
+			return first, &second
+		},
 		randomLocal: func() string {
 			return "apteva-check-fixed"
 		},
@@ -54,7 +76,12 @@ func TestResolveMailRoutesSortsByPreferenceAndDeduplicates(t *testing.T) {
 		{Host: "mx10a.example.com.", Pref: 30},
 	}}
 	v := verifierForTest(resolver, nil)
-	routes, status := v.resolveMailRoutes(context.Background(), "example.com")
+	resolved := v.resolveMailRoutes(context.Background(), "example.com")
+	status := resolved.status
+	var routes []string
+	for _, route := range resolved.targets {
+		routes = append(routes, route.host)
+	}
 	if status != "mx" {
 		t.Fatalf("status=%q, want mx", status)
 	}
@@ -281,6 +308,7 @@ func TestSMTPWireProbeClassifiesRecipientReplies(t *testing.T) {
 		wantCode   int
 	}{
 		{name: "accepted", rcptReply: "250 2.1.5 recipient ok", wantStatus: "ok", wantCode: 250},
+		{name: "cannot verify", rcptReply: "252 Cannot verify recipient", wantStatus: "unknown", wantCode: 252},
 		{name: "rejected", rcptReply: "550 5.1.1 mailbox unavailable", wantStatus: "reject", wantCode: 550},
 		{name: "AWS policy block", rcptReply: "550 5.7.1 IP address blacklisted by recipient", wantStatus: "blocked", wantCode: 550},
 		{name: "generic policy block", rcptReply: "550 rejected due to sender reputation policy", wantStatus: "blocked", wantCode: 550},
@@ -297,7 +325,9 @@ func TestSMTPWireProbeClassifiesRecipientReplies(t *testing.T) {
 				go serveTestSMTP(server, tc.rcptReply, serverDone)
 				return client, nil
 			}
-			result := probeSMTPHostWithDial(context.Background(), "mx.example.com", "person@example.com", time.Second, dial)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			result, _ := probeSMTPHostWithDial(ctx, mailRoute{host: "mx.example.com", ips: []net.IP{net.ParseIP("192.0.2.1")}}, "person@example.com", "", dial)
 			if result.Status != tc.wantStatus || result.Code != tc.wantCode {
 				t.Fatalf("probe=%#v, want status=%s code=%d", result, tc.wantStatus, tc.wantCode)
 			}
