@@ -395,7 +395,14 @@ func (p *liveProvider) StrategyBars(symbol, interval string, limit int) ([]Bar, 
 		}
 		start := end.Add(-dur * time.Duration(limit) * lookbackFactor)
 		if p.equity != nil && p.equity.available() {
-			bars, err := p.equity.BacktestBarsContext(context.Background(), symbol, interval, start, end, limit)
+			// Alpaca paginates oldest first. For daily strategy reads the
+			// calendar window is wider than limit to cover non-trading days.
+			// Fetch the window, remove today's bar and only then take the tail.
+			captureLimit := limit
+			if interval == "1d" {
+				captureLimit = 2*limit + 2
+			}
+			bars, err := p.equity.BacktestBarsContext(context.Background(), symbol, interval, start, end, captureLimit)
 			if err != nil {
 				p.health.note(class, err)
 				return nil, err
@@ -405,6 +412,12 @@ func (p *liveProvider) StrategyBars(symbol, interval string, limit int) ([]Bar, 
 				err := fmt.Errorf("Alpaca returned %d completed %s bars for %s; need %d", len(bars), interval, symbol, limit)
 				p.health.note(class, err)
 				return nil, err
+			}
+			if interval == "1d" {
+				if err := checkDailyStrategySession(bars[len(bars)-1], end); err != nil {
+					p.health.note(class, err)
+					return nil, err
+				}
 			}
 			p.health.ok(class, alpacaMarketDataSlug)
 			return bars[len(bars)-limit:], nil
@@ -429,6 +442,28 @@ func (p *liveProvider) StrategyBars(symbol, interval string, limit int) ([]Bar, 
 		return bars[len(bars)-limit:], nil
 	}
 	return p.Bars(symbol, "3M")
+}
+
+// Daily strategies operate on the previous US session throughout today.
+func checkDailyStrategySession(last Bar, now time.Time) error {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		return err
+	}
+	got := time.Unix(last.T, 0).In(loc).Format("2006-01-02")
+	local := now.In(loc)
+	for i := 1; i <= 14; i++ {
+		day := local.AddDate(0, 0, -i)
+		if !usEquitySessionAt(day).OpenDay {
+			continue
+		}
+		want := day.Format("2006-01-02")
+		if got != want {
+			return fmt.Errorf("Alpaca daily strategy bar ends %s, expected %s", got, want)
+		}
+		return nil
+	}
+	return fmt.Errorf("no prior US trading session found")
 }
 
 func completedYahooStrategyBars(bars []Bar, interval string, now time.Time) []Bar {
