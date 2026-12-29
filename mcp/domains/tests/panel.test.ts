@@ -14,6 +14,8 @@ const calls: any[] = [];
 const waiting = new Map<string, () => void>();
 let delayAlpha = false;
 let needsMailMode = false;
+let ovhMode = false;
+let ovhSubmitted = false;
 let spaceshipMode = false;
 let spaceshipSubmitted = false;
 let stuckOrder = false;
@@ -64,7 +66,7 @@ beforeAll(async () => {
           connections: [
             {
               id: 1,
-              app_slug: spaceshipMode ? "spaceship" : "porkbun",
+              app_slug: ovhMode ? "ovhcloud" : spaceshipMode ? "spaceship" : "porkbun",
               name: "Account one",
               status: "active",
               dns_default: true,
@@ -123,6 +125,23 @@ beforeAll(async () => {
         if(body.tool==="domain_sale_history")return Response.json({history:activeListing?[{id:1,state:"on_sale",source:"worker",observed_at:"2026-10-14T10:00:00Z"}]:[],sales:soldListing?[{id:1,sold_at:"2026-10-14T10:10:00Z",sale_price:"145.00",payout:"130.50",currency:"USD"}]:[]});
         if (body.tool === "domain_estimate_start") return Response.json({cached:storedValuation&&!body.args.force_new});
         if (body.tool === "domain_estimate_list") return Response.json({valuations:storedValuation?[{id:1,domain:body.args.domain,status:"succeeded",auction:0,marketplace:145,brokerage:457,created_at:"2026-10-14T09:15:37Z"}]:[]});
+        if (ovhMode) {
+          const purchase = {
+            confirmation_token: "ovh-token", domain: "fresh.example", provider: "ovhcloud",
+            connection_id: 1, years: 1, price: "12.24", currency: "EUR", expires_at: "2030-01-01T00:00:00Z",
+            options: {terms: "Total includes tax.", contracts: [{name:"Domain terms",url:"https://www.ovh.com/terms.pdf"}]},
+            ...(ovhSubmitted ? {status:"processing", operation_id:"42",provider_detail:"notPaid"} : {status:"prepared"}),
+          };
+          if (body.tool === "domain_availability_check") return Response.json({availability:{
+            domain:body.args.domain,available:true,known:true,provider:"ovhcloud",connection_id:1,min_duration:1,price:"10.20",currency:"EUR"
+          }});
+          if (body.tool === "domain_registration_prepare") return Response.json(purchase);
+          if (body.tool === "domain_register") {
+            ovhSubmitted=true;
+            return Response.json({registered:false,status:"processing",operation_id:"42"});
+          }
+          if (body.tool === "domain_registration_status") return Response.json(body.args.confirmation_token ? purchase : {intents:[]});
+        }
         if (spaceshipMode) {
           const purchase = {confirmation_token: "spaceship-token", status: spaceshipSubmitted ? "processing" : "prepared", domain: "fresh.example", provider:"spaceship", connection_id:1, years:2, auto_renew:true, whois_privacy:true, billing_mode:"account_rate", options:{contacts:{registrant:"1ZdMXpapqp9sle5dl8BlppTJXAzf5"}}, expires_at:"2030-01-01T00:00:00Z"};
           if (body.tool === "domain_availability_check") return Response.json({availability:{domain:body.args.domain,available:true,known:true,provider:"spaceship",min_duration:1}});
@@ -482,4 +501,41 @@ test("saved estimate reuse and explicit paid refresh remain separate actions",as
   await page.getByText("Estimate submitted and stored.",{exact:true}).waitFor();
   expect(calls.filter(c=>c.tool==="domain_estimate_start").at(-1).args.force_new).toBe(true);
  }finally{storedValuation=false;await page.close()}
+});
+
+test("OVHcloud requires consent for the exact quote and only polls after checkout", async () => {
+  ovhMode = true;
+  ovhSubmitted = false;
+  calls.length = 0;
+  const page = await loadPage();
+  try {
+    await page.getByRole("button", { name: "Register", exact: true }).click();
+    await page.getByLabel("Registrar connection").selectOption("1");
+    await page.getByLabel("Domain", { exact: true }).fill("fresh.example");
+    await page.getByRole("button", { name: "Check availability" }).click();
+    const review = page.getByRole("button", { name: "Review purchase" });
+    expect(await review.isDisabled()).toBe(true);
+    await page.getByLabel("I confirm the domain holder").check();
+    await review.click();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    expect(calls.find(c => c.tool === "domain_registration_prepare").args).toMatchObject({
+      domain:"fresh.example", connection_id:1, owner_legal_age:true, years:1,
+    });
+    expect(await dialog.textContent()).toContain("12.24 EUR");
+    expect(await dialog.getByRole("link", { name: "Domain terms" }).getAttribute("href")).toBe("https://www.ovh.com/terms.pdf");
+    const pay = dialog.getByRole("button", { name: "Register and pay" });
+    expect(await pay.isDisabled()).toBe(true);
+    await dialog.getByLabel("I accept the OVHcloud contracts").check();
+    await pay.click();
+    await dialog.getByText("Payment is outstanding", { exact: false }).waitFor();
+    await dialog.getByRole("button", {name:"Check purchase status"}).click();
+    await dialog.getByRole("button", {name:"Check purchase status"}).waitFor();
+    const submitted = calls.filter(c => c.tool === "domain_register");
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0].args).toMatchObject({ confirmation_token:"ovh-token", accept_ovh_terms:true });
+  } finally {
+    ovhMode = false;
+    await page.close();
+  }
 });

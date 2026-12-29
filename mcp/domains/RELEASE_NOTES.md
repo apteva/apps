@@ -1,3 +1,9 @@
+## 1.5.0
+
+- Add OVHcloud single and batch availability, indicative prices and standard new registrations in the panel and MCP tools.
+- Review a tax-inclusive quote, recheck the cart before payment and require explicit consent. Poll the saved order without repeating checkout and confirm ownership before updating inventory.
+- Requires the OVHcloud cart, domain and order tools in Apteva Integrations 0.62.0. No database migration. See [setup and supported orders](README.md#ovhcloud-availability-and-registration).
+
 ## 1.4.1
 
 - Spaceship purchases: missing admin, tech and billing contacts default to the registrant, and the prepare response shows all four. Spaceship refuses .com registrations without them.

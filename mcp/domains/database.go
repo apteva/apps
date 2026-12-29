@@ -105,13 +105,22 @@ func dbRegistrationIntentInsert(db *sql.DB, in *RegistrationIntent, contexts ...
 	}
 	defer tx.Rollback()
 
+	if len(in.RequestJSON) == 0 {
+		in.RequestJSON = json.RawMessage("{}")
+	}
+	if in.BillingMode == "" {
+		in.BillingMode = "quoted"
+	}
+	if _, err = tx.Exec("UPDATE registration_intents SET status='expired' WHERE project_id=? AND domain=? AND status='prepared'", in.ProjectID, in.Domain); err != nil {
+		return err
+	}
 	_, err = tx.Exec(`INSERT INTO registration_intents
 		(token, project_id, domain, years, auto_renew, whois_privacy, coupon, notes,
-		 provider_slug, connection_id, price, currency, status, expires_at, cost_cents)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?)`,
+		 provider_slug, connection_id, price, currency, status, expires_at, cost_cents, request_json, billing_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?)`,
 		in.Token, in.ProjectID, in.Domain, in.Years, in.AutoRenew, in.WhoisPrivacy,
 		in.Coupon, in.Notes, in.Provider, in.ConnectionID, in.Price, in.Currency,
-		in.ExpiresAt.Format(time.RFC3339), in.CostCents)
+		in.ExpiresAt.Format(time.RFC3339), in.CostCents, string(in.RequestJSON), in.BillingMode)
 	if err != nil {
 		return fmt.Errorf("store registration intent: %w", err)
 	}

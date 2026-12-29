@@ -124,11 +124,17 @@ func spaceshipSubmissionFailed(ctx *sdk.AppCtx, in *RegistrationIntent, result *
 // provider 404 (or a complete Porkbun inventory) counts as not owned; any other
 // failure is returned as an error because ownership is then not known.
 func registrarOwnership(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, domain string, parent context.Context) (map[string]any, bool, error) {
-	if bound.AppSlug != "spaceship" {
+	if bound.AppSlug != "spaceship" && bound.AppSlug != "ovhcloud" {
 		row, err := porkbunOwnedDomain(ctx, bound, domain)
 		return row, row != nil, err
 	}
-	row, err := spaceshipOwnedDomain(ctx, bound, domain, parent)
+	var row map[string]any
+	var err error
+	if bound.AppSlug == "ovhcloud" {
+		row, err = (&ovhRegistrar{bound: bound}).owned(ctx, domain, parent)
+	} else {
+		row, err = spaceshipOwnedDomain(ctx, bound, domain, parent)
+	}
 	if err != nil {
 		var reply *responseError
 		if errors.As(err, &reply) && reply.ProviderStatus == 404 {

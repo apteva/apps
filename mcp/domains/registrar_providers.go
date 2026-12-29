@@ -47,10 +47,12 @@ func (a *App) registrarFor(ctx *sdk.AppCtx, connID int64, projectID string) (reg
 			return &porkbunRegistrar{bound: bound}, bound, nil
 		case "spaceship":
 			return &spaceshipRegistrar{bound: bound}, bound, nil
+		case "ovhcloud":
+			return &ovhRegistrar{bound: bound}, bound, nil
 		case "dynadot":
 			return &dynadotRegistrar{bound: bound}, bound, nil
 		}
-		return nil, bound, fmt.Errorf("unsupported registrar provider %q on connection %d (compatible: porkbun, spaceship, dynadot)", conn.AppSlug, connID)
+		return nil, bound, fmt.Errorf("unsupported registrar provider %q on connection %d (compatible: porkbun, spaceship, dynadot, ovhcloud)", conn.AppSlug, connID)
 	}
 	id, err := selectedConnectionID(ctx, "registrar_provider", "dns_provider")
 	if err != nil {
@@ -92,6 +94,22 @@ func (a *App) batchAvailabilityCheck(ctx *sdk.AppCtx, args map[string]any) (any,
 			seen[name] = true
 		}
 	}
+	// Reuse one temporary lookup cart across a batch, including concurrent reads.
+	var batchLookup func(string) (*DomainAvailability, error)
+	if reg, _, err := a.registrarFor(ctx, int64(intArg(args, "connection_id", 0)), connectionProject(ctx, args)); err == nil {
+		if ovh, ok := reg.(*ovhRegistrar); ok {
+			cart, cartErr := ovh.newCart(ctx)
+			if cartErr == nil {
+				defer ovh.discard(ctx, cart)
+			}
+			batchLookup = func(name string) (*DomainAvailability, error) {
+				if cartErr != nil {
+					return nil, cartErr
+				}
+				return ovh.lookup(ctx, cart, name)
+			}
+		}
+	}
 	results := make([]map[string]any, len(unique))
 	jobs := make(chan int, len(unique))
 	for i := range unique {
@@ -109,6 +127,17 @@ func (a *App) batchAvailabilityCheck(ctx *sdk.AppCtx, args map[string]any) (any,
 				case <-ctx.Done():
 					row["error"] = "availability check cancelled"
 				default:
+					if batchLookup != nil {
+						name, e := normaliseDomainName(unique[i])
+						if e != nil {
+							row["error"] = e.Error()
+						} else if av, e := batchLookup(name); e != nil {
+							row["error"] = e.Error()
+						} else {
+							row["availability"] = av
+						}
+						break
+					}
 					out, e := a.singleAvailabilityCheck(ctx, map[string]any{"domain": unique[i], "connection_id": args["connection_id"], "_project_id": connectionProject(ctx, args)})
 					if e != nil {
 						row["error"] = e.Error()
@@ -140,6 +169,9 @@ func (a *App) singleAvailabilityCheck(ctx *sdk.AppCtx, args map[string]any) (any
 	}
 	avail, err := reg.CheckAvailability(ctx, domain)
 	if err != nil {
+		if _, ok := reg.(*ovhRegistrar); ok {
+			return nil, err
+		}
 		avail, ferr := publicRDAPAvailability(domain, err)
 		if ferr != nil {
 			return nil, err
