@@ -461,7 +461,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/verify-arb-returns-20261229
+    ref: 7988bf46da4494ac9791d1a1fb6f48e8f367e5c6
     entry: mcp/trading
   port: 8080
   health_check: /health
