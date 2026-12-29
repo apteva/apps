@@ -19,7 +19,7 @@ type providerAdapter interface {
 	SyncLocations(*sdk.AppCtx) (any, error)
 	RefreshDomain(*sdk.AppCtx, *Domain, *SEOLocation) (any, error)
 	RefreshKeyword(*sdk.AppCtx, *Keyword, *SEOLocation) (any, error)
-	RefreshBacklinks(*sdk.AppCtx, *Domain) (any, error)
+	RefreshBacklinks(*sdk.AppCtx, *Domain, map[string]any) (any, error)
 	SERPSearch(*sdk.AppCtx, string, string, *SEOLocation, int, string) (*providerSERPResponse, error)
 	KeywordIdeas(*sdk.AppCtx, []string, *SEOLocation, int) (*providerKeywordIdeasResponse, error)
 }
@@ -112,8 +112,8 @@ func (p *dataForSEOProvider) RefreshDomain(ctx *sdk.AppCtx, d *Domain, loc *SEOL
 func (p *dataForSEOProvider) RefreshKeyword(ctx *sdk.AppCtx, k *Keyword, loc *SEOLocation) (any, error) {
 	return refreshKeywordViaDataForSEO(ctx, p.connID, k, loc)
 }
-func (p *dataForSEOProvider) RefreshBacklinks(ctx *sdk.AppCtx, d *Domain) (any, error) {
-	return refreshBacklinksViaDataForSEO(ctx, p.connID, d)
+func (p *dataForSEOProvider) RefreshBacklinks(ctx *sdk.AppCtx, d *Domain, args map[string]any) (any, error) {
+	return startBacklinkRun(ctx, d, p.connID, freshnessFromArgs(fetchKindBacklinks, args), false, false)
 }
 func (p *dataForSEOProvider) SERPSearch(ctx *sdk.AppCtx, engine, keyword string, loc *SEOLocation, depth int, device string) (*providerSERPResponse, error) {
 	if loc == nil || loc.LocationCode == nil {

@@ -3,6 +3,96 @@
 Generic SEO research workbench for Apteva. Track domains, keywords, rankings,
 and backlinks; pull metrics from any provider behind one pluggable role.
 
+## Backlink monitoring in v0.10.0
+
+Open **Domains → select a site → Backlinks**. Select DataForSEO in Settings
+to use paid imports. Each project configures its own tracked domains, including
+any competitors. Upgrading does not start a refresh or enable a schedule.
+
+- **Rows per import** defaults to 1,000. Set it to 0 to follow all available
+  pages within the budget. The limit covers live and lost rows together.
+- **Monthly cap** defaults to $1 per project and host. A zero cap prevents
+  new paid requests. Manual and scheduled imports draw from the same amount.
+  A changed setting takes effect before the next page. A request already
+  in flight can finish.
+- **Refresh monthly** is off by default. A worker checks every 15 minutes.
+  Enabling it makes the domain eligible on the next check and once each UTC
+  calendar month thereafter. An eligible run can reuse fresh shared coverage.
+  A failed or interrupted run needs a manual resume to retry during the month.
+- **Refresh backlinks** can reuse the last seven days of shared results.
+  **Start fresh import** bypasses reuse. Only one DataForSEO import per
+  host can run at once. Other projects can follow it without paying.
+  A higher limit can extend a recent capped import from its checkpoint.
+- **Resume import** continues the latest unfinished run owned by this
+  project. Raise the row or spending cap first if necessary. If a provider
+  token expires, start a fresh import. A page and its checkpoint commit
+  together. Repeated pages or tokens stop the job.
+- **YepAPI** retains manual single-page imports of up to 100 rows. Its
+  integration has a different billing contract. The DataForSEO budget,
+  background imports and scheduling apply only to DataForSEO.
+
+[DataForSEO pagination](https://docs.dataforseo.com/v3/backlinks/backlinks/live/)
+uses up to 1,000 rows per request. The importer keeps parameters fixed when
+using a continuation token. It can switch to an offset for smaller final
+pages within the 20,000 offset window. Beyond that point it stops if the
+next full cursor page would exceed a limit.
+
+The app reserves the [published maximum page cost](https://dataforseo.com/pricing/backlinks/backlinks)
+of $0.024 per task plus $0.000036 per requested row. A full page costs
+$0.06 at these rates. Confirmed task charges replace reservations. An unknown
+charge after a timeout stays reserved through the end of the UTC month.
+Review the price constants if the provider changes its rates. The cap covers
+requests made here, excluding other tools and provider account fees.
+
+### Using the data in editorial workflows
+
+These four read-only MCP tools never purchase data. Use the current project's
+domain IDs from `domains_list`. Each report accepts `domain_id`. The three
+reports after `backlink_status` also accept `provider`, `limit` (1–100) and
+`offset`. Pass the same provider on both sides of a comparison.
+
+| Tool | What to use it for |
+| --- | --- |
+| `backlink_status` | Check DataForSEO coverage, progress, policy, actual spending and outstanding reservations. |
+| `backlink_referring_domains` | Count active links and target pages per registrable domain. Optionally filter by `page_url`. |
+| `backlink_events` | Review discoveries, first observations already lost, confirmed losses and recoveries. Filter by `page_url` or `since` in Unix seconds. |
+| `backlink_gaps` | Supply `competitor_domain_id`. Match the top pages for shared Google keywords by provider, locale and device, or pass both `page_url` and `competitor_page_url` for a direct comparison. |
+
+For a weekly review, an agent can call `backlink_gaps` per competitor, flag
+stale or partial coverage for review, then prioritize article pairs with
+the most missing referring domains. Ties favor the larger rank deficit.
+Each pair includes counts and up to 20 example domains. The report uses
+the latest visible search results and falls back to domain ranking
+observations when no matching search snapshot exists. A gap means the
+source is absent from the active cache. It does not prove a site never
+linked. The SEO app does not edit content, publish, or change another
+app's settings.
+
+Migration 015 preserves existing link records and indexes their source
+domains and target URLs without inventing historical events. Every link
+keeps its source, destination and anchor. The change log begins with
+observations after the upgrade. Provider-reported status changes drive it.
+An omitted link never counts as lost. The older movement chart continues
+to show provider timestamps, separately from observed changes.
+
+### HTTP and local verification
+
+Use `POST /domains/{id}/backlinks/settings` with a JSON policy such as
+`{"row_limit":10000,"monthly_budget_usd":1,"monthly":false}`.
+`POST /domains/{id}/backlinks/refresh?provider=dataforseo` returns
+a background run or a cache hit. `POST /domains/{id}/backlinks/resume`
+continues a checkpoint. Pass `project_id` on every global-install request.
+Poll `backlink_status` for results and check `run.status` before treating
+a dataset as complete. The UI bundle is checked in.
+
+```sh
+GOWORK=off go test -race ./...
+cd ui
+bun install --frozen-lockfile
+bun test
+bun build SeoPanel.tsx --target browser --format esm --external react --external react/jsx-runtime --minify --sourcemap=external --outfile SeoPanel.mjs
+```
+
 ## Shared market data (v0.8.0)
 
 A global install serves many projects from one database. Since 0.8.0, data
@@ -20,7 +110,7 @@ stays per project.
   calling the provider: domain overview and ranked keywords 24 h, SERPs 24 h,
   backlinks 7 days, keyword metrics and keyword ideas 30 days. Callers can pass
   `force` to always fetch, or `max_age_hours` to tighten the window. Results
-  report `cache_hit`, `fetched_at` and `charged`.
+  for synchronous refreshes report `cache_hit`, `fetched_at` and `charged`.
 - **Who pays:** the project that starts a fetch pays. A project that reuses
   fresh data, or that arrives while the same fetch is running and waits for it
   (`seo_fetches`), pays nothing. Scheduled rank checks are one shared job per
@@ -86,8 +176,8 @@ Keyword creation infers the engine from an explicit location. YepAPI YouTube
 SERP requests fall back to its video-filtered YouTube search endpoint on
 retryable provider failures while retaining the same stored result shape.
 Location sync uses each provider's catalog strategy and always creates explicit
-Google and YouTube country/language rows. Domain, keyword-metric, and backlink
-refreshes remain UI/HTTP-driven; `serp_search` and refreshed keyword ideas are
+Google and YouTube country/language rows. Domain and keyword refreshes remain
+UI/HTTP-driven. Backlink imports also support opt-in schedules. `serp_search` and refreshed keyword ideas are
 explicit paid MCP actions.
 
 The panel opens on a project overview and separates the primary workspaces into
