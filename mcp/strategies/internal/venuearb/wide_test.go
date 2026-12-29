@@ -13,7 +13,7 @@ func wideRates() map[string]VenueRate {
 }
 func wideSpot(venue, quote string, bid, ask, size float64, coin WideCoin) WideCheck {
 	return WideCheck{Market: WideMarket{Venue: venue, Kind: "spot", Coin: "ABC", Quote: quote, Symbol: "ABC", Bid: bid, Ask: ask},
-		Snap: &VenueSnap{Bids: []VenueLevel{{bid, size}}, Asks: []VenueLevel{{ask, size}}, At: wideNow}, Coin: coin}
+		Snap: &VenueSnap{Bids: []VenueLevel{{bid, size}}, Asks: []VenueLevel{{ask, size}}, At: wideNow}, Coin: coin, QuoteCoin: net("", 1, 1, 1)}
 }
 func widePerp(venue string, px, rate, week float64) WideCheck {
 	c := wideSpot(venue, "USDT", px, px*1.0001, 1e6, nil)
@@ -39,8 +39,8 @@ func TestJudgeGap(t *testing.T) {
 	}
 	a, b := good()
 	o := judge(a, b)
-	// Buy 1000.5 coins at 1, sell at 1.02, two 0.1% fees, two coins to withdraw.
-	if o.Grade != "good" || o.Identity != "same" || o.Transfer != "open" || math.Abs(o.NetUSD-(1000.5*0.02-2.02-2)) > 0.05 {
+	// Buy 1000.5 coins at 1, sell at 1.02, two 0.1% fees, two coins to withdraw and $1 to send proceeds back.
+	if o.Grade != "good" || o.Identity != "same" || o.Transfer != "open" || math.Abs(o.NetUSD-(1000.5*0.02-2.02-2-1)) > 0.05 {
 		t.Fatalf("%+v", o)
 	}
 	c, d := good()
@@ -151,5 +151,29 @@ func TestCandidates(t *testing.T) {
 		if p.Type == "gap" {
 			t.Fatal("skipped pair came back")
 		}
+	}
+}
+
+func TestReturnRoute(t *testing.T) {
+	a := wideSpot("gate", "USDT", 1, 1, 1e5, net("abc", 1, 1, 1))
+	b := wideSpot("kucoin", "USDT", 1.04, 1.04, 1e5, net("abc", 1, 1, 1))
+	a.QuoteCoin = net("q", 1, -1, 100)
+	b.QuoteCoin = net("q", -1, 1, 2)
+	if l, e := GapReturn(a, b, 1); e != nil || l.FeeFlat != 2 || l.Minutes != 20 || l.From != "kucoin" || l.To != "gate" {
+		t.Fatalf("%+v %v", l, e)
+	}
+	blocked := func() {
+		t.Helper()
+		o := Judge(WidePair{"gap", "ABC", "a", "b"}, a, b, wideRates(), nil, 1000, 168, wideNow)
+		if o.Grade != "blocked" || o.NetUSD != 0 || len(o.Reasons) == 0 {
+			t.Fatalf("%+v", o)
+		}
+	}
+	b.Market.Quote = "USD"
+	blocked()
+	b.Market.Quote = "USDT"
+	for _, book := range []WideCoin{nil, net("q", 1, 0, 1), net("q", 1, -1, 1), net("q", 1, 1, 0), net("other", 1, 1, 1), {"*": {Out: 1, Fee: 1}}} {
+		b.QuoteCoin = book
+		blocked()
 	}
 }

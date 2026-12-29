@@ -2,10 +2,10 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { API } from "./PathReport";
 import { VENUES } from "./WideScan";
 
-export type AutoTrade = { book: string; type: string; coin: string; a: string; b: string; expected_usd: number; started: string; opened?: string; ended?: string; profit: number; funding: number; costs: number; closing?: boolean; note?: string; stage?: string };
+export type AutoTrade = { verified_return?: boolean; book: string; type: string; coin: string; a: string; b: string; expected_usd: number; started: string; opened?: string; ended?: string; profit: number; funding: number; costs: number; closing?: boolean; note?: string; stage?: string };
 export type Auto = {
   enabled: boolean; capital: number; config: { notional_usd: number; max_open: number; max_gaps: number; horizon_hours: number; min_net_bps: number; min_minutes: number };
-  since?: string; at?: string; profit?: number; profit_per_day?: number; percent_per_day?: number; open?: AutoTrade[]; done?: AutoTrade[]; closed?: number; wins?: number; gaps?: { closed: number; wins: number; profit: number }; problem?: string;
+  since?: string; at?: string; profit?: number; profit_per_day?: number; percent_per_day?: number; open?: AutoTrade[]; done?: AutoTrade[]; excluded?: AutoTrade[]; closed?: number; wins?: number; gaps?: { closed: number; wins: number; profit: number }; problem?: string;
 };
 const usd = (v: number, d = 2) => `${v < 0 ? "-" : ""}$${Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`;
 const types: Record<string, string> = { gap: "Price gap", funding: "Funding", carry: "Buy and short" };
@@ -42,6 +42,7 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
   };
   if (!auto) return error ? <div role="alert" className="text-xs text-red border border-border rounded p-2">{error}</div> : null;
   const c = auto.config, open = auto.open || [], done = auto.done || [], begun = open.length + (auto.closed || 0) > 0;
+  const excluded = [...(auto.excluded || []), ...open.filter(t => t.type === "gap" && !t.verified_return)];
   const rows = [...open, ...done];
   return (
     <section className="border border-border rounded p-3 space-y-3">
@@ -72,11 +73,15 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
           ))}
         </div>
       )}
+      {excluded.length > 0 && <div className="text-xs text-text-muted">
+        Excluded from performance because the return route was unverified
+        {excluded.map(t => <button key={t.book} className="ml-2 text-accent hover:underline" onClick={() => onOpen(t.book)}>{t.book}</button>)}
+      </div>}
       {rows.length > 0 && (
         <div className="overflow-x-auto"><table className="w-full text-xs">
           <thead className="text-text-dim text-left"><tr><th className="py-1 pr-3 font-medium">Coin</th><th className="pr-3 font-medium">Type</th><th className="pr-3 font-medium">Buy or go long</th><th className="pr-3 font-medium">Sell or go short</th><th className="pr-3 font-medium">State</th><th className="pr-3 font-medium">Held</th><th className="pr-3 font-medium text-right">Funding</th><th className="pr-3 font-medium text-right">Costs</th><th className="font-medium text-right">Profit</th></tr></thead>
           <tbody>{rows.map((t) => (
-            <tr key={t.book} className="border-t border-border"><td className="py-1.5 pr-3"><button className="text-accent hover:underline" onClick={() => onOpen(t.book)}>{t.coin}</button></td><td className="pr-3">{types[t.type] || t.type}</td><td className="pr-3">{market(t.a)}</td><td className="pr-3">{market(t.b)}</td><td className="pr-3">{autoState(t)}</td><td className="pr-3">{held(t.opened, t.ended)}</td><td className="pr-3 text-right tabular-nums">{usd(t.funding)}</td><td className="pr-3 text-right tabular-nums">{usd(-t.costs)}</td><td className={`text-right tabular-nums ${tone(t.profit)}`}>{usd(t.profit)}</td></tr>
+            <tr key={t.book} className="border-t border-border"><td className="py-1.5 pr-3"><button className="text-accent hover:underline" onClick={() => onOpen(t.book)}>{t.coin}</button></td><td className="pr-3">{types[t.type] || t.type}</td><td className="pr-3">{market(t.a)}</td><td className="pr-3">{market(t.b)}</td><td className="pr-3">{autoState(t)}</td><td className="pr-3">{held(t.opened, t.ended)}</td><td className="pr-3 text-right tabular-nums">{usd(t.funding)}</td><td className="pr-3 text-right tabular-nums">{usd(-t.costs)}</td><td className={`text-right tabular-nums ${tone(t.profit)}`}>{t.type === "gap" && !t.verified_return ? "Excluded" : usd(t.profit)}</td></tr>
           ))}</tbody>
         </table></div>
       )}

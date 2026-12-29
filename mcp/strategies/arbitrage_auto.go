@@ -60,21 +60,22 @@ func readAutoConfig(v any) (autoConfig, error) {
 }
 
 type autoTrade struct {
-	Book     string    `json:"book"`
-	Type     string    `json:"type"`
-	Coin     string    `json:"coin"`
-	A        string    `json:"a"`
-	B        string    `json:"b"`
-	Expected float64   `json:"expected_usd"` // what the search promised for the whole horizon
-	Started  time.Time `json:"started"`
-	Opened   time.Time `json:"opened,omitzero"`
-	Ended    time.Time `json:"ended,omitzero"`
-	Profit   float64   `json:"profit"`
-	Funding  float64   `json:"funding"`
-	Costs    float64   `json:"costs"`
-	Closing  bool      `json:"closing,omitempty"`
-	Note     string    `json:"note,omitempty"`
-	Stage    string    `json:"stage,omitempty"` // where a price gap is: moving or selling
+	VerifiedReturn bool      `json:"verified_return,omitempty"`
+	Book           string    `json:"book"`
+	Type           string    `json:"type"`
+	Coin           string    `json:"coin"`
+	A              string    `json:"a"`
+	B              string    `json:"b"`
+	Expected       float64   `json:"expected_usd"` // what the search promised for the whole horizon
+	Started        time.Time `json:"started"`
+	Opened         time.Time `json:"opened,omitzero"`
+	Ended          time.Time `json:"ended,omitzero"`
+	Profit         float64   `json:"profit"`
+	Funding        float64   `json:"funding"`
+	Costs          float64   `json:"costs"`
+	Closing        bool      `json:"closing,omitempty"`
+	Note           string    `json:"note,omitempty"`
+	Stage          string    `json:"stage,omitempty"` // where a price gap is: moving or selling
 }
 
 type autoDay struct {
@@ -89,25 +90,28 @@ type autoTally struct {
 }
 
 type autoState struct {
-	Config  autoConfig           `json:"config"`
-	Since   time.Time            `json:"since"`
-	At      time.Time            `json:"at,omitzero"`
-	Trades  []autoTrade          `json:"trades"`
-	Done    []autoTrade          `json:"done"` // newest first
-	Closed  int                  `json:"closed"`
-	Wins    int                  `json:"wins"`
-	Banked  float64              `json:"banked"` // profit of every closed trade
-	Gaps    autoTally            `json:"gaps"`   // the price gaps among the closed trades
-	Rest    map[string]time.Time `json:"rest"`
-	Added   []string             `json:"added"` // markets this trader put on the recorder
-	Days    []autoDay            `json:"days"`
-	Problem string               `json:"problem,omitempty"`
+	Excluded []autoTrade          `json:"excluded,omitempty"`
+	Config   autoConfig           `json:"config"`
+	Since    time.Time            `json:"since"`
+	At       time.Time            `json:"at,omitzero"`
+	Trades   []autoTrade          `json:"trades"`
+	Done     []autoTrade          `json:"done"` // newest first
+	Closed   int                  `json:"closed"`
+	Wins     int                  `json:"wins"`
+	Banked   float64              `json:"banked"` // profit of every closed trade
+	Gaps     autoTally            `json:"gaps"`   // the price gaps among the closed trades
+	Rest     map[string]time.Time `json:"rest"`
+	Added    []string             `json:"added"` // markets this trader put on the recorder
+	Days     []autoDay            `json:"days"`
+	Problem  string               `json:"problem,omitempty"`
 }
 
 func (s *autoState) profit() float64 {
 	n := s.Banked
 	for _, t := range s.Trades {
-		n += t.Profit
+		if !t.unverified() {
+			n += t.Profit
+		}
 	}
 	return n
 }
@@ -125,7 +129,53 @@ func readAuto(db *sql.DB, pid string) (*autoState, bool, error) {
 		return nil, false, err
 	}
 	s := &autoState{}
-	return s, on, json.Unmarshal([]byte(raw), s)
+	if err := json.Unmarshal([]byte(raw), s); err != nil {
+		return nil, false, err
+	}
+	s.reconcile()
+	return s, on, nil
+}
+
+func (t autoTrade) unverified() bool { return t.Type == "gap" && !t.VerifiedReturn }
+
+// Move pre-verification gap trades out of the scored ledger exactly once.
+// Raw book fills and marks remain available for audit.
+func (s *autoState) reconcile() {
+	kept := s.Done[:0]
+	for _, t := range s.Done {
+		if !t.unverified() {
+			kept = append(kept, t)
+			continue
+		}
+		s.Excluded = append(s.Excluded, t)
+		s.Closed--
+		s.Gaps.Closed--
+		s.Banked -= t.Profit
+		s.Gaps.Profit -= t.Profit
+		if t.Profit > 0 {
+			s.Wins--
+			s.Gaps.Wins--
+		}
+		for i, d := range s.Days {
+			if d.Date >= t.Ended.UTC().Format(time.DateOnly) {
+				s.Days[i].Profit -= t.Profit
+			}
+		}
+		s.omitMarks(t)
+	}
+	s.Done = kept
+	for _, t := range s.Trades {
+		if t.unverified() {
+			s.omitMarks(t)
+		}
+	}
+}
+
+// A partial day's historical mark cannot be recovered from a final fill.
+func (s *autoState) omitMarks(t autoTrade) {
+	s.Days = slices.DeleteFunc(s.Days, func(d autoDay) bool {
+		return d.Date >= t.Started.UTC().Format(time.DateOnly) && (t.Ended.IsZero() || d.Date < t.Ended.UTC().Format(time.DateOnly))
+	})
 }
 
 func saveAuto(db *sql.DB, pid string, on bool, s *autoState) error {
@@ -176,7 +226,7 @@ func autoReport(db *sql.DB, pid string, now time.Time) (any, error) {
 		c, _ := readAutoConfig(nil)
 		return map[string]any{"enabled": false, "config": c, "capital": c.capital()}, nil
 	}
-	out := map[string]any{"enabled": on, "config": s.Config, "capital": s.Config.capital(), "since": s.Since, "at": s.At, "profit": s.profit(), "open": s.Trades, "done": s.Done[:min(len(s.Done), 50)],
+	out := map[string]any{"enabled": on, "config": s.Config, "capital": s.Config.capital(), "since": s.Since, "at": s.At, "profit": s.profit(), "open": s.Trades, "excluded": s.Excluded, "done": s.Done[:min(len(s.Done), 50)],
 		"closed": s.Closed, "wins": s.Wins, "gaps": s.Gaps, "days": s.Days, "problem": s.Problem}
 	// Opening costs are paid at once and funding arrives slowly, so a rate for
 	// the first day would only mislead.
@@ -228,6 +278,10 @@ func runAuto(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
 		s.Rest[t.A+"|"+t.B] = now.Add(rest)
 		if t.Opened.IsZero() {
 			continue // it never traded, so there is no result to count
+		}
+		if t.unverified() {
+			s.Excluded = append(s.Excluded, t)
+			continue
 		}
 		s.Banked += t.Profit
 		s.Closed++
@@ -418,7 +472,7 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 				tokens[k] = m.Symbol
 			}
 		}
-		t := autoTrade{Book: fmt.Sprintf("%s%s-%s", autoPrefix, strings.ToLower(o.Coin), now.Format("0102-150405")), Type: o.Type, Coin: o.Coin, A: a, B: b, Expected: o.NetUSD, Started: now}
+		t := autoTrade{Book: fmt.Sprintf("%s%s-%s", autoPrefix, strings.ToLower(o.Coin), now.Format("0102-150405")), Type: o.Type, VerifiedReturn: o.Type == "gap", Coin: o.Coin, A: a, B: b, Expected: o.NetUSD, Started: now}
 		if err := s.open(db, pid, t, spec, tokens, rpc); err != nil {
 			return err
 		}
@@ -477,9 +531,9 @@ func gapSpec(o arb.WideOpportunity, a, b string, st *wideState, c autoConfig) (a
 	}
 	mid := x.Snap.Mid() * buy
 	fee = arb.Withdrawal(x.Market, network, fee, mid) / mid
-	back := arb.VenueLane{From: y.Market.Venue, To: x.Market.Venue, Currency: y.Market.Quote, ToCurrency: x.Market.Quote, FeeFlat: 1 / sell}
-	if x.Market.Quote != y.Market.Quote {
-		back.FeeBps = 10
+	back, err := arb.GapReturn(x, y, sell)
+	if err != nil {
+		return arb.VenueSpec{}, err
 	}
 	size := min(c.Notional, max(50, o.Size))
 	spec := arb.VenueSpec{Policy: "move", Notional: size, EntryBps: c.MinNet, Cooldown: 60 * 24 * 365, LatencyMS: 500, SlipBps: 60, FailPct: 5, Seed: uint64(st.Sweep.Unix()),

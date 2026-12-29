@@ -126,6 +126,14 @@ It holds one trade per coin. Each trade is its own book, so one failure cannot
 touch another. It starts from last week's measured funding and closes once the
 smoothed rate turns against it. The same pair then rests for six hours.
 
+Automatic gaps require identical quote currencies on both markets and an
+open named network for returning proceeds. The order builder rechecks this
+rule. A midpoint FX rate cannot stand in for an executable third trade.
+A centralized return requires a published positive fee. A wallet return
+budgets the greater of swap gas and the default network fee. Each direction
+has its own simulated delay. Pre-check gap books remain available for audit
+under `excluded`. Their marks, wins and losses are omitted from auto results.
+
 Price gaps use up to `max_gaps` slots of their own and run as move books. A gap
 may be smaller than the full trade, but must earn as many dollars as the minimum
 asks of a full one. Transfers take 5 to 45 minutes depending on the network, a

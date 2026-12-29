@@ -38,7 +38,7 @@ func TestWideScanKeepsSinceAndRechecks(t *testing.T) {
 						c[k] = arb.WideCheck{Market: m, Error: "timeout"}
 					} else if m.Key() == k {
 						c[k] = arb.WideCheck{Market: m, Snap: &arb.VenueSnap{Bids: []arb.VenueLevel{{m.Bid, 1e5}}, Asks: []arb.VenueLevel{{m.Ask, 1e5}}, At: at},
-							Coin: arb.WideCoin{"base": {Address: "0x1111111111111111111111111111111111111111", In: 1, Out: 1}}}
+							QuoteCoin: arb.WideCoin{"base": {In: 1, Out: 1, Fee: 0.5}}, Coin: arb.WideCoin{"base": {Address: "0x1111111111111111111111111111111111111111", In: 1, Out: 1}}}
 					}
 				}
 			}
@@ -109,8 +109,8 @@ func TestWideReportRefusesOldBooks(t *testing.T) {
 	now := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC)
 	leg := func(v string, price float64, at time.Time) arb.WideCheck {
 		return arb.WideCheck{Market: arb.WideMarket{Venue: v, Kind: "spot", Coin: "ABC", Quote: "USDT", Symbol: "ABC", Bid: price, Ask: price},
-			Snap: &arb.VenueSnap{Bids: []arb.VenueLevel{{price, 1e5}}, Asks: []arb.VenueLevel{{price * 1.001, 1e5}}, At: at},
-			Coin: arb.WideCoin{"base": {Address: "0x1111111111111111111111111111111111111111", In: 1, Out: 1}}}
+			Snap:      &arb.VenueSnap{Bids: []arb.VenueLevel{{price, 1e5}}, Asks: []arb.VenueLevel{{price * 1.001, 1e5}}, At: at},
+			QuoteCoin: arb.WideCoin{"base": {In: 1, Out: 1, Fee: 0.5}}, Coin: arb.WideCoin{"base": {Address: "0x1111111111111111111111111111111111111111", In: 1, Out: 1}}}
 	}
 	for name, c := range map[string]struct {
 		a, b time.Duration

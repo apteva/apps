@@ -174,7 +174,7 @@ func TestAutoTraderOpensClosesAndCounts(t *testing.T) {
 	}
 	// Funding turns: both close by their own rule and the money is kept.
 	w.rate = -0.0002
-	for range 40 {
+	for range 60 {
 		w.step(time.Hour)
 	}
 	search(w.rate)
@@ -237,11 +237,11 @@ func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
 	w := &autoWorld{t: t, now: time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC), markets: []string{"binance:perp:BTC-USDT"}, books: map[string]*arb.VenueBook{}, price: map[string]float64{"dex-base": 1.03}}
 	leg := func(venue, kind, quote, symbol string, p, size float64) arb.WideCheck {
 		return arb.WideCheck{Market: arb.WideMarket{Venue: venue, Kind: kind, Coin: "ABC", Quote: quote, Symbol: symbol, Bid: p, Ask: p},
-			Snap: &arb.VenueSnap{Bids: []arb.VenueLevel{{p, size}}, Asks: []arb.VenueLevel{{p * 1.0001, size}}, At: w.now},
-			Coin: arb.WideCoin{"base": {Address: token, In: 1, Out: 1, Fee: 0.5}}}
+			Snap:      &arb.VenueSnap{Bids: []arb.VenueLevel{{p, size}}, Asks: []arb.VenueLevel{{p * 1.0001, size}}, At: w.now},
+			QuoteCoin: arb.WideCoin{"base": {In: 1, Out: 1, Fee: 0.5}}, Coin: arb.WideCoin{"base": {Address: token, In: 1, Out: 1, Fee: 0.5}}}
 	}
 	search := func(size float64) {
-		a, b := leg("gate", "spot", "USDT", "ABC_USDT", 1, size), leg("dex-base", "swap", "USDC", token, 1.03, size)
+		a, b := leg("gate", "spot", "USDC", "ABC_USDC", 1, size), leg("dex-base", "swap", "USDC", token, 1.03, size)
 		p := arb.WidePair{Type: "gap", Coin: "ABC", A: a.Market.Key(), B: b.Market.Key()}
 		blob, err := rules.SealPacket(wideState{Sweep: w.now, Entries: map[string]wideEntry{p.Key(): {Pair: p, At: w.now, Since: w.now.Add(-time.Hour), Read: w.now, Good: true}},
 			Checks: map[string]arb.WideCheck{p.A: a, p.B: b}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}})
@@ -273,7 +273,7 @@ func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
 		t.Fatalf("%+v, tokens %v", s.Trades, w.tokens)
 	}
 	stages := map[string]bool{}
-	for range 40 {
+	for range 60 {
 		w.step(30 * time.Second)
 		search(1e5)
 		s = tick()
@@ -287,8 +287,8 @@ func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
 	if len(s.Trades) != 0 || s.Closed != 1 || s.Gaps.Closed != 1 || s.Gaps.Wins != 1 || s.Gaps.Profit < 20 || s.Gaps.Profit > 30 || !stages["moving"] {
 		t.Fatalf("%+v %v", s, stages)
 	}
-	if d := s.Done[0].Ended.Sub(s.Done[0].Opened); d < 10*time.Minute || d > 15*time.Minute {
-		t.Errorf("a transfer on base takes about 10 minutes, took %s", d)
+	if d := s.Done[0].Ended.Sub(s.Done[0].Opened); d < 20*time.Minute || d > 25*time.Minute {
+		t.Errorf("two transfers on base take about 20 minutes, took %s", d)
 	}
 	if len(w.markets) != 1 {
 		t.Errorf("left its markets on the recorder: %v", w.markets)
@@ -299,5 +299,23 @@ func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
 	}
 	if _, err := autoSwitch(db, "p", true, map[string]any{"max_gaps": 1}, w.now); err == nil {
 		t.Error("changed the number of gap slots after trading")
+	}
+}
+
+func TestUnverifiedRoundTrips(t *testing.T) {
+	db := newTestCtx(t).AppDB()
+	now := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC)
+	s := &autoState{Closed: 3, Wins: 2, Banked: 60, Gaps: autoTally{Closed: 2, Wins: 1, Profit: 58}, Days: []autoDay{{"2026-01-05", 60}},
+		Done:   []autoTrade{{Type: "gap", Profit: 60, Started: now, Ended: now}, {Type: "gap", Profit: -2, Started: now, Ended: now}, {Type: "carry", Profit: 2}},
+		Trades: []autoTrade{{Type: "gap", Profit: 20, Started: now.Add(24 * time.Hour)}, {Type: "gap", Profit: 3, VerifiedReturn: true}}}
+	for range 2 {
+		if err := saveAuto(db, "p", true, s); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		s, _, err = readAuto(db, "p")
+		if err != nil || s.Closed != 1 || s.Wins != 1 || s.Gaps != (autoTally{}) || s.profit() != 5 || len(s.Done) != 1 || len(s.Excluded) != 2 || s.Days[0].Profit != 2 || len(s.Trades) != 2 {
+			t.Fatalf("%+v %v", s, err)
+		}
 	}
 }

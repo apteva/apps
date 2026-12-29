@@ -763,7 +763,7 @@ func (f *wideFeeds) check(ctx context.Context, keys []string) map[string]WideChe
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c := WideCheck{Market: m, Coin: f.coin(m)}
+			c := WideCheck{Market: m, Coin: f.coin(m), QuoteCoin: f.quoteCoin(m)}
 			var s VenueSnap
 			var err error
 			if m.Kind == "swap" {
@@ -798,5 +798,20 @@ func (f *wideFeeds) coin(m WideMarket) WideCoin {
 	}
 	f.stateMu.RLock()
 	defer f.stateMu.RUnlock()
+	if f.coinErr[m.Venue] != "" || time.Since(f.coinsAt) > coinRefresh+time.Minute {
+		return nil
+	}
 	return f.coins[m.Venue][m.Coin]
+}
+
+func (f *wideFeeds) quoteCoin(m WideMarket) WideCoin {
+	if m.Kind == "swap" {
+		d, ok := wideDollars[strings.TrimPrefix(m.Venue, "dex-")]
+		if !ok || d.quote != m.Quote {
+			return nil
+		}
+		m.Symbol = d.address
+	}
+	m.Coin = m.Quote
+	return f.coin(m)
 }

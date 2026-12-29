@@ -64,9 +64,10 @@ type WideCoin map[string]WideNet
 
 // WideCheck is everything known about one market right now.
 type WideCheck struct {
-	Market  WideMarket   `json:"market"`
-	Snap    *VenueSnap   `json:"snap,omitempty"`
-	Coin    WideCoin     `json:"coin,omitempty"`
-	History *WideHistory `json:"history,omitempty"`
-	Error   string       `json:"error,omitempty"`
+	Market    WideMarket   `json:"market"`
+	Snap      *VenueSnap   `json:"snap,omitempty"`
+	Coin      WideCoin     `json:"coin,omitempty"`
+	QuoteCoin WideCoin     `json:"quote_coin,omitempty"`
+	History   *WideHistory `json:"history,omitempty"`
+	Error     string       `json:"error,omitempty"`
 }

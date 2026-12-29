@@ -7,6 +7,7 @@ package venuearb
 // which pairs deserve that check and what is left after every known cost.
 
 import (
+	"errors"
 	"math"
 	"sort"
 	"strings"
@@ -58,12 +59,11 @@ type WideOpportunity struct {
 var WideLocal = map[string]string{"upbit": "Korea", "coinone": "Korea", "bitflyer": "Japan", "bitbank": "Japan", "btcturk": "Turkey", "bitso": "Mexico", "binanceus": "United States"}
 
 const (
-	convertBps = 10.0 // swapping one dollar token or currency into another
-	doubtGap   = 0.05 // same name, no shared contract: beyond this it is probably another coin
-	rateOld    = 2 * time.Hour
-	hugeGap    = 1000.0 // bps
-	wildWeek   = 0.05   // funding on one side over seven days
-	smallest   = 50.0   // dollars; less is not a trade
+	doubtGap = 0.05 // same name, no shared contract: beyond this it is probably another coin
+	rateOld  = 2 * time.Hour
+	hugeGap  = 1000.0 // bps
+	wildWeek = 0.05   // funding on one side over seven days
+	smallest = 50.0   // dollars; less is not a trade
 )
 
 func wideFee(fees map[string]float64, m WideMarket) float64 {
@@ -346,6 +346,43 @@ func paperKey(m WideMarket) string {
 	return BookKey(m)
 }
 
+// GapReturn verifies the reverse direction independently. A midpoint FX
+// mark cannot convert proceeds back into the original settlement asset.
+func GapReturn(a, b WideCheck, usd float64) (VenueLane, error) {
+	x, y := a.Market, b.Market
+	if x.Quote == "" || x.Quote != y.Quote || !(usd > 0) {
+		return VenueLane{}, errors.New("No executable conversion back to the original quote currency")
+	}
+	var best VenueLane
+	name := ""
+	for n, src := range b.QuoteCoin {
+		dst := a.QuoteCoin[n]
+		if n == "" || n == "?" || n == "*" || src.Out != 1 || dst.In != 1 {
+			continue
+		}
+		if src.Address != "" && dst.Address != "" && src.Address != dst.Address &&
+			!(strings.HasPrefix(src.Address, "0x") && strings.EqualFold(src.Address, dst.Address)) {
+			continue
+		}
+		fee := src.Fee
+		if y.Kind == "swap" && b.Snap != nil {
+			// Budget an additional on-chain send, using the swap's gas as a proxy.
+			fee = math.Max(Withdrawal(WideMarket{}, n, 0, 1), b.Snap.Gas) / usd
+		}
+		if !(fee > 0) || math.IsInf(fee, 0) {
+			continue
+		}
+		if name == "" || fee < best.FeeFlat || fee == best.FeeFlat && n < name {
+			name = n
+			best = VenueLane{From: y.Venue, To: x.Venue, Currency: y.Quote, ToCurrency: x.Quote, FeeFlat: fee, Minutes: Minutes(n)}
+		}
+	}
+	if name == "" {
+		return VenueLane{}, errors.New("No open return network with a priced withdrawal for " + x.Quote)
+	}
+	return best, nil
+}
+
 // Judge prices one checked pair at a trade size and holding time.
 func Judge(p WidePair, a, b WideCheck, rates map[string]VenueRate, fees map[string]float64, notional, hours float64, at time.Time) WideOpportunity {
 	o := WideOpportunity{WidePair: p, CheckedAt: at, Identity: "likely"}
@@ -400,9 +437,11 @@ func Judge(p WidePair, a, b WideCheck, rates map[string]VenueRate, fees map[stri
 		var coins float64
 		o.Transfer, o.Network, coins = Moving(a.Coin, b.Coin)
 		o.Moving = Withdrawal(ma, o.Network, coins, midA)/notional*1e4 + (a.Snap.Gas+b.Snap.Gas)/notional*1e4
-		if ma.Quote != mb.Quote {
-			o.Moving += convertBps
+		back, err := GapReturn(a, b, fxB.USD)
+		if err != nil {
+			return fail(err.Error())
 		}
+		o.Moving += back.FeeFlat * fxB.USD / notional * 1e4
 		o.Identity = identity(a.Coin, b.Coin, midB/midA-1)
 		switch o.Transfer {
 		case "closed":

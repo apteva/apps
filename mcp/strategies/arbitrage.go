@@ -226,6 +226,15 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 		if err := spec.Normalize(); err != nil {
 			return nil, err
 		}
+		if action == "start" && spec.Policy == "move" {
+			for _, route := range spec.Routes {
+				a, _ := arb.ParseVenueMarket(route.A)
+				b, _ := arb.ParseVenueMarket(route.B)
+				if a.Quote != b.Quote {
+					return nil, errors.New("cross-currency moves require an executable conversion book")
+				}
+			}
+		}
 		req["action"], req["spec"] = "create", spec
 		req["mode"] = map[string]string{"start": "forward", "backtest": "history", "replay": "replay"}[action]
 		req["start"], req["end"] = strArg(args, "start"), strArg(args, "end")
