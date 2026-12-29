@@ -142,7 +142,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: domains/v1.5.0
     entry: mcp/domains
   port: 8080
   health_check: /health

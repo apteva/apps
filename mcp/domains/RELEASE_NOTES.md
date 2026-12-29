@@ -1,4 +1,4 @@
-## 1.5.0 (unreleased)
+## 1.5.0
 
 - Add OVHcloud single and batch availability, indicative prices and standard new registrations in the panel and MCP tools.
 - Review a tax-inclusive quote, recheck the cart before payment and require explicit consent. Poll the saved order without repeating checkout and confirm ownership before updating inventory.
