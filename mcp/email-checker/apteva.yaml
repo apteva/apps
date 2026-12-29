@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: email-checker
 display_name: Email Checker
-version: 0.5.2
+version: 0.5.3
 description: |
   Stateless email validation. Run local syntax, RFC-correct MX/A/AAAA routing,
   Null MX, disposable/free/role and typo classification, plus an optional
@@ -11,7 +11,8 @@ description: |
   status stays unverified; role accounts are informational rather than risky.
   Optionally route a passing address through a bound verification provider
   such as ZeroBounce, Bouncer, NeverBounce, Kickbox, MillionVerifier, or
-  Hunter and return one normalized deliverability verdict. No DB, no state.
+  Hunter. With SMTP enabled, fallback mode uses the selected provider only
+  for inconclusive checks. The checker stores no results.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/email-checker
@@ -40,7 +41,7 @@ provides:
   http_routes:
     - prefix: /
   mcp_tools:
-    - { name: email_check, description: "Email validation — local syntax/MX/classification plus optional SMTP or bound provider verification. Provider calls are explicit and may consume credits." }
+    - { name: email_check, description: "Email validation — local syntax/MX/classification plus optional SMTP or bound provider verification. Use mailbox_verified to distinguish a positive mailbox check from domain routing. For opt-in fallback use smtp=true, provider=auto or a bound provider, and provider_mode=fallback. Provider calls may consume credits." }
     - { name: email_verification_providers, description: "List the verification-provider connections bound to Email Checker. Read-only and does not consume provider credits." }
   ui_panels:
     - slot: project.page

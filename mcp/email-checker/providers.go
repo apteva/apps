@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -15,6 +16,7 @@ type CheckOptions struct {
 	SMTP         bool
 	Timeout      time.Duration
 	Provider     string
+	ProviderMode string
 	ConnectionID int64
 	IPAddress    string
 }
@@ -44,6 +46,7 @@ type ProviderBinding struct {
 
 type ProviderList struct {
 	Providers []ProviderBinding `json:"providers"`
+	Warning   string            `json:"warning,omitempty"`
 }
 
 type providerSpec struct {
@@ -94,17 +97,34 @@ var providerSpecs = map[string]providerSpec{
 	},
 }
 
-func runCheck(ctx *sdk.AppCtx, input string, opts CheckOptions) (CheckResult, error) {
+func (v localVerifier) runCheck(call context.Context, ctx *sdk.AppCtx, input string, opts CheckOptions) (CheckResult, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Second
 	}
-	result := check(input, opts.SMTP, opts.Timeout)
-	requested := strings.ToLower(strings.TrimSpace(opts.Provider))
-	if requested == "" || requested == "local" {
-		return result, nil
+	opts.Timeout = min(opts.Timeout, 60*time.Second)
+	if err := call.Err(); err != nil {
+		return CheckResult{}, err
 	}
-	if _, known := providerSpecs[requested]; !known && requested != "auto" {
-		return result, fmt.Errorf("unsupported verification provider %q", requested)
+	requested := strings.ToLower(strings.TrimSpace(opts.Provider))
+	if _, known := providerSpecs[requested]; !known && requested != "" && requested != "local" && requested != "auto" {
+		return CheckResult{}, fmt.Errorf("unsupported verification provider %q", requested)
+	}
+	external := requested != "" && requested != "local"
+	switch opts.ProviderMode {
+	case "", "always":
+	case "fallback":
+		if !opts.SMTP || !external {
+			return CheckResult{}, fmt.Errorf("provider_mode=fallback requires smtp=true and an explicit verification provider")
+		}
+	default:
+		return CheckResult{}, fmt.Errorf("provider_mode must be always or fallback")
+	}
+	result := v.check(call, input, opts.SMTP, opts.Timeout)
+	if err := call.Err(); err != nil {
+		return CheckResult{}, err
+	}
+	if !external {
+		return result, nil
 	}
 
 	// Do not spend provider credits on addresses that already fail the cheap,
@@ -114,46 +134,109 @@ func runCheck(ctx *sdk.AppCtx, input string, opts CheckOptions) (CheckResult, er
 		result.Provider = &ProviderResult{
 			Checked:        false,
 			Provider:       requested,
-			Verdict:        "undeliverable",
-			Recommendation: "do_not_send",
+			Verdict:        result.Verdict,
+			Recommendation: result.Recommendation,
 			Reason:         "local_checks_failed",
 		}
 		return result, nil
 	}
 
+	if opts.ProviderMode == "fallback" && !needsProviderFallback(result) {
+		result.Provider = &ProviderResult{Provider: requested, Reason: "fallback_not_needed"}
+		return result, nil
+	}
 	bound, err := selectVerificationProvider(ctx, requested, opts.ConnectionID)
 	if err != nil {
+		if opts.ProviderMode != "fallback" {
+			return result, err
+		}
+		// Preserve the local diagnosis even if the configured binding has gone away.
+		mergeProvider(&result, ProviderResult{Provider: requested, Error: err.Error(), Verdict: "unknown", Recommendation: "review"})
+		return result, nil
+	}
+	if err := call.Err(); err != nil {
 		return result, err
 	}
-	providerResult := executeVerificationProvider(ctx, bound, result.Email, opts)
-	result.Provider = &providerResult
-	if providerResult.Verdict != "" {
-		// A neutral catch-all provider result must not erase an independent
-		// local risk signal such as a likely domain typo.
-		if providerResult.Recommendation == "allow" && result.RiskLevel == "elevated" {
-			return result, nil
-		}
-		result.Verdict = providerResult.Verdict
-		result.Recommendation = providerResult.Recommendation
-		switch providerResult.Verdict {
-		case "deliverable", "undeliverable":
-			result.Confidence = "high"
-		case "risky":
-			result.Confidence = "medium"
-		default:
-			result.Confidence = "low"
-		}
-		// Preserve the legacy boolean for callers that have not adopted the
-		// richer mailbox status yet. Neutral catch-all results remain allowed.
-		result.Valid = providerResult.Verdict == "deliverable" || providerResult.Recommendation == "allow"
-		applyProviderStatus(&result, providerResult)
+	providerResult := executeVerificationProvider(call, ctx, bound, result.Email, opts)
+	if err := call.Err(); err != nil {
+		return result, err
 	}
+	mergeProvider(&result, providerResult)
 	return result, nil
+}
+
+// Only escalate transient or inconclusive checks. A catch-all, independent
+// risk or disagreement between MX hosts requires a separate decision.
+func needsProviderFallback(r CheckResult) bool {
+	if r.Verdict != "unknown" || r.RiskLevel == "elevated" {
+		return false
+	}
+	switch r.MailboxStatus {
+	case "probe_blocked", "temporarily_unavailable", "unverified":
+		return true
+	default:
+		return false
+	}
+}
+
+// Preserve independent local evidence. In particular a service error cannot
+// disprove a mailbox, and two conflicting checks cannot confirm one.
+func mergeProvider(result *CheckResult, p ProviderResult) {
+	result.Provider = &p
+	if p.Verdict == "unknown" && p.Recommendation != "allow" {
+		if result.Verdict != "unknown" || result.MailboxStatus == "catch_all" || result.Recommendation == "retry" {
+			return
+		}
+		result.Valid = false
+		result.Recommendation = p.Recommendation
+		result.MailboxStatus = "provider_unverified"
+		return
+	}
+	if (result.MailboxStatus == "rejected" && (p.Verdict == "deliverable" || p.Recommendation == "allow")) ||
+		(result.MailboxStatus == "verified" && p.Verdict == "undeliverable") ||
+		(result.SMTP.RcptStatus == "conflict" && p.Verdict == "deliverable") {
+		result.Valid, result.MailboxVerified = false, false
+		result.Verdict, result.Confidence, result.Recommendation = "unknown", "low", "review"
+		result.MailboxStatus, result.RiskLevel = "conflict", "unassessed"
+		result.Reasons = append(result.Reasons, "conflicting_checks")
+		return
+	}
+	if result.RiskLevel == "elevated" && (p.Verdict == "deliverable" || p.Recommendation == "allow") {
+		return
+	}
+	if result.MailboxStatus == "catch_all" && p.Verdict == "deliverable" {
+		return
+	}
+	if p.SuggestedEmail != "" && result.SuggestedEmail == "" {
+		result.SuggestedEmail = p.SuggestedEmail
+		result.Reasons = append(result.Reasons, "possible_typo")
+	}
+	if p.Disposable != nil && *p.Disposable && !result.Disposable {
+		result.Disposable = true
+		result.Reasons = append(result.Reasons, "disposable_domain")
+	}
+	result.Verdict, result.Recommendation = p.Verdict, p.Recommendation
+	switch p.Verdict {
+	case "deliverable", "undeliverable":
+		result.Confidence = "high"
+	case "risky":
+		result.Confidence = "medium"
+	default:
+		result.Confidence = "low"
+	}
+	result.Valid = p.Verdict == "deliverable" || p.Recommendation == "allow"
+	result.MailboxVerified = p.Verdict == "deliverable"
+	applyProviderStatus(result, p)
 }
 
 func applyLocalDecision(result *CheckResult) {
 	applyLocalStatus(result)
 	switch {
+	case result.Disposable && (result.Routable || result.DomainStatus == "dns_error"):
+		result.Valid = false
+		result.Verdict = "risky"
+		result.Confidence = "medium"
+		result.Recommendation = "do_not_send"
 	case localFailureIsDefinitive(*result):
 		result.Valid = false
 		result.Verdict = "undeliverable"
@@ -169,11 +252,22 @@ func applyLocalDecision(result *CheckResult) {
 		result.Verdict = "undeliverable"
 		result.Confidence = "high"
 		result.Recommendation = "do_not_send"
+	case result.SMTP.RcptStatus == "conflict":
+		result.Valid = false
+		result.Verdict = "unknown"
+		result.Confidence = "low"
+		result.Recommendation = "review"
+		result.Reasons = append(result.Reasons, "conflicting_checks")
 	case result.SuggestedEmail != "":
+		if result.MailboxStatus == "verified" {
+			result.MailboxStatus = "possible_typo"
+		}
+		result.Valid = false
 		result.Verdict = "risky"
 		result.Confidence = "medium"
 		result.Recommendation = "review"
 	case result.SMTP.Checked && result.SMTP.Informative != nil && *result.SMTP.Informative && result.SMTP.RcptStatus == "ok":
+		result.MailboxVerified = true
 		result.Verdict = "deliverable"
 		result.Confidence = "high"
 		result.Recommendation = "send"
@@ -182,15 +276,17 @@ func applyLocalDecision(result *CheckResult) {
 		result.Confidence = "low"
 		result.Recommendation = "allow"
 	case result.SMTP.Checked && result.SMTP.Retryable:
+		result.Valid = false
 		result.Verdict = "unknown"
 		result.Confidence = "low"
 		result.Recommendation = "retry"
 	case result.SMTP.Checked:
 		result.Verdict = "unknown"
 		result.Confidence = "low"
-		if result.Routable && result.RiskLevel != "elevated" {
+		if result.SMTP.RcptStatus == "blocked" && result.Routable && result.RiskLevel != "elevated" {
 			result.Recommendation = "allow"
 		} else {
+			result.Valid = false
 			result.Recommendation = "review"
 		}
 	default:
@@ -228,6 +324,9 @@ func applyLocalStatus(result *CheckResult) {
 		if result.RiskLevel == "none" {
 			result.RiskLevel = "unassessed"
 		}
+	case result.SMTP.RcptStatus == "conflict":
+		result.MailboxStatus = "conflict"
+		result.RiskLevel = "unassessed"
 	case result.SMTP.RcptStatus == "blocked":
 		result.MailboxStatus = "probe_blocked"
 		if result.RiskLevel == "none" {
@@ -269,15 +368,27 @@ func localFailureIsDefinitive(result CheckResult) bool {
 
 func listVerificationProviders(ctx *sdk.AppCtx) ProviderList {
 	list := ProviderList{Providers: []ProviderBinding{}}
+	const unavailable = "Could not load verification connections"
 	if ctx == nil || ctx.PlatformAPI() == nil {
+		list.Warning = unavailable
 		return list
 	}
-	for _, bound := range ctx.IntegrationsFor(verificationProviderRole) {
+	bindings := ctx.IntegrationsFor(verificationProviderRole)
+	// The SDK returns nil for both an empty role and a failed identity lookup.
+	// Only recheck the empty case, without executing any provider tools.
+	if len(bindings) == 0 {
+		id, err := ctx.PlatformAPI().WhoAmI()
+		if err != nil || id == nil {
+			list.Warning = unavailable
+		}
+	}
+	for _, bound := range bindings {
 		if bound == nil || bound.ConnectionID <= 0 {
 			continue
 		}
 		slug := strings.ToLower(strings.TrimSpace(bound.AppSlug))
 		if _, supported := providerSpecs[slug]; !supported {
+			list.Warning = unavailable
 			continue
 		}
 		list.Providers = append(list.Providers, ProviderBinding{
@@ -321,46 +432,52 @@ func selectVerificationProvider(ctx *sdk.AppCtx, requested string, connectionID 
 	return nil, fmt.Errorf("verification provider %q is not bound", requested)
 }
 
-func executeVerificationProvider(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, email string, opts CheckOptions) ProviderResult {
+func executeVerificationProvider(call context.Context, ctx *sdk.AppCtx, bound *sdk.BoundIntegration, email string, opts CheckOptions) ProviderResult {
 	slug := strings.ToLower(strings.TrimSpace(bound.AppSlug))
-	result := ProviderResult{Checked: true, Provider: slug, ConnectionID: bound.ConnectionID}
+	result := ProviderResult{Checked: true, Provider: slug, ConnectionID: bound.ConnectionID, Verdict: "unknown", Recommendation: "review"}
 	spec, ok := providerSpecs[slug]
 	if !ok {
 		result.Error = "unsupported provider binding"
-		result.Verdict = "unknown"
-		result.Recommendation = "review"
 		return result
 	}
-	response, err := ctx.PlatformAPI().ExecuteIntegrationTool(bound.ConnectionID, spec.Tool, spec.Input(email, opts))
+	// Include a small allowance for the platform round trip in addition to
+	// the verification window sent to the provider.
+	request, cancel := context.WithTimeout(call, max(opts.Timeout, 3*time.Second)+2*time.Second)
+	defer cancel()
+	response, err := sdk.ExecuteIntegrationToolContext(request, ctx.PlatformAPI(), bound.ConnectionID, spec.Tool, spec.Input(email, opts))
 	if err != nil {
-		result.Error = err.Error()
-		result.Verdict = "unknown"
-		result.Recommendation = "review"
+		result.Error = "Verification service unavailable"
 		return result
 	}
 	if response == nil {
 		result.Error = "provider returned no response"
-		result.Verdict = "unknown"
-		result.Recommendation = "review"
 		return result
 	}
-	if !response.Success {
-		result.Error = providerError(response.Status, response.Data)
-		result.Verdict = "unknown"
-		result.Recommendation = "review"
+	if !response.Success || (response.Status > 0 && (response.Status < 200 || response.Status >= 300)) {
+		result.Error = "Verification request failed"
+		if response.Status >= 300 {
+			result.Error += fmt.Sprintf(" (HTTP %d)", response.Status)
+		}
+		if response.Status == 429 || response.Status >= 500 {
+			result.Recommendation = "retry"
+		}
 		return result
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(response.Data, &payload); err != nil {
 		result.Error = "provider returned invalid JSON"
-		result.Verdict = "unknown"
-		result.Recommendation = "review"
 		return result
 	}
-	if message := providerPayloadError(payload); message != "" {
-		result.Error = message
-		result.Verdict = "unknown"
-		result.Recommendation = "review"
+	if providerPayloadFailed(payload) {
+		result.Error = "Provider reported an error. Check the connection and available credits."
+		return result
+	}
+	data := payload
+	if nested, ok := payload["data"].(map[string]any); ok {
+		data = nested
+	}
+	if address, ok := firstValue(data, "email", "address").(string); ok && address != "" && !strings.EqualFold(strings.TrimSpace(address), email) {
+		result.Error = "Provider returned a different address"
 		return result
 	}
 	return normalizeProviderResponse(slug, payload, bound.ConnectionID)
@@ -377,7 +494,7 @@ func normalizeProviderResponse(slug string, payload map[string]any, connectionID
 	case "zerobounce":
 		result.Status = normalizedString(data["status"])
 		result.Reason = normalizedString(data["sub_status"])
-		result.SuggestedEmail = stringValue(data["did_you_mean"])
+		result.SuggestedEmail = providerSuggestion(data["did_you_mean"])
 		result.CatchAll = boolValueAny(data["catchall_domain"])
 		result.Disposable = boolPtr(strings.Contains(result.Reason, "disposable"))
 		result.Role = boolPtr(strings.HasPrefix(result.Reason, "role_based"))
@@ -429,7 +546,7 @@ func normalizeProviderResponse(slug string, payload map[string]any, connectionID
 		result.Status = normalizedString(data["result"])
 		result.Reason = normalizedString(data["reason"])
 		result.Score = floatValue(data["sendex"])
-		result.SuggestedEmail = stringValue(data["did_you_mean"])
+		result.SuggestedEmail = providerSuggestion(data["did_you_mean"])
 		result.CatchAll = boolValueAny(firstValue(data, "accept_all", "acceptAll"))
 		result.Disposable = boolValueAny(data["disposable"])
 		result.Role = boolValueAny(data["role"])
@@ -439,7 +556,7 @@ func normalizeProviderResponse(slug string, payload map[string]any, connectionID
 	case "millionverifier":
 		result.Status = normalizedString(data["result"])
 		result.Reason = normalizedString(data["subresult"])
-		result.SuggestedEmail = stringValue(data["didyoumean"])
+		result.SuggestedEmail = providerSuggestion(data["didyoumean"])
 		result.Disposable = boolPtr(result.Status == "disposable")
 		result.CatchAll = boolPtr(result.Status == "catch_all" || result.Status == "catchall")
 		result.Role = boolValueAny(data["role"])
@@ -447,7 +564,7 @@ func normalizeProviderResponse(slug string, payload map[string]any, connectionID
 		switch result.Status {
 		case "ok", "valid":
 			setProviderDecision(&result, "deliverable", "send")
-		case "invalid", "error":
+		case "invalid":
 			setProviderDecision(&result, "undeliverable", "do_not_send")
 		case "disposable":
 			setProviderDecision(&result, "risky", "do_not_send")
@@ -464,7 +581,7 @@ func normalizeProviderResponse(slug string, payload map[string]any, connectionID
 		result.Disposable = boolValueAny(data["disposable"])
 		result.Free = boolValueAny(data["webmail"])
 		switch result.Status {
-		case "valid", "webmail":
+		case "valid":
 			setProviderDecision(&result, "deliverable", "send")
 		case "invalid":
 			setProviderDecision(&result, "undeliverable", "do_not_send")
@@ -480,19 +597,28 @@ func normalizeProviderResponse(slug string, payload map[string]any, connectionID
 		result.Error = "unsupported provider response"
 		setProviderDecision(&result, "unknown", "review")
 	}
-	if providerCatchAllIsOnlyLimitation(result) {
-		setProviderDecision(&result, "unknown", "allow")
+	if result.Status == "" || result.Status == "error" || result.Status == "failed" || result.Status == "failure" {
+		result.Error = "Provider returned no usable verification result"
+		setProviderDecision(&result, "unknown", "review")
+		return result
+	}
+	explicitCatch := result.Status == "catchall" || result.Status == "catch_all" || result.Status == "accept_all"
+	if explicitCatch {
+		result.CatchAll = boolPtr(true)
+	}
+	switch {
+	case result.Verdict == "undeliverable" || result.Recommendation == "do_not_send" && result.Verdict == "risky":
+		// A catch-all flag never overrides a specific rejection or a safety warning.
+	case result.Disposable != nil && *result.Disposable:
+		setProviderDecision(&result, "risky", "do_not_send")
+	case result.SuggestedEmail != "":
+		setProviderDecision(&result, "risky", "review")
+	case result.CatchAll != nil && *result.CatchAll:
+		if explicitCatch || result.Verdict == "deliverable" || result.Reason == "" || result.Reason == "accept_all" || result.Reason == "catch_all" || result.Reason == "accepts_all" {
+			setProviderDecision(&result, "unknown", "allow")
+		}
 	}
 	return result
-}
-
-func providerCatchAllIsOnlyLimitation(result ProviderResult) bool {
-	if result.CatchAll == nil || !*result.CatchAll || result.SuggestedEmail != "" || (result.Disposable != nil && *result.Disposable) {
-		return false
-	}
-	status := strings.ReplaceAll(result.Status, "-", "_")
-	return status == "catchall" || status == "catch_all" || status == "accept_all" ||
-		(result.Verdict == "risky" && result.Recommendation == "review")
 }
 
 func setProviderDecision(result *ProviderResult, verdict, recommendation string) {
@@ -538,50 +664,34 @@ func boundedSeconds(timeout time.Duration, min, max int) int {
 	return seconds
 }
 
-func providerError(status int, data json.RawMessage) string {
-	message := ""
-	var payload map[string]any
-	if json.Unmarshal(data, &payload) == nil {
-		for _, key := range []string{"error", "message", "error_message"} {
-			if value := strings.TrimSpace(stringValue(payload[key])); value != "" {
-				message = value
-				break
-			}
+func providerPayloadFailed(payload map[string]any) bool {
+	if success := boolValueAny(payload["success"]); success != nil && !*success {
+		return true
+	}
+	for _, key := range []string{"error", "error_message", "errors"} {
+		switch normalizedString(payload[key]) {
+		case "", "false", "0", "[]", "map[]":
+		default:
+			return true
 		}
 	}
-	if message == "" {
-		message = "provider request failed"
+	switch normalizedString(payload["status"]) {
+	case "error", "failed", "failure", "invalid_api_key", "auth_failure", "insufficient_credits":
+		return true
 	}
-	if status > 0 {
-		return fmt.Sprintf("%s (HTTP %d)", message, status)
+	if nested, ok := payload["data"].(map[string]any); ok {
+		return providerPayloadFailed(nested)
 	}
-	return message
+	return false
 }
 
-func providerPayloadError(payload map[string]any) string {
-	for _, key := range []string{"error", "error_message"} {
-		if value, exists := payload[key]; exists {
-			if message := strings.TrimSpace(stringValue(value)); message != "" && message != "<nil>" {
-				return message
-			}
-		}
+func providerSuggestion(value any) string {
+	text, _ := value.(string)
+	local, domain, ok := parseMailbox(strings.TrimSpace(text))
+	if !ok {
+		return ""
 	}
-	if success, exists := payload["success"].(bool); exists && !success {
-		if message := strings.TrimSpace(stringValue(payload["message"])); message != "" && message != "<nil>" {
-			return message
-		}
-		return "provider reported an unsuccessful verification"
-	}
-	if _, hasStatus := payload["status"]; !hasStatus {
-		if _, hasResult := payload["result"]; !hasResult {
-			if _, hasData := payload["data"]; !hasData {
-				if message := strings.TrimSpace(stringValue(payload["message"])); message != "" && message != "<nil>" {
-					return message
-				}
-			}
-		}
-	}
-	return ""
+	return local + "@" + domain
 }
 
 func normalizedString(value any) string {

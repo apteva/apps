@@ -1,15 +1,5 @@
-// EmailCheckerPanel — interactive email validation.
-//
-// The app is stateless: no DB, no history. So this panel is a live form
-// rather than a list — type an address, hit Check, and render the result
-// of the email_check tool via the app's REST mirror at
-//   GET /api/apps/email-checker/check?email=
-// That's the same store-nothing logic the email_check MCP tool runs, so
-// the panel is just the human-facing front door to it.
-
-import { useCallback, useEffect, useState } from "react";
-
-const API = "/api/apps/email-checker";
+// The dashboard submits the address in a POST body to keep it out of URLs.
+import { useEffect, useRef, useState, type ReactElement } from "react";
 
 interface NativePanelProps {
   appName: string;
@@ -20,7 +10,7 @@ interface NativePanelProps {
 
 interface CheckResult {
   email: string;
-  valid: boolean;
+  mailbox_verified: boolean;
   reasons: string[];
   syntax_ok: boolean;
   domain?: string;
@@ -97,10 +87,12 @@ const REASON_LABELS: Record<string, string> = {
   dns_temporary_error: "Temporary DNS failure",
   disposable_domain: "Disposable provider",
   role_account: "Role account",
+  conflicting_checks: "Checks disagree",
   possible_typo: "Possible domain typo",
 };
 
 const SMTP_STATUS_LABELS: Record<string, string> = {
+  conflict: "Conflicting replies",
   ok: "Accepted",
   catch_all: "Catch-all",
   reject: "Rejected",
@@ -142,12 +134,12 @@ function Badge({ text, cls }: { text: string; cls: string }) {
   );
 }
 
-function SignalRow({ label, badge, mono }: { label: string; badge: JSX.Element; mono?: string }) {
+function SignalRow({ label, badge, mono }: { label: string; badge: ReactElement; mono?: string }) {
   return (
     <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-border last:border-b-0">
       <span className="text-text-muted text-sm">{label}</span>
       {mono !== undefined ? (
-        <span className="text-text text-sm" style={{ fontFamily: "ui-monospace, monospace" }}>{mono}</span>
+        <span className="text-text text-sm" style={{ fontFamily: "ui-monospace, monospace", overflowWrap: "anywhere", minWidth: 0 }}>{mono}</span>
       ) : (
         badge
       )}
@@ -198,18 +190,27 @@ function titleCase(value: string) {
 }
 
 function resultPresentation(r: CheckResult) {
-  const routable = r.routable ?? (r.syntax_ok && !!(r.mx && r.mx.length));
-  if (r.mailbox_status === "catch_all") {
-    return { title: "Routable — catch-all domain", confidence: "Mailbox not individually verified", recommendation: "Allowed", neutral: true };
-  }
-  if (r.verdict === "unknown" && routable && (r.mailbox_status === "not_checked" || !r.smtp.checked)) {
-    return { title: "Routable — mailbox not checked", confidence: "Domain checks passed", recommendation: "SMTP optional" };
-  }
-  if (r.verdict === "unknown" && routable && (r.mailbox_status === "probe_blocked" || r.smtp.rcpt_status === "blocked")) {
-    return { title: "Routable — SMTP probe blocked", confidence: "Mailbox unverified", recommendation: "Allowed", neutral: true };
+  const review = { confidence: "Mailbox unverified", recommendation: "Review", neutral: false };
+  if (r.verdict === "unknown") {
+    switch (r.mailbox_status) {
+      case "conflict":
+        return { ...review, title: "Checks disagree" };
+      case "catch_all":
+        return { ...review, title: "Catch-all domain", recommendation: "Keep unverified", neutral: true };
+      case "probe_blocked":
+        return { ...review, title: "Server blocked verification", recommendation: r.smtp.retryable ? "Retry later" : "Try a provider" };
+      case "temporarily_unavailable":
+        return { ...review, title: r.domain_status === "dns_error" ? "DNS lookup unavailable" : "Mail server unavailable", recommendation: "Retry later" };
+      case "provider_unverified":
+        return { ...review, title: r.provider?.error ? "Provider check failed" : "Provider could not verify mailbox", recommendation: r.recommendation === "retry" ? "Retry later" : "Review" };
+      case "not_checked":
+        return { ...review, title: "Mail route found", confidence: "Mailbox not checked", recommendation: "Try SMTP or a provider", neutral: true };
+      default:
+        return { ...review, title: "Mailbox unverified" };
+    }
   }
   return {
-    title: titleCase(r.verdict),
+    title: r.mailbox_verified ? "Likely deliverable" : titleCase(r.verdict),
     confidence: `${titleCase(r.confidence)} confidence`,
     recommendation: titleCase(r.recommendation),
     neutral: false,
@@ -218,19 +219,19 @@ function resultPresentation(r: CheckResult) {
 
 function Result({ r }: { r: CheckResult }) {
   const hasMX = !!(r.mx && r.mx.length);
-  const positive = r.verdict === "deliverable";
+  const positive = r.mailbox_verified;
   const negative = r.verdict === "undeliverable";
   const presentation = resultPresentation(r);
   return (
-    <section className="border border-border rounded overflow-hidden">
-      <div className={`flex items-center gap-2 px-4 py-3 ${positive ? "text-success" : negative ? "text-error" : presentation.neutral ? "text-info" : "text-warn"}`}>
+    <section className="border border-border rounded shrink-0" role="status">
+      <div className={`flex flex-wrap items-center gap-2 px-4 py-3 ${positive ? "text-success" : negative ? "text-error" : presentation.neutral ? "text-info" : "text-warn"}`}>
         {positive ? <CheckIcon /> : negative ? <XIcon /> : null}
         <span className="font-medium" style={{ fontSize: "16px" }}>
           {presentation.title}
         </span>
         <span
           className="text-text-muted text-sm ml-2"
-          style={{ fontFamily: "ui-monospace, monospace" }}
+          style={{ fontFamily: "ui-monospace, monospace", overflowWrap: "anywhere", minWidth: 0 }}
         >
           {r.email}
         </span>
@@ -242,6 +243,11 @@ function Result({ r }: { r: CheckResult }) {
         </span>
       </div>
 
+      {r.domain_status === "dns_error" && (
+        <p className="px-4 pb-3 text-sm text-warn">
+          Local DNS could not confirm a mail route. If this keeps happening, check the server’s DNS resolver.
+        </p>
+      )}
       {r.reasons.length > 0 && (
         <div className="px-4 pb-3 flex flex-wrap gap-2">
           {r.reasons.map((x) => (
@@ -267,16 +273,10 @@ function Result({ r }: { r: CheckResult }) {
         {r.domain_status && (
           <SignalRow
             label="Mail routing"
-            badge={<Badge text={r.implicit_mx ? "A/AAAA fallback" : titleCase(r.domain_status)} cls={hasMX ? "text-success" : "text-error"} />}
+            badge={<Badge text={r.implicit_mx ? "A/AAAA fallback" : titleCase(r.domain_status)} cls={hasMX ? "text-success" : r.domain_status === "dns_error" ? "text-warn" : "text-error"} />}
           />
         )}
         {r.suggested_email && <SignalRow label="Did you mean?" badge={<span />} mono={r.suggested_email} />}
-        <SignalRow
-          label="MX records"
-          badge={hasMX
-            ? <Badge text={`${r.mx!.length} found`} cls="text-success" />
-            : <Badge text="None" cls="text-error" />}
-        />
         <SignalRow
           label="Disposable provider"
           badge={r.disposable
@@ -299,12 +299,12 @@ function Result({ r }: { r: CheckResult }) {
 
       {hasMX && (
         <div className="border-t border-border px-4 py-2 flex flex-col gap-1">
-          <span className="text-text-dim text-xs uppercase">MX hosts</span>
+          <span className="text-text-dim text-xs uppercase">{r.implicit_mx ? "Fallback host" : "Resolved MX hosts"}</span>
           {r.mx!.map((h) => (
             <span
               key={h}
               className="text-text-muted text-xs"
-              style={{ fontFamily: "ui-monospace, monospace" }}
+              style={{ fontFamily: "ui-monospace, monospace", overflowWrap: "anywhere", minWidth: 0 }}
             >
               {h}
             </span>
@@ -334,9 +334,9 @@ function Result({ r }: { r: CheckResult }) {
               : <Badge text="No" cls={r.smtp.rcpt_status === "catch_all" ? "text-info" : "text-warn"} />}
           />
           {r.smtp.catch_all !== undefined && (
-            <SignalRow label="Catch-all" badge={<Badge text={r.smtp.catch_all ? "Yes — allowed" : "No"} cls={r.smtp.catch_all ? "text-info" : "text-success"} />} />
+            <SignalRow label="Catch-all" badge={<Badge text={r.smtp.catch_all ? "Yes" : "No"} cls={r.smtp.catch_all ? "text-info" : "text-success"} />} />
           )}
-          {r.smtp.retryable && <SignalRow label="Retry" badge={<Badge text="Recommended" cls="text-warn" />} />}
+          {r.smtp.retryable && r.recommendation === "retry" && <SignalRow label="Retry" badge={<Badge text="Recommended" cls="text-warn" />} />}
           {r.smtp.attempts && r.smtp.attempts.length > 0 && (
             <SignalRow label="SMTP attempts" badge={<span />} mono={String(r.smtp.attempts.length)} />
           )}
@@ -352,22 +352,24 @@ function Result({ r }: { r: CheckResult }) {
           </div>
           <SignalRow
             label="Provider call"
-            badge={r.provider.checked
+            badge={r.provider.error
+              ? <Badge text="Failed" cls="text-error" />
+              : r.provider.checked
               ? <Badge text="Completed" cls="text-success" />
               : <Badge text="Skipped" cls="text-text-muted" />}
           />
-          {r.provider.verdict && (
+          {r.provider.checked && r.provider.verdict && !r.provider.error && (
             <SignalRow
               label="Verdict"
-              badge={<Badge text={r.provider.catch_all ? "Catch-all — allowed" : titleCase(r.provider.verdict)} cls={r.provider.catch_all ? "text-info" : verdictBadgeClass(r.provider.verdict)} />}
+              badge={<Badge text={r.provider.recommendation === "allow" && r.provider.catch_all ? "Catch-all" : titleCase(r.provider.verdict)} cls={verdictBadgeClass(r.provider.verdict)} />}
             />
           )}
           {r.provider.status && <SignalRow label="Provider status" badge={<span />} mono={r.provider.status} />}
-          {r.provider.reason && <SignalRow label="Reason" badge={<span />} mono={r.provider.reason} />}
+          {r.provider.reason && <SignalRow label="Reason" badge={<span />} mono={r.provider.reason === "fallback_not_needed" ? "No fallback needed" : r.provider.reason === "local_checks_failed" ? "Local checks failed" : r.provider.reason} />}
           {r.provider.score !== undefined && <SignalRow label="Score" badge={<span />} mono={String(r.provider.score)} />}
           {r.provider.suggested_email && <SignalRow label="Suggested email" badge={<span />} mono={r.provider.suggested_email} />}
           {r.provider.catch_all !== undefined && (
-            <SignalRow label="Catch-all" badge={<Badge text={r.provider.catch_all ? "Yes — allowed" : "No"} cls={r.provider.catch_all ? "text-info" : "text-text-muted"} />} />
+            <SignalRow label="Catch-all" badge={<Badge text={r.provider.catch_all ? "Yes" : "No"} cls={r.provider.catch_all ? "text-info" : "text-text-muted"} />} />
           )}
           {r.provider.error && <SignalRow label="Provider error" badge={<span />} mono={r.provider.error} />}
         </div>
@@ -377,53 +379,90 @@ function Result({ r }: { r: CheckResult }) {
 }
 
 export default function EmailCheckerPanel(props: NativePanelProps) {
+  // Reset connections, results and in-flight work when the host changes scope.
+  return <Checker key={`${props.appName}:${props.projectId}:${props.installId}`} {...props} />;
+}
+
+function Checker(props: NativePanelProps) {
+  const api = `/api/apps/${encodeURIComponent(props.appName || "email-checker")}`;
+  const scope = new URLSearchParams({ install_id: String(props.installId) });
+  if (props.projectId) scope.set("project_id", props.projectId);
+  const scopeQuery = scope.toString();
+  const active = useRef<AbortController | null>(null);
+  const [providerError, setProviderError] = useState(false);
   const [email, setEmail] = useState("");
   const [smtp, setSmtp] = useState(false);
   const [provider, setProvider] = useState("local");
-  const [providers, setProviders] = useState<ProviderBinding[]>([]);
+  const [fallback, setFallback] = useState(true);
+  const [providers, setProviders] = useState<ProviderBinding[] | null>(null);
   const [result, setResult] = useState<CheckResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    const params = new URLSearchParams();
-    if (props.projectId) params.set("project_id", props.projectId);
-    fetch(`${API}/providers?${params.toString()}`, { credentials: "same-origin" })
-      .then((res) => res.ok ? res.json() : Promise.reject(new Error(`Provider list failed: ${res.status}`)))
-      .then((body: { providers?: ProviderBinding[] }) => setProviders(body.providers ?? []))
-      .catch(() => setProviders([]));
-  }, [props.projectId]);
+    const controller = new AbortController();
+    let mounted = true;
+    const timer = setTimeout(() => controller.abort(), 10000);
+    fetch(`${api}/providers?${scopeQuery}`, { credentials: "same-origin", signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error();
+        const body = await res.json();
+        if (!Array.isArray(body?.providers)) throw new Error();
+        if (mounted) {
+          setProviderError(Boolean(body.warning));
+          setProviders(body.providers);
+        }
+      })
+      .catch(() => { if (mounted) setProviderError(true); })
+      .finally(() => clearTimeout(timer));
+    return () => {
+      mounted = false;
+      controller.abort();
+      active.current?.abort();
+      clearTimeout(timer);
+    };
+  }, [api, scopeQuery]);
 
-  const run = useCallback(async () => {
-    const q = email.trim();
-    if (!q) return;
-    setLoading(true);
+  function clearResult() {
+    setResult(null);
     setError("");
+  }
+
+  async function run() {
+    const q = email.trim();
+    if (!q || active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const timer = setTimeout(() => controller.abort(), 20000);
+    setLoading(true);
+    clearResult();
     try {
-      const params = new URLSearchParams({ email: q });
-      if (props.projectId) params.set("project_id", props.projectId);
-      if (smtp) params.set("smtp", "true");
+      const body = new URLSearchParams({ email: q });
+      if (smtp) body.set("smtp", "true");
       if (provider !== "local") {
-        const [providerSlug, connectionId] = provider.split(":");
-        params.set("provider", providerSlug);
-        if (connectionId) params.set("connection_id", connectionId);
+        const [slug, id] = provider.split(":");
+        body.set("provider", slug);
+        body.set("connection_id", id);
+        if (smtp && fallback) body.set("provider_mode", "fallback");
       }
-      const res = await fetch(`${API}/check?${params.toString()}`, {
-        credentials: "same-origin",
+      const res = await fetch(`${api}/check?${scopeQuery}`, {
+        method: "POST", body, credentials: "same-origin", signal: controller.signal,
       });
       if (!res.ok) {
-        setError(`Check failed: ${res.status} ${await res.text()}`.trim());
-        setResult(null);
-      } else {
-        setResult(await res.json());
+        const detail = res.status === 400 ? (await res.text()).trim() : "";
+        throw new Error(detail || `Check failed (HTTP ${res.status}). Please try again.`);
       }
+      const data = await res.json();
+      if (!data?.smtp || !Array.isArray(data.reasons) || !data.verdict) throw new Error("The checker returned an incomplete result.");
+      setResult(data);
     } catch (e) {
-      setError((e as Error).message);
-      setResult(null);
+      setError(controller.signal.aborted ? "Check timed out. Please try again later." : (e as Error).message);
     } finally {
+      clearTimeout(timer);
+      active.current = null;
       setLoading(false);
     }
-  }, [email, smtp, provider, props.projectId]);
+  }
 
   return (
     <div className="h-full flex flex-col">
@@ -441,9 +480,11 @@ export default function EmailCheckerPanel(props: NativePanelProps) {
               type="email"
               placeholder="name@example.com"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              disabled={loading}
+              aria-label="Email address"
+              onChange={(e) => { clearResult(); setEmail(e.target.value); }}
               onKeyDown={(e) => { if (e.key === "Enter") run(); }}
-              className="flex-1 bg-bg-input border border-border rounded px-3 py-1.5 text-sm text-text"
+              className="flex-1 min-w-0 bg-bg-input border border-border rounded px-3 py-1.5 text-sm text-text"
               autoFocus
             />
             <button
@@ -454,38 +495,52 @@ export default function EmailCheckerPanel(props: NativePanelProps) {
               {loading ? "Checking…" : "Check"}
             </button>
           </div>
-          <label className="flex items-center gap-2 text-sm text-text-muted">
+          <label className="flex flex-wrap items-center gap-2 text-sm text-text-muted">
             <input
               type="checkbox"
               checked={smtp}
-              onChange={(e) => setSmtp(e.target.checked)}
+              disabled={loading}
+              onChange={(e) => { clearResult(); setSmtp(e.target.checked); }}
             />
-            <span>SMTP probe</span>
+            <span>Check the mailbox over SMTP (no message sent)</span>
           </label>
-          <label className="flex items-center gap-2 text-sm text-text-muted">
+          <label className="flex flex-wrap items-center gap-2 text-sm text-text-muted">
             <span>Verification provider</span>
             <select
               value={provider}
-              onChange={(e) => setProvider(e.target.value)}
+              disabled={loading}
+              onChange={(e) => { clearResult(); setProvider(e.target.value); }}
               className="bg-bg-input border border-border rounded px-2 py-1 text-sm text-text"
             >
-              <option value="local">Local checks only</option>
-              {providers.map((binding) => (
+              <option value="local">No external provider</option>
+              {providers?.map((binding) => (
                 <option key={binding.connection_id} value={`${binding.provider}:${binding.connection_id}`}>
                   {titleCase(binding.provider)}{binding.default ? " (default)" : ""}
                 </option>
               ))}
             </select>
-            {provider !== "local" && <span className="text-text-dim text-xs">May consume provider credits</span>}
+            {provider !== "local" && <span className="text-text-dim text-xs">Shares the address when called and may use credits</span>}
           </label>
+          {smtp && provider !== "local" && (
+            <label className="flex items-center gap-2 text-sm text-text-muted">
+              <input
+                type="checkbox"
+                checked={fallback}
+                disabled={loading}
+                onChange={(e) => { clearResult(); setFallback(e.target.checked); }}
+              />
+              <span>Use the provider only if DNS or SMTP is unavailable, blocked or inconclusive. Skip catch-all domains and conflicting replies.</span>
+            </label>
+          )}
+          {providers?.length === 0 && !providerError && <p className="text-sm text-text-muted">No providers connected. To use one, connect it in the app settings.</p>}
+          {providerError && <p role="alert" className="text-sm text-warn">Could not load providers. Local checks are still available.</p>}
         </section>
 
-        {error && <div className="text-error text-sm">{error}</div>}
+        {error && <div role="alert" className="text-error text-sm">{error}</div>}
 
-        {!result && !error && (
+        {!result && !error && !loading && (
           <div className="py-12 text-center text-text-muted text-sm">
-            Enter an email address to validate its syntax, MX records, and
-            provider type. Nothing is stored — every check resolves fresh.
+            Local checks validate the address format and mail route. Enable SMTP or choose a provider to check the individual mailbox.
           </div>
         )}
 
