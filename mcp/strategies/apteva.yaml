@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/weekly-breakout-20261229
+    ref: 4b20ad42d7dc6d381474ead6267a7ddbfb28869e
     entry: mcp/strategies
   port: 8080
   health_check: /health
