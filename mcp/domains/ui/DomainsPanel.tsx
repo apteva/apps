@@ -84,15 +84,20 @@ interface DomainAvailability {
 interface RegistrationIntent {
   billing_mode?: string;
   operation_id?: string;
-  options?: { contacts?: Record<string, unknown> };
+  provider_detail?: string;
+  options?: {
+    contacts?: Record<string, unknown>;
+    contracts?: { name: string; url: string }[];
+    terms?: string;
+  };
   status?: string;
   error?: string;
   confirmation_token: string;
   expires_at: string;
   domain: string;
   years: number;
-  auto_renew: boolean;
-  whois_privacy: boolean;
+  auto_renew?: boolean;
+  whois_privacy?: boolean;
   provider: string;
   connection_id: number;
   price?: string;
@@ -356,7 +361,7 @@ function ScopedDomainsPanel({ projectId, installId }: NativePanelProps) {
         <RegisterDomainPane
           revision={eventRevision}
           connections={activeConnections.filter(
-            (c) => c.app_slug === "porkbun" || c.app_slug === "spaceship",
+            (c) => ["porkbun", "spaceship", "ovhcloud"].includes(c.app_slug),
           )}
           callTool={callTool}
           onRegistered={(d) => {
@@ -521,6 +526,8 @@ function RegisterDomainPane({
   const [years, setYears] = useState(1);
   const [contactID, setContactID] = useState("");
   const [attributeIDs, setAttributeIDs] = useState("");
+  const [ownerOfAge, setOwnerOfAge] = useState(false);
+  const [acceptedToken, setAcceptedToken] = useState("");
   const [acceptRate, setAcceptRate] = useState(false);
   const [whoisPrivacy, setWhoisPrivacy] = useState(true);
 
@@ -532,6 +539,7 @@ function RegisterDomainPane({
   const [noOrder, setNoOrder] = useState(false);
   const [otherOrder, setOtherOrder] = useState("");
   useEffect(() => {
+    setAcceptedToken("");
     setNoOrder(false);
     setOtherOrder("");
   }, [intent?.confirmation_token]);
@@ -593,7 +601,7 @@ function RegisterDomainPane({
     availability?.available &&
     availability.known === true &&
     !availability.premium &&
-    ["porkbun", "spaceship"].includes(availability.provider);
+    ["porkbun", "spaceship", "ovhcloud"].includes(availability.provider);
 
   const argsForProvider = (): Record<string, unknown> => {
     const args: Record<string, unknown> = { domain: name.trim() };
@@ -609,6 +617,7 @@ function RegisterDomainPane({
     setBusy(true);
     setErr("");
     setAvailability(null);
+    setOwnerOfAge(false);
     try {
       const result = await callTool(
         "domain_availability_check",
@@ -630,13 +639,14 @@ function RegisterDomainPane({
       const result = await callTool("domain_registration_prepare", {
         ...argsForProvider(),
         years: availability.provider === "spaceship" ? years : availability.min_duration,
-        auto_renew: availability.provider === "spaceship" ? autoRenew : true,
+        ...(availability.provider === "ovhcloud"
+          ? { connection_id: availability.connection_id, owner_legal_age: ownerOfAge }
+          : { auto_renew: availability.provider === "spaceship" ? autoRenew : true, whois_privacy: whoisPrivacy }),
         ...(availability.provider === "spaceship" ? {
           accept_account_rate: acceptRate,
           contacts: { registrant: contactID.trim(), admin: contactID.trim(), tech: contactID.trim(), billing: contactID.trim(),
             ...(attributeIDs.trim() ? {attributes: attributeIDs.split(",").map(id => id.trim())} : {}) },
         } : {}),
-        whois_privacy: whoisPrivacy,
         notes: notes.trim(),
       });
       setIntent(result as unknown as RegistrationIntent);
@@ -652,6 +662,21 @@ function RegisterDomainPane({
     setBusy(true);
     setErr("");
     try {
+      if (intent.provider === "ovhcloud" && intent.status !== "prepared") {
+        const status = await callTool("domain_registration_status", {
+          confirmation_token: intent.confirmation_token,
+          inspect_ownership: !intent.operation_id,
+        });
+        if (status.status === "succeeded") {
+          setIntent(null);
+          onRegistered();
+        } else {
+          setIntent(status as unknown as RegistrationIntent);
+          if (!intent.operation_id) setErr("Check your OVHcloud account for an order or charge. This purchase will not be resubmitted.");
+        }
+        await loadPending();
+        return;
+      }
       if (intent.provider === "spaceship" && intent.status === "unknown") {
         const status = await callTool("domain_registration_status", {confirmation_token: intent.confirmation_token, inspect_ownership: true});
         setErr(`${status.owned ? "This domain is in your Spaceship account." : "This domain is not in your Spaceship account."} The outcome of this submission is still unknown; it will not be resubmitted.`);
@@ -659,11 +684,18 @@ function RegisterDomainPane({
       }
       const result = await callTool("domain_register", {
         confirmation_token: intent.confirmation_token,
-        resume: intent.status === "unknown" || intent.status === "processing",
+        ...(intent.provider === "ovhcloud"
+          ? { accept_ovh_terms: acceptedToken === intent.confirmation_token }
+          : { resume: intent.status === "unknown" || intent.status === "processing" }),
       });
       if (result.registered === false) {
         const status = await callTool("domain_registration_status", {confirmation_token: intent.confirmation_token});
-        setIntent(status as unknown as RegistrationIntent);
+        if (status.status === "succeeded") {
+          setIntent(null);
+          onRegistered();
+        } else {
+          setIntent(status as unknown as RegistrationIntent);
+        }
         await loadPending();
         return;
       }
@@ -825,7 +857,7 @@ function RegisterDomainPane({
 
             {availability.price && (
               <div className="text-sm">
-                <span className="text-text-dim">Registration price </span>
+                <span className="text-text-dim">{availability.provider === "ovhcloud" ? "Indicative price " : "Registration price "}</span>
                 <span className="font-mono">
                   {availability.price} {availability.currency || "USD"}
                 </span>
@@ -862,6 +894,15 @@ function RegisterDomainPane({
                   <Field label="TLD contact attribute IDs (optional)"><input className={inputCls + " w-72"} value={attributeIDs} onChange={e => setAttributeIDs(e.target.value)} placeholder="Comma-separated IDs for restricted TLDs" /></Field>
                   <label className="text-xs text-yellow-300 w-full"><input type="checkbox" checked={acceptRate} onChange={e => setAcceptRate(e.target.checked)} /> I reviewed Spaceship pricing and accept account-rate billing. The API has no price cap or dry run.</label>
                 </>}
+                {availability.provider === "ovhcloud" && (
+                  <div className="w-full space-y-2 text-sm">
+                    <p>OVHcloud will use the connected account for ownership and contact details. Renewal and privacy follow provider defaults.</p>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={ownerOfAge} disabled={busy} onChange={e => setOwnerOfAge(e.target.checked)} />
+                      I confirm the domain holder is of legal age.
+                    </label>
+                  </div>
+                )}
                 <Field label="Notes">
                   <input
                     className={inputCls + " w-56"}
@@ -870,6 +911,7 @@ function RegisterDomainPane({
                     placeholder="optional"
                   />
                 </Field>
+                {availability.provider !== "ovhcloud" && <>
                 <label className="flex items-center gap-2 text-xs text-text-dim py-2">
                   <input type="checkbox" checked={availability.provider === "spaceship" ? autoRenew : true} disabled={availability.provider !== "spaceship"} onChange={e => setAutoRenew(e.target.checked)} />
                   auto-renew
@@ -882,9 +924,10 @@ function RegisterDomainPane({
                   />
                   WHOIS privacy
                 </label>
+                </>}
                 <button
                   type="button"
-                  disabled={busy || (availability.provider === "spaceship" && (!acceptRate || !contactID.trim()))}
+                  disabled={busy || (availability.provider === "ovhcloud" && !ownerOfAge) || (availability.provider === "spaceship" && (!acceptRate || !contactID.trim()))}
                   onClick={prepareRegistration}
                   className="px-3 py-1.5 bg-accent text-white rounded disabled:opacity-50"
                 >
@@ -901,9 +944,9 @@ function RegisterDomainPane({
           confirmLabel={
             busy
               ? "Registering..."
-              : intent.status === "failed"
+              : ["failed", "expired", "cancelled", "succeeded"].includes(intent.status ?? "")
                 ? "Close"
-                : intent.provider === "spaceship" && intent.status !== "prepared"
+                : ["spaceship","ovhcloud"].includes(intent.provider) && intent.status !== "prepared"
                 ? "Check purchase status"
                 : intent.status === "unknown" || intent.status === "processing"
                 ? "Resume same purchase"
@@ -911,7 +954,8 @@ function RegisterDomainPane({
           }
           busy={busy}
           onCancel={cancelIntent}
-          onConfirm={intent.status === "failed" ? cancelIntent : register}
+          confirmDisabled={intent.provider === "ovhcloud" && intent.status === "prepared" && acceptedToken !== intent.confirmation_token}
+          onConfirm={["failed", "expired", "cancelled", "succeeded"].includes(intent.status ?? "") ? cancelIntent : register}
         >
           <div className="space-y-2 text-sm">
             <div>
@@ -927,16 +971,28 @@ function RegisterDomainPane({
               {providerLabel(intent.provider)} / connection{" "}
               {intent.connection_id}
             </div>
-            <div>
+            {intent.provider === "ovhcloud" ? (
+              <div className="space-y-2">
+                {intent.operation_id && <div>OVHcloud order #{intent.operation_id} {intent.provider_detail}</div>}
+                {intent.provider_detail === "notPaid" && <p>Payment is outstanding. Check the original order in OVHcloud.</p>}
+                {intent.provider_detail === "documentsRequested" && <p>OVHcloud requires documents. Check your account.</p>}
+                {intent.status === "prepared" && <>
+                  <p>{intent.options?.terms}</p>
+                  {intent.options?.contracts?.map(contract => (
+                    <a className="block text-accent underline" key={contract.url} href={contract.url} rel="noopener noreferrer" target="_blank">{contract.name}</a>
+                  ))}
+                </>}
+              </div>
+            ) : <div>
               Auto-renew: {intent.auto_renew ? "on" : "off"}; WHOIS privacy:{" "}
               {intent.whois_privacy ? "on" : "off"}
-            </div>
+            </div>}
             <div>
               Quote expires: {new Date(intent.expires_at).toLocaleString()}
             </div>
             {intent.status !== "prepared" && (
               <p>
-                Purchase status: {intent.status}. {intent.provider === "spaceship" ? "Checking status does not submit another purchase." : "Resuming uses the original payment request and idempotency key."}
+                Purchase status: {intent.status}. {["spaceship","ovhcloud"].includes(intent.provider) ? "Checking status does not submit another purchase." : "Resuming uses the original payment request and idempotency key."}
               </p>
             )}
             {intent.billing_mode === "account_rate" && <div className="text-yellow-300">Spaceship will charge its account rate for this term. No guaranteed quote or maximum charge is available through the API.
@@ -950,6 +1006,13 @@ function RegisterDomainPane({
                   {intent.price} {intent.currency || "USD"}
                 </span>
               </div>
+            )}
+            {intent.provider === "ovhcloud" && intent.status === "prepared" && (
+              <label className="flex gap-2">
+                <input type="checkbox" disabled={busy} checked={acceptedToken === intent.confirmation_token}
+                  onChange={e => setAcceptedToken(e.target.checked ? intent.confirmation_token : "")} />
+                I accept the OVHcloud contracts, waive the withdrawal period and authorize payment with my preferred payment method.
+              </label>
             )}
             {intent.status !== "prepared" && intent.error && (
               <div className="text-xs text-red-400">{intent.error}</div>
@@ -1803,6 +1866,7 @@ function ConfirmDialog({
   title,
   confirmLabel,
   danger = false,
+  confirmDisabled = false,
   busy = false,
   onCancel,
   onConfirm,
@@ -1811,6 +1875,7 @@ function ConfirmDialog({
   title: string;
   confirmLabel: string;
   danger?: boolean;
+  confirmDisabled?: boolean;
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -1838,7 +1903,7 @@ function ConfirmDialog({
       if (event.key === "Tab") {
         const items = Array.from(
           dialogRef.current?.querySelectorAll<HTMLElement>(
-            'button:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex="0"]',
+            'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex="0"]',
           ) || [],
         );
         const first = items[0],
@@ -1880,7 +1945,7 @@ function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="w-full max-w-md rounded border border-border bg-surface p-5 shadow-xl"
+        className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded border border-border bg-surface p-5 shadow-xl"
         onMouseDown={(event) => event.stopPropagation()}
       >
         <h2 id={titleId} className="text-base font-semibold">
@@ -1898,7 +1963,7 @@ function ConfirmDialog({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             onClick={onConfirm}
             className={`px-3 py-1.5 rounded text-white disabled:opacity-50 ${danger ? "bg-red-600 hover:bg-red-500" : "bg-accent"}`}
           >

@@ -123,25 +123,9 @@ func (a *App) storeSpaceshipIntent(ctx *sdk.AppCtx, args map[string]any, pid, do
 		return nil, err
 	}
 	in := &RegistrationIntent{Token: token, ProjectID: pid, Domain: domain, Provider: "spaceship", ConnectionID: bound.ConnectionID, Years: years, AutoRenew: boolArg(args, "auto_renew", true), WhoisPrivacy: boolArg(args, "whois_privacy", true), Notes: strArg(args, "notes"), Status: "prepared", BillingMode: "account_rate", RequestJSON: request, ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
-	tx, err := ctx.AppDB().Begin()
-	if err != nil {
+	if err = dbRegistrationIntentInsert(ctx.AppDB(), in, ctx); err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE registration_intents SET status='expired' WHERE project_id=? AND domain=? AND status='prepared'`, pid, domain); err != nil {
-		return nil, err
-	}
-	_, err = tx.Exec(`INSERT INTO registration_intents(token,project_id,domain,years,auto_renew,whois_privacy,notes,provider_slug,connection_id,status,expires_at,price,currency,cost_cents,request_json,billing_mode) VALUES(?,?,?,?,?,?,?,?,?,'prepared',?,'','',0,?,'account_rate')`, token, pid, domain, years, in.AutoRenew, in.WhoisPrivacy, in.Notes, in.Provider, in.ConnectionID, in.ExpiresAt.Format(time.RFC3339), string(request))
-	if err != nil {
-		return nil, err
-	}
-	if err = queueRegistrationPrepared(tx, in); err != nil {
-		return nil, err
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-	deliverDomainEvents(ctx, pid)
 	return registrationDetails(in), nil
 }
 func (a *App) registerSpaceshipIntent(ctx *sdk.AppCtx, in *RegistrationIntent) (any, error) {

@@ -123,7 +123,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "domain_availability_check",
-			Description: "Check registration availability through the selected registrar. Supply domain for the legacy single response, or domains[] (1–50 names) for ordered, deduplicated per-domain results/errors. Includes provider pricing when available; missing/RDAP prices are unknown. Safe/read-only; does not buy or estimate. Supports Porkbun, Spaceship and Dynadot.",
+			Description: "Check registration availability through the selected registrar. Supply domain for the legacy single response, or domains[] (1–50 names) for ordered, deduplicated per-domain results/errors. Includes provider pricing when available; missing/RDAP prices are unknown. Supports Porkbun, Spaceship, Dynadot and OVHcloud. OVHcloud uses a temporary empty cart. No purchase.",
 			InputSchema: schemaObject(map[string]any{
 				"domain":        map[string]any{"type": "string"},
 				"domains":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 50},
@@ -133,7 +133,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "domain_registration_prepare",
-			Description: "Prepare a domain registration after checking availability. Returns an expiring confirmation_token; show the quote or Spaceship account-rate billing terms to the user and call domain_register only after explicit confirmation. Args: domain, years? (must match registry minimum), auto_renew?, whois_privacy?, connection_id?, notes?, contacts?, accept_account_rate?. Spaceship bills account rates without a price cap and uses a saved async operation; its missing admin, tech and billing contacts default to the registrant, and options.contacts in the response shows all four for review.",
+			Description: "Prepare a domain registration after checking availability. Returns an expiring confirmation_token; show the quote or Spaceship account-rate billing terms to the user and call domain_register only after explicit confirmation. Args: domain, years? (must match registry minimum), auto_renew?, whois_privacy?, connection_id?, notes?, contacts?, accept_account_rate?. OVHcloud uses the minimum term and account defaults. Omit auto_renew, whois_privacy and contacts. Set owner_legal_age only after the user confirms eligibility. Spaceship bills account rates without a price cap and uses a saved async operation; its missing admin, tech and billing contacts default to the registrant, and options.contacts in the response shows all four for review.",
 			InputSchema: schemaObject(map[string]any{
 				"domain":              map[string]any{"type": "string"},
 				"years":               map[string]any{"type": "integer"},
@@ -142,6 +142,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"coupon":              map[string]any{"type": "string"},
 				"connection_id":       map[string]any{"type": "integer"},
 				"notes":               map[string]any{"type": "string"},
+				"owner_legal_age":     map[string]any{"type": "boolean", "description": "OVHcloud only. Confirm that the domain holder is of legal age."},
 				"accept_account_rate": map[string]any{"type": "boolean", "description": "Spaceship: accept account-rate billing without an API price cap."},
 				"contacts":            map[string]any{"type": "object", "description": "Spaceship contact IDs. registrant is required; missing admin, tech and billing default to it. attributes is optional."},
 			}, []string{"domain"}),
@@ -158,10 +159,11 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "domain_register",
-			Description: "Register a domain from a prepared intent. Spaceship submits once and then polls the saved operation; Porkbun retries retain its idempotency key. This SPENDS REAL MONEY. Call domain_registration_prepare, present its quote or account-rate billing terms to the user, obtain explicit confirmation, then pass its confirmation_token. Retries with a completed token are idempotent. status:failed means the registrar refused it and no order was placed: see provider_status and provider_detail, then prepare and confirm again. An unknown outcome must not be bought again. Args: confirmation_token.",
+			Description: "Register a domain from a prepared intent. For OVHcloud show options.terms and options.contracts, then obtain explicit agreement before setting accept_ovh_terms:true. OVHcloud and Spaceship submit once and poll the saved operation; Porkbun retries retain its idempotency key. This SPENDS REAL MONEY. Call domain_registration_prepare, present its quote or account-rate billing terms to the user, obtain explicit confirmation, then pass its confirmation_token. Retries with a completed token are idempotent. For failed orders check provider_status, provider_detail and billing before preparing again. An unknown outcome must not be bought again. Args: confirmation_token.",
 			InputSchema: schemaObject(map[string]any{
 				"confirmation_token": map[string]any{"type": "string"},
 				"resume":             map[string]any{"type": "boolean"},
+				"accept_ovh_terms":   map[string]any{"type": "boolean", "description": "Explicit consent to the displayed OVHcloud contracts, preferred payment and withdrawal waiver."},
 			}, []string{"confirmation_token"}),
 			Handler: a.toolDomainRegister,
 		},

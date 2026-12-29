@@ -58,6 +58,9 @@ func (a *App) toolDomainRegistrationPrepare(ctx *sdk.AppCtx, args map[string]any
 	if err != nil {
 		return nil, err
 	}
+	if ovh, ok := reg.(*ovhRegistrar); ok {
+		return ovh.prepare(ctx, args, pid, domain)
+	}
 	if bound.AppSlug == "spaceship" {
 		return a.prepareSpaceshipRegistration(ctx, args, pid, domain, bound)
 	}
@@ -122,17 +125,40 @@ func (a *App) toolDomainRegistrationPrepare(ctx *sdk.AppCtx, args map[string]any
 	if err != nil {
 		return nil, fmt.Errorf("registration preview: %w", err)
 	}
-	if _, err = ctx.AppDB().Exec(`UPDATE registration_intents SET status='expired' WHERE project_id=? AND domain=? AND status='prepared'`, pid, domain); err != nil {
-		return nil, err
-	}
 	if err = dbRegistrationIntentInsert(ctx.AppDB(), intent, ctx); err != nil {
 		return nil, err
 	}
 	return registrationDetails(intent), nil
 }
 
+const ovhTerms = "OVHcloud uses account contact, renewal and privacy defaults. Total includes tax. Checkout uses the preferred payment method and requires agreement to the contracts and waiver of the withdrawal period. No hard price cap at checkout."
+
 func registrationDetails(in *RegistrationIntent) map[string]any {
-	return map[string]any{"confirmation_token": in.Token, "domain": in.Domain, "years": in.Years, "auto_renew": in.AutoRenew, "whois_privacy": in.WhoisPrivacy, "provider": in.Provider, "connection_id": in.ConnectionID, "price": in.Price, "cost_cents": in.CostCents, "currency": in.Currency, "expires_at": in.ExpiresAt.Format(time.RFC3339), "status": in.Status, "error": in.Error, "attempted_at": in.AttemptedAt, "billing_mode": in.BillingMode, "operation_id": in.OperationID, "options": in.RequestJSON, "provider_status": in.ProviderStatus, "provider_detail": in.ProviderDetail, "rate_limited": in.ProviderStatus == 429, "resolved_by": in.ResolvedBy, "resolved_at": in.ResolvedAt, "other_order_reference": in.ResolutionReference, "resolution_note": in.ResolutionNote}
+	out := registrationEventData(in, in.Status)
+	out["confirmation_token"] = in.Token
+	out["domain"] = in.Domain
+	out["price"] = in.Price
+	out["cost_cents"] = in.CostCents
+	out["currency"] = in.Currency
+	out["expires_at"] = in.ExpiresAt.Format(time.RFC3339)
+	out["error"] = in.Error
+	out["attempted_at"] = in.AttemptedAt
+	out["operation_id"] = in.OperationID
+	out["provider_status"] = in.ProviderStatus
+	out["provider_detail"] = in.ProviderDetail
+	out["rate_limited"] = in.ProviderStatus == 429
+	out["resolved_by"] = in.ResolvedBy
+	out["resolved_at"] = in.ResolvedAt
+	out["other_order_reference"] = in.ResolutionReference
+	out["resolution_note"] = in.ResolutionNote
+	if in.Provider == "ovhcloud" {
+		var review ovhReview
+		_ = json.Unmarshal(in.RequestJSON, &review)
+		out["options"] = map[string]any{"contracts": review.Contracts, "owner_legal_age": true, "terms": ovhTerms}
+	} else {
+		out["options"] = in.RequestJSON
+	}
+	return out
 }
 
 func (a *App) toolDomainRegister(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -150,6 +176,9 @@ func (a *App) toolDomainRegister(ctx *sdk.AppCtx, args map[string]any) (any, err
 	}
 	if in == nil {
 		return nil, apiError(404, "confirmation token not found")
+	}
+	if in.Provider == "ovhcloud" {
+		return a.registerOVH(ctx, in, args)
 	}
 	if in.Provider == "spaceship" {
 		return a.registerSpaceshipIntent(ctx, in)
@@ -227,11 +256,11 @@ func completeRegistration(ctx *sdk.AppCtx, in *RegistrationIntent) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(`UPDATE registration_intents SET status='succeeded',response_json=?,result_json=?,error_message='',updated_at=CURRENT_TIMESTAMP WHERE token=? AND project_id=?`, string(in.Raw), string(bytes), in.Token, in.ProjectID)
+	_, err = tx.Exec(`UPDATE registration_intents SET status='succeeded',response_json=?,result_json=?,error_message='',provider_detail='',updated_at=CURRENT_TIMESTAMP WHERE token=? AND project_id=?`, string(in.Raw), string(bytes), in.Token, in.ProjectID)
 	if err != nil {
 		return nil, err
 	}
-	if err = queueDomainEvent(tx, in.ProjectID, in.Domain, "domain.registered", "registration:"+in.Token+":succeeded", map[string]any{"provider": in.Provider, "connection_id": in.ConnectionID, "status": "succeeded", "years": in.Years, "auto_renew": in.AutoRenew, "whois_privacy": in.WhoisPrivacy, "billing_mode": in.BillingMode}); err != nil {
+	if err = queueDomainEvent(tx, in.ProjectID, in.Domain, "domain.registered", "registration:"+in.Token+":succeeded", registrationEventData(in, "succeeded")); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -264,8 +293,13 @@ func (a *App) registrationStatusWithContext(parent context.Context, ctx *sdk.App
 			}
 			in.Status = "cancelled"
 		}
-		if in.Provider == "spaceship" && in.OperationID != "" && in.Status == "processing" && boolArg(args, "refresh", true) {
-			if _, err := a.pollSpaceshipRegistration(ctx, in, parent); err != nil {
+		if (in.Provider == "ovhcloud" || in.Provider == "spaceship") && in.OperationID != "" && in.Status == "processing" && boolArg(args, "refresh", true) {
+			if in.Provider == "ovhcloud" {
+				_, err = a.pollOVH(ctx, in, parent)
+			} else {
+				_, err = a.pollSpaceshipRegistration(ctx, in, parent)
+			}
+			if err != nil {
 				return nil, err
 			}
 			in, err = dbRegistrationIntentGet(ctx.AppDB(), pid, token)

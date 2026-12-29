@@ -255,7 +255,7 @@ func (a *App) runLifecycleRefresh(parent context.Context, ctx *sdk.AppCtx, force
 		}
 	}
 	// Registrations only poll an already saved operation. This worker never submits a purchase.
-	rows, err := ctx.AppDB().Query(`SELECT token FROM registration_intents WHERE project_id=? AND provider_slug='spaceship' AND status='processing' AND operation_id!='' ORDER BY updated_at LIMIT 20`, pid)
+	rows, err := ctx.AppDB().Query(`SELECT token FROM registration_intents WHERE project_id=? AND provider_slug IN ('spaceship','ovhcloud') AND status='processing' AND operation_id!='' ORDER BY updated_at LIMIT 20`, pid)
 	if err != nil {
 		return nil, err
 	}

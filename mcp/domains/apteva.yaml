@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: domains
 display_name: Domains
-version: 1.4.1
+version: 1.5.0
 description: |
   DNS + domain inventory and registrar workflows for Apteva projects.
   Other apps that need to write DNS records (messaging for SES
@@ -16,7 +16,7 @@ description: |
   top-level JSON array, carried through the integration runner via
   body_root_param. Namecheap DNS uses XML read-modify-write semantics.
   Spaceship DNS uses batch save/delete tools and supports read-only
-  availability checks. Registrar purchases support Porkbun quoted registration and Spaceship
+  availability checks. Registrar purchases support OVHcloud standard registrations, Porkbun quoted registration and Spaceship
   account-rate registration with saved contact options and asynchronous status.
   SDK workers monitor pending operations and estimates, track listing history, and
   confirm Spaceship sales from provider status or sold reports. Lifecycle events
@@ -67,7 +67,7 @@ requires:
     - role: registrar_provider
       kind: integration
       mode: multiple
-      compatible_slugs: [porkbun, dynadot, spaceship]
+      compatible_slugs: [porkbun, dynadot, spaceship, ovhcloud]
       capabilities:
         - domains.check_availability
         - domains.register
@@ -77,7 +77,7 @@ requires:
         domains.register:            register_domain
         domains.pricing:             get_pricing
       required: false
-      label: "Registrar providers (Porkbun, Dynadot, Spaceship)"
+      label: "Registrar providers (Porkbun, Dynadot, Spaceship, OVHcloud)"
       hint: "Connect every supported registrar account used by this project and choose a default. If unset, registrar tools fall back to the default DNS provider. Spaceship requires domains:billing, contacts:read, and asyncoperations:read for account-rate purchases."
 
 provides:
@@ -124,10 +124,10 @@ provides:
     - { name: domain_list,           description: "List domains registered with this app for the current project." }
     - { name: domain_get,            description: "Fetch one domain's local record. Args: name." }
     # registrar operations
-    - { name: domain_availability_check, description: "Check domain or domains[] (max 50) for registration availability, optional provider prices and per-domain errors. Safe/read-only. Args: domain?, domains?, connection_id?." }
-    - { name: domain_registration_prepare, description: "Prepare an expiring registration intent after a provider availability check. Present the returned quote or account-rate billing terms to the user and obtain explicit confirmation before calling domain_register. Spaceship admin, tech and billing contacts default to the registrant. Args: domain, years?, auto_renew?, whois_privacy?, connection_id?, notes?, contacts?, accept_account_rate?." }
+    - { name: domain_availability_check, description: "OVHcloud uses a temporary empty cart. Check domain or domains[] (max 50) for registration availability, optional provider prices and per-domain errors. Safe/read-only. Args: domain?, domains?, connection_id?." }
+    - { name: domain_registration_prepare, description: "OVHcloud requires owner_legal_age:true after confirmation and uses account defaults. Prepare an expiring registration intent after a provider availability check. Present the returned quote or account-rate billing terms to the user and obtain explicit confirmation before calling domain_register. Spaceship admin, tech and billing contacts default to the registrant. Args: domain, years?, auto_renew?, whois_privacy?, connection_id?, notes?, contacts?, accept_account_rate?." }
     - { name: domain_pricing_get,    description: "Fetch registrar pricing, optionally for one TLD. Args: tld?, connection_id?." }
-    - { name: domain_register,       description: "Register a domain from a prepared intent. This spends real money. Requires confirmation_token from domain_registration_prepare after explicit user confirmation; completed-token retries are idempotent." }
+    - { name: domain_register,       description: "Register a domain from a prepared intent. OVHcloud requires accept_ovh_terms:true after explicit review of contracts, withdrawal waiver and preferred payment. This spends real money. Requires confirmation_token from domain_registration_prepare after explicit user confirmation; completed-token retries are idempotent." }
     # DNS record CRUD via the bound provider
     - { name: domain_records_list,   description: "List DNS records on a domain via the bound dns_provider. Args: domain, type? (filter by record type)." }
     - { name: domain_records_set,    description: "Create or update a DNS record. Pass record_id for an exact update; ambiguous multi-record RRsets are rejected without it. Args: domain, name, type, value, ttl?, record_id?." }

@@ -1,13 +1,13 @@
 # Domains
 
-DNS, domain inventory, and registration through Porkbun or Spaceship for Apteva projects. See [the release notes](RELEASE_NOTES.md) for release requirements.
+DNS, domain inventory, and registration through Porkbun, Spaceship or OVHcloud for Apteva projects. See [the release notes](RELEASE_NOTES.md) for release requirements.
 
 - Domains are pinned to a connection or explicitly unmanaged. `domain_update` changes the pin and clears notes. Unknown domains retain default-provider compatibility for existing inter-app callers; a failed inventory read never falls back to a default.
 - `domain_records_set` supports `mode:create` (append), `mode:ensure` (preserve an existing value, including TTL), and `mode:upsert` (the compatibility default). `record_id` targets exactly one record. UI mutations include optimistic connection/record snapshots.
 - `domain_records_list` returns provider capabilities. Unsupported write types remain readable, with exact deletion available where the adapter can preserve the provider's identity. Internationalized input must already be ASCII/Punycode.
 - For Namecheap zones whose response omits mail routing, supply the current `namecheap_email_type`: `MX` (custom), `MXE`, `FWD` (forwarding), or `OX` (Private Email). The panel requires this selection when needed. Whole-zone writes preserve that choice and CAA fields.
 - Registration requires `domain_registration_prepare`, review of the returned quote and explicit purchase confirmation, then `domain_register`. `domain_registration_status` inspects pending intents, cancels unsubmitted ones, or reads registrar ownership (`owned: true/false`). Resume uncertain purchases only with the original token; no automatic fresh purchase follows a timeout.
-- OVHcloud (`ovhcloud`) and Gandi (`gandi`) connections manage DNS only. OVH records are edited by id, and every change ends with `zone_refresh`; a failed refresh is returned as an error because the change is saved but not live. Gandi LiveDNS stores RRsets, so record IDs are derived from the value, edits rewrite the whole name/type set, and TTL (300–2592000) applies to every value in it.
+- OVHcloud (`ovhcloud`) supports DNS and registration. Gandi (`gandi`) supports DNS only. OVH records are edited by id, and every change ends with `zone_refresh`; a failed refresh is returned as an error because the change is saved but not live. Gandi LiveDNS stores RRsets, so record IDs are derived from the value, edits rewrite the whole name/type set, and TTL (300–2592000) applies to every value in it.
 - `domain_dns_recovery` lists interrupted Spaceship replacements and can reconcile one by reading provider state. Unresolved recoveries block further DNS mutations for the domain. `domain_sync` refreshes Porkbun registration expiry.
 
 ## Checks
@@ -22,6 +22,17 @@ bun run test:ui
 ```
 
 `bun run build` rebuilds only this app's panel. Browser tests use headless Chrome and mock all app/provider requests. The Go tests use a temporary SQLite database and stub providers.
+
+## OVHcloud availability and registration
+
+Bind an OVHcloud connection to `registrar_provider` or select it in **Register**. Use the OVHcloud integration catalog from Apteva Integrations 0.62.0 or a compatible version. The connected account needs access to the [OVHcloud order API](https://docs.ovhcloud.com/en/guides/web-cloud/domains/api-domain-order).
+
+- Lookups read the billing subsidiary from `GET /me`, create a temporary empty cart, read offers with `GET /order/cart/{cartId}/domain` and request cart deletion. A batch of up to 50 names shares one lookup cart. Carts expire after 30 minutes if cleanup fails.
+- Purchase review uses a separate cart. Grant cart assignment, adding a domain, reading cart items and required configurations, setting the owner age confirmation, and previewing checkout. Checkout also requires permission to submit the order. Status checks read `GET /me/order/{orderId}/status` and `GET /domain/{serviceName}`.
+- Only standard new registrations at the shortest offered whole-year term (1–10 years) are supported. Premium offers are flagged. Transfers, additional registry requirements, custom contacts, coupons and separate renewal or privacy choices are excluded. The account supplies the default contact details.
+- In **Register**, check the name and confirm the holder is of legal age. **Review purchase** shows the tax-inclusive total and contract links for ten minutes. For MCP, call `domain_registration_prepare` with `owner_legal_age:true` only after the user confirms eligibility. Present the price, currency, domain, term, connection, `options.terms` and `options.contracts`.
+- **Register and pay** uses the preferred payment method and waives the withdrawal period. Only after explicit agreement, call `domain_register` with the returned `confirmation_token` and `accept_ovh_terms:true`. The app checks the cart and quoted total again immediately before submission. [OVHcloud cart checkout](https://developers.eu.ovhcloud.com/reference/orders/cart/) has no atomic price limit.
+- An order ID means checkout was accepted. Follow the saved order with `domain_registration_status`. Complete outstanding payment or document requests in OVHcloud. Inventory updates only after delivery and a matching domain in the account. An ambiguous response blocks a second purchase. Inspect the account before resolving an unknown submission. Cancelling an unsubmitted review invalidates the token and leaves the cart to expire.
 
 ## Spaceship purchases
 

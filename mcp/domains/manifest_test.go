@@ -8,8 +8,8 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Name != "domains" {
 		t.Errorf("name=%q", m.Name)
 	}
-	if m.Version != "1.4.1" {
-		t.Errorf("version=%q, want 1.4.1", m.Version)
+	if m.Version != "1.5.0" {
+		t.Errorf("version=%q, want 1.5.0", m.Version)
 	}
 	if m.DB == nil || m.DB.Migrations == "" {
 		t.Error("db.migrations missing")
@@ -50,6 +50,9 @@ func TestEmbeddedManifest_ProviderRolesAllowMultipleConnections(t *testing.T) {
 		}
 		if dep.Role == "dns_provider" && !containsString(dep.CompatibleSlugs, "spaceship") {
 			t.Fatalf("dns_provider compatible_slugs=%v, want spaceship", dep.CompatibleSlugs)
+		}
+		if !containsString(dep.CompatibleSlugs, "ovhcloud") {
+			t.Errorf("OVHcloud missing from %s", dep.Role)
 		}
 		wantRoles[dep.Role] = true
 	}
