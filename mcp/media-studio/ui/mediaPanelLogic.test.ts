@@ -237,3 +237,27 @@ describe("Media Panel logic", () => {
     expect(uploadValidationError({ size: 1024, type: "image/jpeg" }, "image")).toBe("");
   });
 });
+
+import { initialMusic, musicPayload } from "./mediaPanelLogic";
+
+describe("Generic music requests", () => {
+  test("Mureka bounds, vocals and lyrics", () => {
+    const req = musicPayload("mureka:mureka-9.6", 30, {...initialMusic, instrumental:false, lyrics:"test"});
+    expect(req.duration).toBe(120);
+    expect(req.options).toEqual({instrumental:false,lyrics:"test"});
+  });
+  test("plan reuse omits conflicting fields and preserves seed zero", () => {
+    const settings = {...initialMusic, plan:'{"chunks":[{}]}',seed:"0"};
+    const req = musicPayload("elevenlabs:music_v2_5", 60, settings);
+    expect(req.duration).toBeUndefined();
+    expect(req.options).toEqual({composition_plan:{chunks:[{}]},seed:0});
+    expect(musicPayload("elevenlabs:music_v2_5", 60, settings,true).options.source_composition_plan).toEqual({chunks:[{}]});
+    expect(() => musicPayload("elevenlabs:music_v1",60,settings)).toThrow();
+  });
+  test("edits preserve the previous arrangement and keep references out of other providers", () => {
+    const settings = {...initialMusic, audioRef:"23", wav:true};
+    expect(musicPayload("gemini:lyria-4",90,settings).options.source_audio).toBe("storage:23");
+    expect(musicPayload("gemini:lyria-4",90,{...settings,editId:8}).options).toEqual({edit_generation_id:8,output_format:"wav"});
+    expect(musicPayload("suno:auto",90,settings)).toEqual({model:"suno:auto",options:{instrumental:true}});
+  });
+});

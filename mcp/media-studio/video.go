@@ -203,6 +203,9 @@ func (a *App) handleAsyncQueueResponse(ctx *sdk.AppCtx, kind, role, providerSlug
 		costLine = fmt.Sprintf("\nEstimated cost: $%.4f", costUSD)
 	}
 	noun := "Video"
+	if kind == KindMusic {
+		noun = "Music"
+	}
 	if kind == KindAvatar {
 		noun = "Avatar video"
 	}

@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: media-studio
 display_name: Media Studio
-version: 0.12.5
+version: 0.13.0
 description: |
+  v0.13.0 brings Eleven Music v2.5 and legacy v1, Mureka V9.6, Lyria 4
+  and Suno to the Music tab and shared media tools. Includes queued tracks,
+  composition plans and Lyria edits. Requires updated music integrations
+  and the server MCP adapter for Suno.
   v0.12.5 rebuilds the full-size preview: media fills the space above a
   caption card that clamps long prompts to three lines, with Show full
   prompt (scrolls in place), Copy prompt and a close button.
@@ -235,13 +239,14 @@ requires:
 
     - role: music_provider
       kind: integration
-      compatible_slugs: [elevenlabs]
+      mode: multiple
+      compatible_slugs: [elevenlabs, gemini, mureka, suno]
       capabilities: [music.generate]
       tools:
         music.generate: generate_music
       required: false
       label: "Music provider"
-      hint: "Bind ElevenLabs to enable music generation."
+      hint: "Connect ElevenLabs, Gemini (Lyria), Mureka or Suno. Choose a default and switch with the model picker."
 
     - role: avatar_provider
       kind: integration
@@ -266,8 +271,8 @@ provides:
     - prefix: /
   mcp_tools:
     - { name: media_asset_source, description: "Export a ready generation output with checksum and provenance through its own Storage binding." }
-    - { name: media_models, description: "List available media models for a kind. Args: kind? (default image). Use returned model ids in media_generate; image and audio ids may include a provider prefix when multiple providers are bound." }
-    - { name: media_generate, description: "Generate media (image / video / audio / music / avatar). Args: kind (required: image|video|audio_tts|audio_sfx|music|avatar), prompt (required — for avatar this is the spoken script), provider?, model? (use a model id returned by media_models), size?, duration?, voice?, aspect?, avatar? (replica/avatar id, avatar kind), source_image?, source_images? (image edit and simple video references), reference_groups? (provider-neutral identity/scene/reference image groups for Venice reference-to-video), n?, options? (provider extras; video supports consents.seedance when required), cache_key?, cache_policy? ('reuse'|'refresh'). Video + avatar are async (queued; delivered via media.generated). In chat, attach the returned _meta.chat_component through respond(components=[...]) to show the live generated-media card." }
+    - { name: media_models, description: "List available media models for a kind. Args: kind? (default image). Use returned model ids in media_generate; music ids include a provider prefix, as do image and audio ids with multiple providers." }
+    - { name: media_generate, description: "Generate media (image / video / audio / music / avatar). Args: kind (required: image|video|audio_tts|audio_sfx|music|avatar), prompt (required except for finished music plans — for avatar this is the spoken script), provider?, model? (use a model id returned by media_models), size?, duration?, voice?, aspect?, avatar? (replica/avatar id, avatar kind), source_image?, source_images? (image edit and simple video references), reference_groups? (provider-neutral identity/scene/reference image groups for Venice reference-to-video), n?, options? (music supports instrumental, lyrics, style, composition_plan, create_plan and edit_generation_id; video supports consents.seedance when required), cache_key?, cache_policy? ('reuse'|'refresh'). Video, avatar and queued music are async (queued; delivered via media.generated). In chat, attach the returned _meta.chat_component through respond(components=[...]) to show the live generated-media card." }
     - { name: media_estimate, description: "Estimate generation cost without creating media. Args match media_generate. Returns cost_usd when the bound provider exposes pricing or Media Studio can derive it." }
     - { name: media_delete, description: "Delete one generation for this project. Args: id, delete_storage? (default true). Also removes linked Storage files, async job rows, and local cache files when enabled." }
     - { name: media_identity_create, description: "Create a reusable provider-side identity such as a voice or avatar. Voice creation is provider-neutral: source_type=prompt designs through ElevenLabs or MiniMax; source_type=audio clones through ElevenLabs, Fish Audio, Cartesia, or MiniMax from source_audio/source_audios. Args also include provider?, name, language?, transcripts?, source_image?, source_video?, labels?, options?." }
@@ -303,7 +308,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: media-studio/v0.12.5
+    ref: media-studio/v0.13.0
     entry: mcp/media-studio
   port: 8080
   health_check: /health

@@ -179,6 +179,10 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		return mcpError("unknown kind: " + kind), nil
 	}
 	prompt := strArg(args, "prompt", "")
+	if kind == KindMusic && strings.TrimSpace(prompt) == "" && musicOptions(args)["composition_plan"] != nil {
+		prompt = "Composition plan"
+		args["prompt"] = prompt
+	}
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("prompt required")
 	}
@@ -226,6 +230,9 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	}
 	draftID := int64Arg(args, "_draft_generation_id", 0)
 	tool := bound.ToolFor(capability)
+	if kind == KindMusic {
+		tool = musicTool(bound.AppSlug, args)
+	}
 	// Per-slug tool override — for kinds where compatible providers name
 	// the same capability's tool differently (avatar).
 	if h.ResolveTool != nil {
@@ -320,6 +327,23 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err != nil {
 		return mcpError("build args: " + err.Error()), nil
 	}
+	if kind == KindMusic {
+		switch bound.AppSlug {
+		case "gemini":
+			if err := prepareLyria(ctx, bound, args, providerArgs); err != nil {
+				return mcpError(err.Error()), nil
+			}
+		case "suno":
+			tools, e := discoverSuno(ctx, bound.ConnectionID)
+			if e != nil {
+				return mcpError(e.Error()), nil
+			}
+			tool, providerArgs, e = tools.generate(args, providerArgs)
+			if e != nil {
+				return mcpError(e.Error()), nil
+			}
+		}
+	}
 	updateGenerationStatus(ctx, pid, draftID, "generating")
 
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(bound.ConnectionID, tool, providerArgs)
@@ -329,6 +353,10 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	}
 	if res == nil || !res.Success {
 		body := ""
+		if kind == KindMusic {
+			updateGenerationStatus(ctx, pid, draftID, "failed")
+			return mcpError(bound.AppSlug + " music request failed; check the connection, integration catalog and selected options before retrying"), nil
+		}
 		if res != nil {
 			body = string(res.Data)
 		}
@@ -336,6 +364,15 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		return mcpError("provider returned non-2xx: " + body), nil
 	}
 
+	if kind == KindMusic && tool == "create_composition_plan" {
+		var plan map[string]any
+		if json.Unmarshal(res.Data, &plan) != nil || (plan["sections"] == nil && plan["chunks"] == nil) {
+			updateGenerationStatus(ctx, pid, draftID, "failed")
+			return mcpError("invalid composition plan response"), nil
+		}
+		updateGenerationStatus(ctx, pid, draftID, "draft")
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": string(res.Data)}}, "_meta": map[string]any{"model": args["model"], "composition_plan": plan}}, nil
+	}
 	media, revisedPrompt, normalizedModel, err := h.Normalize(bound.AppSlug, capability, res.Data)
 	if err != nil {
 		updateGenerationStatus(ctx, pid, draftID, "failed")
@@ -350,7 +387,7 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	// Async kinds (video, avatar) return a job handle, not bytes.
 	// Short-circuit the sync save pipeline — the worker (worker.go)
 	// takes over the polling + storage save.
-	if asyncKinds[kind] {
+	if asyncKinds[kind] || (kind == KindMusic && media[0].UpstreamURL != "" && media[0].B64 == "") {
 		queueID := media[0].UpstreamURL
 		modelEcho := normalizedModel
 		if modelEcho == "" {
@@ -473,6 +510,12 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		genID = a.dbInsertGeneration(record)
 	}
 
+	if kind == KindMusic && bound.AppSlug == "gemini" && genID > 0 {
+		if err := rememberLyria(ctx, bound, genID, providerArgs, res.Data); err != nil {
+			ctx.Logger().Warn("Lyria edit history unavailable", "generation_id", genID)
+		}
+	}
+
 	// Keep a full local copy whenever the first item did not reach Storage.
 	// Only the first item — multi-variant cases will need a richer
 	// cache key if/when we render more than one image per row.
@@ -514,6 +557,9 @@ func (a *App) toolMediaGenerate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 }
 
 func selectBoundProvider(ctx *sdk.AppCtx, h kindHandler, args map[string]any, capability string) (*sdk.BoundIntegration, error) {
+	if h.Role == "music_provider" {
+		return selectMusicProvider(ctx, args)
+	}
 	if h.Role != "image_provider" && h.Role != "audio_provider" {
 		return ctx.IntegrationFor(h.Role), nil
 	}
@@ -594,6 +640,9 @@ func splitProviderModel(model string) (string, string, bool) {
 }
 
 func providerSupportsCapability(provider, capability string) bool {
+	if capability == "music.generate" {
+		return len(musicModels(provider)) > 0
+	}
 	if strings.HasPrefix(capability, "image.") {
 		return imageProviderSupports(provider, capability)
 	}
@@ -884,7 +933,7 @@ func queryPendingJobByCacheKey(ctx *sdk.AppCtx, pid, kind, cacheKey string) (map
 		`SELECT id, queue_id, model, prompt, cost_usd, estimated_duration_seconds
 		 FROM video_jobs
 		 WHERE project_id = ? AND kind = ? AND cache_key = ?
-		   AND status IN ('queued', 'polling')
+		   AND status IN ('queued', 'polling', 'finalizing')
 		 ORDER BY id DESC LIMIT 1`,
 		pid, kind, cacheKey,
 	).Scan(&id, &queueID, &model, &prompt, &costUSD, &estimatedSeconds)
@@ -1041,6 +1090,9 @@ func providerRequestIDFromExtraJSON(raw string) string {
 // Returns 0 for providers without published rates (openai-api today)
 // or when the model isn't in the cache after a refresh attempt.
 func computeGenerationCost(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, kind, capability, model string, args map[string]any) float64 {
+	if bound != nil && kind == KindMusic && bound.AppSlug == "gemini" {
+		return 0.10
+	}
 	if bound == nil || bound.AppSlug != "venice-ai" || model == "" {
 		return 0
 	}
@@ -1240,7 +1292,7 @@ func (a *App) handleBindings(w http.ResponseWriter, r *http.Request) {
 		entry := map[string]any{"bound": false}
 		var b *sdk.BoundIntegration
 		defaultCap := h.ResolveCapability(map[string]any{})
-		if kind == KindImage || h.Role == "audio_provider" {
+		if kind == KindImage || kind == KindMusic || h.Role == "audio_provider" {
 			providers := []map[string]any{}
 			for _, bound := range boundIntegrationsFor(ctx, h.Role) {
 				if bound == nil || !providerSupportsCapability(bound.AppSlug, defaultCap) {
@@ -1268,7 +1320,7 @@ func (a *App) handleBindings(w http.ResponseWriter, r *http.Request) {
 			// route to (image.generate for the image kind, etc).
 			entry["default_capability"] = defaultCap
 			capabilitySupported := b.ToolFor(defaultCap) != ""
-			if kind == KindImage || h.Role == "audio_provider" {
+			if kind == KindImage || kind == KindMusic || h.Role == "audio_provider" {
 				capabilitySupported = capabilitySupported && providerSupportsCapability(b.AppSlug, defaultCap)
 			}
 			entry["capability_supported"] = capabilitySupported

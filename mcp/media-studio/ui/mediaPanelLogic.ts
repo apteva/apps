@@ -12,7 +12,7 @@ export const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
 const DURATION_BOUNDS: Record<DurationKind, { min: number; max: number }> = {
   video: { min: 1, max: 60 },
   audio_sfx: { min: 1, max: 30 },
-  music: { min: 3, max: 300 },
+  music: { min: 3, max: 600 },
 };
 
 export function clampDuration(kind: DurationKind, value: number): number {
@@ -404,4 +404,60 @@ export function parseServerTimestamp(value: string | undefined | null): number {
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(v)) v = v.replace(" ", "T") + "Z";
   const ms = Date.parse(v);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+export type MusicSettings = {
+  instrumental: boolean;
+  lyrics: string;
+  style: string;
+  title: string;
+  plan: string;
+  seed: string;
+  editId: number;
+  audioRef: string;
+  wav: boolean;
+};
+export const initialMusic: MusicSettings = {
+  instrumental: true, lyrics: "", style: "", title: "", plan: "", seed: "", editId: 0, audioRef: "", wav: false,
+};
+export function musicLimits(model: string) {
+  switch (providerFromQualifiedId(model)) {
+    case "mureka": return { min: 120, max: 300 };
+    case "gemini": return { min: 45, max: 300 };
+    case "elevenlabs": return { min: 3, max: 600 };
+    default: return { min: 0, max: 0 };
+  }
+}
+export function musicPayload(model: string, duration: number, settings: MusicSettings, planOnly = false) {
+  const provider = providerFromQualifiedId(model);
+  const {min, max} = musicLimits(model);
+  const options: Record<string, unknown> = {};
+  const request: {model: string; duration?: number; options: Record<string, unknown>} = {model, options};
+  if (max && !settings.editId) request.duration = Math.max(min, Math.min(max, duration));
+  if (provider === "elevenlabs" && settings.plan.trim()) {
+    const plan = JSON.parse(settings.plan);
+    if (!Array.isArray(model.endsWith(":music_v1") ? plan?.sections : plan?.chunks))
+      throw new Error("Check the plan format for this model.");
+    if (!planOnly) {
+      options.composition_plan = plan;
+      delete request.duration;
+      if (settings.seed !== "") options.seed = Number(settings.seed);
+      return request;
+    }
+    options.source_composition_plan = plan;
+  }
+  if (planOnly) options.create_plan = true;
+  if (provider === "gemini") {
+    if (settings.wav) options.output_format = "wav";
+    if (!settings.editId && settings.audioRef.trim()) options.source_audio = "storage:" + settings.audioRef.trim();
+    if (settings.editId) {
+      options.edit_generation_id = settings.editId;
+      return request;
+    }
+  }
+  if (settings.style.trim()) options.style = settings.style.trim();
+  if (provider === "suno" && settings.title.trim()) options.title = settings.title.trim();
+  options.instrumental = settings.instrumental;
+  if (!settings.instrumental && settings.lyrics.trim()) options.lyrics = settings.lyrics.trim();
+  return request;
 }

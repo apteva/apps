@@ -324,6 +324,9 @@ func modelCatalogForKind(ctx *sdk.AppCtx, kind, capability string) (map[string]a
 			"error":  "unknown kind",
 		}, nil
 	}
+	if kind == KindMusic {
+		return musicCatalog(ctx), nil
+	}
 	if kind == KindImage {
 		models, providers, err := loadImageModelsForAllProviders(ctx, capability)
 		return map[string]any{
@@ -646,7 +649,7 @@ func elevenLabsDefaultModels(kind string) []modelEntry {
 	case KindAudioSFX:
 		return []modelEntry{{ID: "eleven_text_to_sound_v2", Label: "eleven_text_to_sound_v2"}}
 	case KindMusic:
-		return []modelEntry{{ID: "music_v1", Label: "music_v1"}}
+		return musicModels("elevenlabs")
 	}
 	return nil
 }

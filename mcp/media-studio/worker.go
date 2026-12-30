@@ -127,6 +127,8 @@ func (a *App) pollOneJob(app *sdk.AppCtx, bound *sdk.BoundIntegration, p pending
 	}
 
 	switch p.Kind {
+	case KindMusic:
+		a.pollMusicJob(app, bound, p, attempts)
 	case KindAvatar:
 		a.pollAvatarJob(app, bound, p, attempts)
 	default: // KindVideo
@@ -317,6 +319,9 @@ func (a *App) finalizeJob(app *sdk.AppCtx, p pendingJob, base64Bytes, mime strin
 		scopedApp = app.WithProject(p.ProjectID)
 	}
 	ext := extFromMime(mime)
+	if p.Kind == KindMusic {
+		ext = audioExtFromMime(mime)
+	}
 	if ext == "bin" {
 		ext = "mp4"
 	}
@@ -330,6 +335,10 @@ func (a *App) finalizeJob(app *sdk.AppCtx, p pendingJob, base64Bytes, mime strin
 
 	storageDir := "videos"
 	capability := "video.generate"
+	if p.Kind == KindMusic {
+		storageDir = "music"
+		capability = "music.generate"
+	}
 	if p.Kind == KindAvatar {
 		storageDir = "avatars"
 		capability = "avatar.generate"
