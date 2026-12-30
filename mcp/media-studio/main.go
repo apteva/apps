@@ -2,7 +2,7 @@
 // compatible provider.
 //
 // Architecture:
-//   - manifest declares 5 single-binding integration roles:
+//   - manifest declares optional roles, including multi-provider music:
 //     image_provider, video_provider, audio_provider, music_provider, storage
 //     each optional; tools enforce "is this role bound?" at call time.
 //   - one unified MCP tool (media_generate) discriminates on `kind` and
@@ -36,8 +36,12 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: media-studio
 display_name: Media Studio
-version: 0.12.5
+version: 0.13.0
 description: |
+  v0.13.0 brings Eleven Music v2.5 and legacy v1, Mureka V9.6, Lyria 4
+  and Suno to the Music tab and shared media tools. Includes queued tracks,
+  composition plans and Lyria edits. Requires updated music integrations
+  and the server MCP adapter for Suno.
   v0.12.5 rebuilds the full-size preview: media fills the space above a
   caption card that clamps long prompts to three lines, with Show full
   prompt (scrolls in place), Copy prompt and a close button.
@@ -201,7 +205,8 @@ requires:
       label: "Audio provider"
     - role: music_provider
       kind: integration
-      compatible_slugs: [elevenlabs]
+      mode: multiple
+      compatible_slugs: [elevenlabs, gemini, mureka, suno]
       capabilities: [music.generate]
       tools: { music.generate: generate_music }
       required: false
@@ -224,7 +229,7 @@ provides:
     - prefix: /
   mcp_tools:
     - { name: media_asset_source, description: "Export a ready generation output with bytes, checksum and provenance." }
-    - { name: media_models, description: "List available media models for a kind. Args: kind? (default image). Use returned model ids in media_generate; image and audio ids may include a provider prefix when multiple providers are bound." }
+    - { name: media_models, description: "List available media models for a kind. Args: kind? (default image). Use returned model ids in media_generate; music ids include a provider prefix, as do image and audio ids with multiple providers." }
     - { name: media_generate, description: "Generate media (image/video/audio/music/avatar). Args: kind, prompt, provider?, model? (use a model id returned by media_models), size?, duration?, voice?, aspect?, avatar?, storage_folder?, n?, options?, cache_key?, cache_policy?. In chat, attach the returned _meta.chat_component through respond(components=[...])." }
     - { name: media_estimate, description: "Estimate generation cost without creating media. Args match media_generate." }
     - { name: media_delete, description: "Delete a media generation and, by default, its linked Storage files. Args: id, delete_storage?." }
@@ -260,7 +265,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: media-studio/v0.12.5
+    ref: media-studio/v0.13.0
     entry: mcp/media-studio
   port: 8080
   health_check: /health
@@ -341,7 +346,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	return []sdk.Tool{
 		{
 			Name:        "media_models",
-			Description: "List available media models for a kind. Args: kind? (image|video|audio_tts|audio_sfx|music; default image). Use returned model ids in media_generate; when multiple image providers are bound, image model ids may be provider-prefixed.",
+			Description: "List available media models for a kind. Args: kind? (image|video|audio_tts|audio_sfx|music; default image). Use returned model ids in media_generate; music ids are provider-prefixed.",
 			InputSchema: schemaObject(map[string]any{
 				"kind": map[string]any{
 					"type":        "string",
@@ -355,10 +360,10 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name: "media_generate",
 			Description: "Generate media (image / video / audio / music / avatar). " +
-				"Args: kind (required: image|video|audio_tts|audio_sfx|music|avatar), prompt (required — " +
+				"Args: kind (required: image|video|audio_tts|audio_sfx|music|avatar), prompt (required except for finished music plans — " +
 				"for avatar this is the spoken script), model?, size? (image), duration? (video/audio/music, seconds), " +
 				"voice? (audio_tts / avatar voice override), aspect? (video), avatar? (replica/avatar id, avatar kind), " +
-				"source_image? or source_images? (image edit and video references), reference_groups? (provider-neutral identity/scene groups for Venice reference-to-video), mode? ('generate'|'draft'), draft_id?/generation_id? to generate a saved draft, n?, options? (provider-specific extras; video supports consents.seedance when required). Video + avatar are async (queued; delivered via the " +
+				"source_image? or source_images? (image edit and video references), reference_groups? (provider-neutral identity/scene groups for Venice reference-to-video), mode? ('generate'|'draft'), draft_id?/generation_id? to generate a saved draft, n?, options? (provider-specific extras; video supports consents.seedance when required). Video, avatar and queued music are async (queued; delivered via the " +
 				"media.generated event). Returns MCP content blocks: image (thumbnail base64 for image kind only " +
 				"when no storage), text (summary), resource (fetchable URL per storage_id). For chat responses, " +
 				"pass the returned _meta.chat_component object unchanged in respond(components=[...]) so the generated " +
@@ -374,7 +379,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"production_profile": map[string]any{"type": "string", "description": "Named Editorial brand production profile. Wrong kinds/providers/avatars are rejected before generation."},
 				"prompt": map[string]any{
 					"type":        "string",
-					"description": "Text prompt (or text-to-speak when kind=audio_tts; the spoken script when kind=avatar).",
+					"description": "Required except for music composition plans. Text prompt (or text-to-speak when kind=audio_tts; the spoken script when kind=avatar).",
 				},
 				"model":    map[string]any{"type": "string", "description": "Provider model id; per-kind defaults apply if omitted."},
 				"size":     map[string]any{"type": "string", "description": "Image size (image only). e.g. 1024x1024."},
@@ -444,9 +449,9 @@ func (a *App) MCPTools() []sdk.Tool {
 				},
 				"options": map[string]any{
 					"type":        "object",
-					"description": "Per-provider extras. Images default to JPEG below 2 MB. output_format (png|jpeg|webp) can override the format and guarantees final stored bytes match it even when the provider returns something different. Other extras include background, lyrics, style, seed, image_storage_id, background_url, fast, …",
+					"description": "Per-provider extras. Images default to JPEG below 2 MB. output_format (png|jpeg|webp) can override the format and guarantees final stored bytes match it even when the provider returns something different. Music supports instrumental, lyrics, style, create_plan, source_composition_plan, composition_plan, seed, source_audio (storage:N) and edit_generation_id. Other extras include background, lyrics, style, seed, image_storage_id, background_url, fast, …",
 				},
-			}, []string{"kind", "prompt"}),
+			}, []string{"kind"}),
 			Handler: a.toolMediaGenerate,
 		},
 		{

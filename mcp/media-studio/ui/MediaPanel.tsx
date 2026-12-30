@@ -15,7 +15,7 @@ import {
 import { AudioLines, Maximize2, Pause, Play, Plus, Upload, Volume2, VolumeX, X } from "lucide-react";
 import {
   buildVideoReferencePayload,
-  clampDuration,
+  clampDuration, initialMusic, musicLimits, musicPayload, type MusicSettings,
   DEFAULT_IMAGE_FORMAT,
   formatMediaTime,
   imageGenerationOptions,
@@ -492,6 +492,17 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
   const [audioModel, setAudioModel] = useState<string>("");
   const [sfxModel, setSfxModel] = useState<string>("");
   const [musicModel, setMusicModel] = useState<string>("");
+  const [music, setMusic] = useState<MusicSettings>(initialMusic);
+  const [sunoUnavailable, setSunoUnavailable] = useState(false);
+  useEffect(() => {
+    setMusic(initialMusic);
+    setMusicModel("");
+    setSunoUnavailable(false);
+  }, [projectId]);
+  const changeMusicModel = (model: string) => {
+    setMusicModel(model);
+    setMusic(cur => ({...cur, editId: 0, plan: "", seed: ""}));
+  };
   // safe_mode (image gen + edit) — Venice's own default is true (blurs
   // adult-classified output); sidecar defaults to false so the API
   // returns whatever the model produced. Panel flag mirrors that.
@@ -765,7 +776,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
   // gallery refresh — belt-and-suspenders for the rare case where the
   // media.generated event was dropped or missed by the EventSource.
   useEffect(() => {
-    if (activeKind !== "video" && activeKind !== "avatar") return;
+    if (activeKind !== "video" && activeKind !== "avatar" && activeKind !== "music") return;
     let cancelled = false;
     let prevInFlight = new Set<number>();
     const load = () => {
@@ -874,6 +885,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
         if (Array.isArray(data.models)) {
           setLiveModels(data.models);
           setLiveProvider(String(data.provider || ""));
+          if (activeKind === "music") setSunoUnavailable(!!data.unavailable?.includes("suno"));
           // Snap the active model to the first live option when the
           // current selection isn't in the new list (e.g. user switched
           // provider, or first load of a kind whose model state is "").
@@ -902,7 +914,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
               const have = data.models.some(
                 (m: { id: string }) => m.id === musicModel,
               );
-              if (!have) setMusicModel(data.models[0].id);
+              if (!have) changeMusicModel(data.models[0].id);
             }
           }
         }
@@ -1026,7 +1038,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
               ? musicModel
               : selectedAvatar;
   const pendingVideoJobs =
-    activeKind === "video" || activeKind === "avatar"
+    activeKind === "video" || activeKind === "avatar" || activeKind === "music"
       ? videoJobs.filter(
           (j) =>
             (j.kind || "video") === activeKind &&
@@ -1326,7 +1338,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
     }
   };
 
-  const buildGenerationBody = (): Record<string, unknown> | null => {
+  const buildGenerationBody = (mode: "generate" | "plan" | "estimate" = "estimate"): Record<string, unknown> | null => {
     const body: Record<string, unknown> = {
       kind: activeKind,
       prompt,
@@ -1423,8 +1435,13 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
       if (sfxModel) body.model = sfxModel;
       body.duration = duration;
     } else if (activeKind === "music") {
-      if (musicModel) body.model = musicModel;
-      body.duration = duration;
+      if (!currentModel || !musicModel) return null;
+      try {
+        Object.assign(body, musicPayload(musicModel, duration, music, mode === "plan"));
+      } catch {
+        if (mode !== "estimate") setStatus("Error: check the composition plan JSON and selected model.");
+        return null;
+      }
     } else if (activeKind === "avatar") {
       // prompt carries the spoken script; avatar = replica/avatar id.
       body.avatar = selectedAvatar;
@@ -1507,6 +1524,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
     selectedAudioProvider,
     sfxModel,
     musicModel,
+    music,
     voice,
     selectedAvatar,
     avatarEngine,
@@ -1518,7 +1536,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
     sourceImages,
   ]);
 
-  const submitGeneration = async (mode: "generate" | "draft"): Promise<boolean> => {
+  const submitGeneration = async (mode: "generate" | "draft" | "plan"): Promise<boolean> => {
     if (!prompt.trim() || generating || creatingDraft) return false;
     if (promptTooLong) {
       setStatus(`Error: prompt is ${promptLength} characters; this model allows ${promptLimit}.`);
@@ -1530,6 +1548,11 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
     }
     if (mode === "draft" && draftHasInlineSource) {
       setStatus("Error: drafts require Storage references or HTTP(S) source URLs.");
+      return false;
+    }
+    if (activeKind === "music" && (!currentModel || modelsLoading || !musicModel)) return false;
+    if (activeKind === "music" && musicModel.startsWith("mureka:") && !music.instrumental && !music.lyrics.trim()) {
+      setStatus("Error: add lyrics for Mureka vocals.");
       return false;
     }
     const submittedKind = activeKind;
@@ -1549,7 +1572,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
         setPrompt("");
       }
     };
-    if (mode === "generate") {
+    if (mode !== "draft") {
       setGenerating(true);
       setInFlight({
         kind: submittedKind,
@@ -1563,7 +1586,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
       setStatus("Saving draft…");
     }
     try {
-      const body = buildGenerationBody();
+      const body = buildGenerationBody(mode === "plan" ? "plan" : "generate");
       if (!body) return false;
       if (mode === "draft") body.mode = "draft";
       const res = await fetch(`${API}/generate?project_id=${encodeURIComponent(projectId)}`, {
@@ -1591,6 +1614,13 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
       const meta = (result as unknown as {
         _meta?: { status?: string; job_id?: number; generation_id?: number; cost_usd?: number };
       })._meta;
+      if (mode === "plan") {
+        const plan = (result as { _meta?: { composition_plan?: unknown } })._meta?.composition_plan;
+        if (!plan) { commitStatus("Error: no composition plan returned."); return false; }
+        setMusic(cur => cur === music ? {...cur, plan: JSON.stringify(plan, null, 2)} : cur);
+        commitStatus("Review your plan before generating audio.");
+        return true;
+      }
       if (meta?.status === "draft") {
         clearPromptIfUnchanged();
         const costStr = meta.cost_usd ? ` · est. ${formatCost(meta.cost_usd)}` : "";
@@ -1603,12 +1633,13 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
         clearPromptIfUnchanged();
         const costStr = meta.cost_usd ? ` · est. ${formatCost(meta.cost_usd)}` : "";
         commitStatus(`Generating…${costStr}`);
-        if (meta.job_id && (submittedKind === "video" || submittedKind === "avatar")) {
+        if (meta.job_id && (submittedKind === "video" || submittedKind === "avatar" || submittedKind === "music")) {
           setVideoJobs((cur) => {
             if (cur.some((j) => j.id === meta.job_id)) return cur;
             return [
               {
                 id: meta.job_id || 0,
+                kind: submittedKind,
                 queue_id: "",
                 model: activeGeneratingModel,
                 prompt: queuedPrompt,
@@ -1638,7 +1669,10 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
   };
 
   const generate = async () => {
-    if (await submitGeneration("generate")) setCreateOpen(false);
+    if (await submitGeneration("generate")) {
+      if (activeKind === "music") setMusic(cur => cur === music ? initialMusic : cur);
+      setCreateOpen(false);
+    }
   };
   const createDraft = async () => {
     if (await submitGeneration("draft")) setCreateOpen(false);
@@ -1677,12 +1711,13 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
       if (meta?.status === "queued") {
         const costStr = meta.cost_usd ? ` · est. ${formatCost(meta.cost_usd)}` : "";
         commitStatus(`Generating…${costStr}`);
-        if (meta.job_id && (g.kind === "video" || g.kind === "avatar")) {
+        if (meta.job_id && (g.kind === "video" || g.kind === "avatar" || g.kind === "music")) {
           setVideoJobs((cur) => {
             if (cur.some((j) => j.id === meta.job_id)) return cur;
             return [
               {
                 id: meta.job_id || 0,
+                kind: g.kind,
                 queue_id: "",
                 model: g.model,
                 prompt: g.prompt,
@@ -2590,7 +2625,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
             createDraft={createDraft}
             generating={generating}
             creatingDraft={creatingDraft}
-            disabled={!isBound || modelsLoading || (isEditMode && editModelsLoading)}
+            disabled={!isBound || modelsLoading || (activeKind === "music" && !currentModel) || (isEditMode && editModelsLoading)}
             isEditMode={isEditMode}
             liveModels={liveModels}
             liveProvider={liveProvider}
@@ -2616,7 +2651,11 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
             sfxModel={sfxModel}
             setSfxModel={setSfxModel}
             musicModel={musicModel}
-            setMusicModel={setMusicModel}
+            setMusicModel={changeMusicModel}
+            music={music}
+            setMusic={setMusic}
+            sunoUnavailable={sunoUnavailable}
+            createPlan={() => submitGeneration("plan")}
             currentModel={currentModel}
             safeMode={safeMode}
             setSafeMode={setSafeMode}
@@ -2744,6 +2783,13 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
 
         {selected && (
           <DetailAside
+            onEditMusic={selected.kind === "music" && selected.provider === "gemini" ? () => {
+              setMusicModel("gemini:lyria-4");
+              setMusic({...initialMusic, editId: selected.id});
+              setPrompt("");
+              setSelected(null);
+              setCreateOpen(true);
+            } : undefined}
             selected={selected}
             onClose={() => setSelected(null)}
             deleting={deletingId === selected.id}
@@ -2978,6 +3024,10 @@ interface ComposerProps {
   setSfxModel: (v: string) => void;
   musicModel: string;
   setMusicModel: (v: string) => void;
+  music: MusicSettings;
+  setMusic: (music: MusicSettings) => void;
+  createPlan: () => void;
+  sunoUnavailable: boolean;
   currentModel?: LiveModel;
   safeMode: boolean;
   setSafeMode: (v: boolean) => void;
@@ -3064,6 +3114,48 @@ interface ComposerProps {
   draftBlocked: boolean;
 }
 
+function MusicControls({p}: {p: ComposerProps}) {
+  const provider = providerFromQualifiedId(p.musicModel);
+  const limits = musicLimits(p.musicModel);
+  const m = p.music;
+  const set = (next: Partial<MusicSettings>) => p.setMusic({...m, ...next});
+  const field = "block w-full mt-1 rounded border border-border bg-bg-input px-2 py-1.5 text-sm text-text";
+  return <>
+    {p.sunoUnavailable && <p className="w-full text-xs text-text-muted">Suno tools unavailable. Check the OAuth connection and server version.</p>}
+    {m.editId > 0 ? <div className="text-sm">Editing track #{m.editId} · Each edit is billed separately.
+      <button type="button" className="ml-2 text-accent" onClick={() => set({editId: 0})}>Cancel edit</button>
+    </div> : provider && <>
+      {!m.plan && <>
+        <label className="text-xs text-text-muted">Arrangement
+          <select className={field} value={m.instrumental ? "instrumental" : "vocals"} onChange={e => set({instrumental: e.target.value === "instrumental"})}>
+            <option value="instrumental">Instrumental</option><option value="vocals">Vocals</option>
+          </select>
+        </label>
+        {limits.max > 0 && <NumberField label={provider === "gemini" ? "Target length (s)" : "Duration (s)"} value={Math.min(limits.max, Math.max(limits.min, p.duration))} onChange={p.setDuration} min={limits.min} max={limits.max} />}
+        {provider === "suno" && <label className="text-xs text-text-muted">Title<input className={field} value={m.title} onChange={e => set({title:e.target.value})}/></label>}
+        <label className="text-xs text-text-muted grow">Style<input className={field} placeholder="Genre, tempo, instruments" value={m.style} onChange={e => set({style:e.target.value})}/></label>
+        {!m.instrumental && <label className="w-full text-xs text-text-muted">{provider === "mureka" ? "Lyrics (required)" : "Lyrics (optional)"}
+          <textarea className={field} rows={4} maxLength={5000} value={m.lyrics} onChange={e => set({lyrics:e.target.value})}/>
+        </label>}
+      </>}
+      {provider === "elevenlabs" && <>
+        <button type="button" className="text-sm text-accent disabled:opacity-50" disabled={p.disabled || !p.prompt.trim() || p.generating || p.creatingDraft} onClick={p.createPlan}>{m.plan ? "Revise plan" : "Create plan"}</button>
+        {m.plan && <>
+          <button type="button" className="text-sm" onClick={() => set({plan:"",seed:""})}>Discard plan</button>
+          <label className="w-full text-xs text-text-muted">Composition plan · Generate uses this plan. To change it with the prompt, choose Revise plan.
+            <textarea rows={7} className={field+" font-mono"} value={m.plan} onChange={e => set({plan:e.target.value})}/>
+          </label>
+          <label className="text-xs text-text-muted">Seed (optional)<input type="number" min={0} max={2147483647} className={field} value={m.seed} onChange={e => set({seed:e.target.value})}/></label>
+        </>}
+      </>}
+    </>}
+    {provider === "gemini" && !m.editId && <label className="text-xs text-text-muted">Instrumental reference (optional)
+      <input type="number" min={1} placeholder="Storage file ID" className={field} value={m.audioRef} onChange={e => set({audioRef:e.target.value})}/>
+    </label>}
+    {provider === "gemini" && <label className="text-sm"><input type="checkbox" checked={m.wav} onChange={e => set({wav:e.target.checked})}/> WAV</label>}
+  </>;
+}
+
 function Composer(p: ComposerProps) {
   const promptPlaceholder = p.isEditMode
     ? "Edit instruction — 'remove the tree', 'change sky to sunset'"
@@ -3072,7 +3164,7 @@ function Composer(p: ComposerProps) {
       : p.kind === "audio_tts"
       ? "Text to speak"
       : p.kind === "music"
-        ? "A jazzy lo-fi loop with piano"
+        ? p.music.editId ? "Describe the changes to this track" : "A jazzy lo-fi loop with piano"
         : p.kind === "video"
           ? "A cat walking through a sunlit garden"
           : p.kind === "audio_sfx"
@@ -3314,7 +3406,7 @@ function Composer(p: ComposerProps) {
             liveModels={p.liveModels}
             liveProvider={p.liveProvider}
           />
-          <NumberField label="Duration (s)" value={p.duration} onChange={p.setDuration} min={3} max={300} />
+          <MusicControls p={p} />
         </>
       )}
       {p.kind === "avatar" && (
@@ -4798,7 +4890,7 @@ function MediaModelPicker({
           const suffix = [tag, price ? ` ${price}` : ""].filter(Boolean).join("");
           return (
             <option key={m.id} value={m.id}>
-              {m.id}
+              {m.label || m.id}
               {suffix}
             </option>
           );
@@ -5427,7 +5519,7 @@ function Gallery({
       {generating && (
         <GeneratingCard prompt={generatingPrompt} model={generatingModel} costUSD={generatingCostUSD} kind={kind} />
       )}
-      {(kind === "video" || kind === "avatar") &&
+      {(kind === "video" || kind === "avatar" || kind === "music") &&
         pendingJobs.map((job) => (
           <GeneratingCard
             key={`job-${job.id}`}
@@ -5449,7 +5541,7 @@ function Gallery({
         return items.map((g) => {
           const url = g.storage_urls?.[0] || g.local_cache_url || g.upstream_urls?.[0] || "";
           const asyncPending =
-            (kind === "video" || kind === "avatar") &&
+            (kind === "video" || kind === "avatar" || kind === "music") &&
             (g.status === "queued" || g.status === "generating") &&
             !url;
           if (asyncPending && pendingGenerationIds.has(g.id)) return null;
@@ -5635,13 +5727,14 @@ function CardMeta({ g }: { g: Generation }) {
 }
 
 function DetailAside({
-  selected,
+  onEditMusic, selected,
   onClose,
   deleting,
   onDelete,
   onUseAsReference,
 }: {
   selected: Generation;
+  onEditMusic?: () => void;
   onClose: () => void;
   deleting: boolean;
   onDelete: () => void;
@@ -5668,6 +5761,7 @@ function DetailAside({
           </button>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {onEditMusic && <button type="button" className="text-sm text-accent" onClick={onEditMusic}>Edit track</button>}
           {onUseAsReference && (
             <button
               onClick={onUseAsReference}
