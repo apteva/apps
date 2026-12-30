@@ -293,7 +293,7 @@ func decodeYepRankedKeywords(dataRaw []byte) ([]yepRankedKeyword, error) {
 	return direct, nil
 }
 
-func (p *yepAPIProvider) RefreshDomain(ctx *sdk.AppCtx, d *Domain, loc *SEOLocation) (any, error) {
+func (p *yepAPIProvider) RefreshDomain(ctx *sdk.AppCtx, d *Domain, loc *SEOLocation, _ freshness) (any, error) {
 	if loc == nil || loc.LocationCode == nil {
 		return nil, fmt.Errorf("yepapi domain refresh requires a location with location_code")
 	}

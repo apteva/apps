@@ -1,3 +1,4 @@
+import InventoryMonitor from "./InventoryMonitor";
 import BacklinkMonitor, {type LinkAccess} from "./BacklinkMonitor";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -404,7 +405,7 @@ function sharedNote(outcome: FetchOutcome | null | undefined): string {
 }
 
 const spendKindLabels: Record<string, string> = {
-  domain: "Domain overviews",
+  domain: "Domain overviews and inventories",
   backlinks: "Backlinks",
   serp: "SERP searches",
   serp_tracking: "Scheduled rank checks",
@@ -545,6 +546,11 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   const [keywords, setKeywords] = useState<Keyword[]>([]);
   const [entities, setEntities] = useState<SearchEntity[]>([]);
   const [selectedDomain, setSelectedDomain] = useState<Domain | null>(null);
+  const [market, setMarket] = useState<{ domain: number; provider: string; id: number }>();
+  const domainLocation = market && market.domain === selectedDomain?.id && market.provider === provider
+    ? market.id : selectedDomain?.default_location_id;
+  const [inventoryRevision, setInventoryRevision] = useState(0);
+  const inventoryUpdated = useCallback(() => setInventoryRevision(n => n + 1), []);
   const [selectedKeyword, setSelectedKeyword] = useState<Keyword | null>(null);
   const [selectedEntity, setSelectedEntity] = useState<SearchEntity | null>(null);
   const [domainMetrics, setDomainMetrics] = useState<DomainMetrics | null>(null);
@@ -798,14 +804,14 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     const controller = new AbortController();
     const signal = controller.signal;
     Promise.all([
-      callTool<{ domain: Domain; metrics: DomainMetrics | null }>("domains_get", { id: selectedDomain.id, ...(provider ? { provider } : {}) }, signal)
+      callTool<{ domain: Domain; metrics: DomainMetrics | null }>("domains_get", { id: selectedDomain.id, location_id: domainLocation, ...(provider ? { provider } : {}) }, signal)
         .then((r) => setDomainMetrics(r.metrics || null)),
-      callTool<Ranking[]>("rankings_for_domain", { domain_id: selectedDomain.id, ...(provider ? { provider } : {}), limit: 500 }, signal)
+      callTool<Ranking[]>("rankings_for_domain", { domain_id: selectedDomain.id, location_id: domainLocation, ...(provider ? { provider } : {}), limit: 500 }, signal)
         .then((rows) => setDomainRankings(rows || [])),
       reloadBacklinkInsights(selectedDomain.id, signal),
     ]).catch((e) => { if (!signal.aborted) setErr((e as Error).message); });
     return () => controller.abort();
-  }, [callTool, provider, reloadBacklinkInsights, selectedDomain, view]);
+  }, [callTool, provider, reloadBacklinkInsights, selectedDomain, view, domainLocation, inventoryRevision]);
 
   useEffect(() => {
     if (!selectedRankURL && domainRankings.length > 0) {
@@ -928,23 +934,27 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     setBusy(true);
     setErr("");
     try {
-      const loc = domain.default_location_id || defaultGoogleLocation?.id;
+      const loc = (domain.id === selectedDomain?.id && domainLocation) || domain.default_location_id || defaultGoogleLocation?.id;
       if (!loc) throw new Error("Choose a search location for this domain first, or sync locations in Settings.");
       const params = {
         ...(loc ? { location_id: String(loc) } : {}),
         ...(provider ? { provider } : {}),
         ...(force ? { force: "true" } : {}),
       };
-      const outcome = await api<FetchOutcome>(
+      const outcome = await api<FetchOutcome & {status?: string}>(
         "POST",
         `/domains/${domain.id}/refresh`,
         params,
       );
+      if (outcome.status === "running") {
+        setStatus("Inventory running. Open Monitoring for progress and results.");
+        return;
+      }
       await reloadDomains();
       setSelectedDomain(domain);
       const [detail, rows] = await Promise.all([
-        callTool<{ domain: Domain; metrics: DomainMetrics | null }>("domains_get", { id: domain.id, ...(provider ? { provider } : {}) }),
-        callTool<Ranking[]>("rankings_for_domain", { domain_id: domain.id, ...(provider ? { provider } : {}), limit: 500 }),
+        callTool<{ domain: Domain; metrics: DomainMetrics | null }>("domains_get", { id: domain.id, location_id: loc, ...(provider ? { provider } : {}) }),
+        callTool<Ranking[]>("rankings_for_domain", { domain_id: domain.id, location_id: loc, ...(provider ? { provider } : {}), limit: 500 }),
       ]);
       setDomainMetrics(detail.metrics || null);
       setDomainRankings(rows || []);
@@ -1293,6 +1303,10 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       {view === "domains" && (
         <DomainsView
           links={{api, callTool, provider, reload: reloadBacklinkInsights}}
+          inventoryBound={providers.includes("dataforseo")}
+          inventoryUpdated={inventoryUpdated}
+          market={domainLocation}
+          onMarket={(id) => selectedDomain && setMarket({domain: selectedDomain.id, provider, id})}
           domains={domains}
           locations={googleLocations}
           selected={selectedDomain}
@@ -2437,6 +2451,10 @@ function EntitiesView(props: {
 
 function DomainsView(props: {
   links: LinkAccess;
+  inventoryBound: boolean;
+  inventoryUpdated(): void;
+  market?: number;
+  onMarket(id: number): void;
   domains: Domain[];
   locations: SEOLocation[];
   selected: Domain | null;
@@ -2463,11 +2481,9 @@ function DomainsView(props: {
   const [query, setQuery] = useState("");
   const [domainFilter, setDomainFilter] = useState<"sites" | "competitors" | "all">("sites");
   const [showAdd, setShowAdd] = useState(false);
-  const [detailTab, setDetailTab] = useState<"overview" | "rankings" | "backlinks">("overview");
+  const [detailTab, setDetailTab] = useState<"overview" | "rankings" | "backlinks" | "monitoring">("overview");
   const [showAllBacklinks, setShowAllBacklinks] = useState(false);
-  const selectedLoc = props.selected?.default_location_id
-    ? props.locationById.get(props.selected.default_location_id)
-    : undefined;
+  const selectedLoc = props.market ? props.locationById.get(props.market) : undefined;
   const visibleDomains = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return props.domains
@@ -2568,7 +2584,7 @@ function DomainsView(props: {
                 <div className="mt-1 text-sm text-text-dim">{props.selected.label || "Tracked domain"} · {localeLabel(selectedLoc)}</div>
               </div>
               <div className="flex flex-wrap gap-2">
-                <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh metrics</button>
+                {detailTab !== "monitoring" && <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh metrics</button>}
                 {detailTab !== "backlinks" && <button className={buttonCls} onClick={() => setDetailTab("backlinks")}>Manage backlinks</button>}
                 <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
               </div>
@@ -2577,12 +2593,28 @@ function DomainsView(props: {
               {([
                 ["overview", "Overview"],
                 ["rankings", "Rankings"],
+                ["monitoring", "Monitoring"],
                 ["backlinks", "Backlinks"],
               ] as const).map(([value, text]) => (
                 <button key={value} type="button" onClick={() => setDetailTab(value)} className={`pb-2 border-b-2 text-sm ${detailTab === value ? "border-accent text-text" : "border-transparent text-text-dim hover:text-text"}`}>{text}</button>
               ))}
             </div>
 
+            {(detailTab === "overview" || detailTab === "rankings") && (
+              <div className="flex items-center flex-wrap gap-3 text-sm">
+                <label htmlFor="seo-domain-market">Google market</label>
+                <select id="seo-domain-market" value={props.market ?? 0} disabled={props.busy}
+                  className="rounded border border-border bg-bg-input px-2 py-1.5" onChange={e => props.onMarket(Number(e.target.value))}>
+                  <option value={0}>All markets · latest metrics</option>
+                  {props.market && !props.locations.some(l=>l.id === props.market) ? <option value={props.market}>Market {props.market}</option> : null}
+                  {props.locations.map(l => <option key={l.id} value={l.id}>{localeLabel(l)}</option>)}
+                </select>
+                {props.rankings.length === 500 && <span className="text-xs text-text-dim">Showing the first 500 rows. See Monitoring for the full inventory.</span>}
+              </div>
+            )}
+            {detailTab === "monitoring" && <InventoryMonitor key={`${props.selected.project_id}-${props.selected.id}`}
+              api={props.links.api} callTool={props.links.callTool} site={props.selected} domains={props.domains}
+              bound={props.inventoryBound} updated={props.inventoryUpdated} />}
             {detailTab === "overview" && (
               <div className="space-y-5">
                 <div className="grid grid-cols-2 xl:grid-cols-4 gap-px border border-border bg-border">

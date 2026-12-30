@@ -67,6 +67,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if err := indexLegacyLinks(ctx.AppDB()); err != nil {
 		return err
 	}
+	if err := restoreInventories(ctx.AppDB()); err != nil {
+		return err
+	}
 	globalCtx = ctx
 	// A process restart interrupts in-flight goroutines. Preserve their item
 	// checkpoints and make the jobs explicitly resumable from the panel.
@@ -96,6 +99,7 @@ func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
+		{Name: "domain_inventory_scheduler", Schedule: "@every 15m", Run: a.runDomainInventoryScheduler},
 		{Name: "backlink_scheduler", Schedule: "@every 15m", Run: a.runBacklinkScheduler},
 		{Name: "rank_tracking_scheduler", Schedule: "@every 15m", Run: a.runRankTrackingScheduler},
 		{Name: "rank_tracking_collector", Schedule: "@every 1m", Run: a.runRankTrackingCollector},
@@ -139,7 +143,8 @@ func (a *App) MCPTools() []sdk.Tool {
 }
 
 func (a *App) mcpTools() []sdk.Tool {
-	return append(backlinkTools(), []sdk.Tool{
+	tools := append(backlinkTools(), inventoryTools()...)
+	return append(tools, []sdk.Tool{
 		{Name: "search_engines_list",
 			Description: "List supported search engines and their generic SEO capabilities. Args: none. Google is the default search_engine.",
 			InputSchema: schemaObject(map[string]any{}, nil),
@@ -269,10 +274,11 @@ func (a *App) mcpTools() []sdk.Tool {
 			InputSchema: schemaObject(map[string]any{}, nil),
 			Handler:     a.toolDomainsList},
 		{Name: "domains_get",
-			Description: "Read one domain plus its latest metrics snapshot. Args: id, provider? (default binding; all for newest across providers).",
+			Description: "Read one domain plus its latest metrics snapshot. Args: id, location_id?, provider? (default binding; all for newest across providers).",
 			InputSchema: schemaObject(map[string]any{
-				"id":       map[string]any{"type": "integer"},
-				"provider": map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
+				"location_id": map[string]any{"type": "integer"},
+				"id":          map[string]any{"type": "integer"},
+				"provider":    map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
 			}, []string{"id"}),
 			Handler: a.toolDomainsGet},
 		{Name: "domains_remove",
@@ -304,7 +310,7 @@ func (a *App) mcpTools() []sdk.Tool {
 			}, nil),
 			Handler: a.toolKeywordsList},
 		{Name: "keywords_get",
-			Description: "Read one keyword plus its latest metrics snapshot. Args: id, provider? (default binding; all for newest across providers).",
+			Description: "Read one keyword plus its latest metrics snapshot. Args: id, location_id?, provider? (default binding; all for newest across providers).",
 			InputSchema: schemaObject(map[string]any{
 				"id":       map[string]any{"type": "integer"},
 				"provider": map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
@@ -363,13 +369,14 @@ func (a *App) mcpTools() []sdk.Tool {
 
 		// ── read-only views (v0.2) ──────────────────────────────
 		{Name: "rankings_for_domain",
-			Description: "List a domain's current rankings by default, or daily ranking observations with history=true. Args: domain_id, provider? (default binding; all for every provider), since?, limit?, history?.",
+			Description: "List a domain's current rankings by default, or daily ranking observations with history=true. Args: domain_id, location_id?, provider? (default binding; all for every provider), since?, limit?, history?.",
 			InputSchema: schemaObject(map[string]any{
-				"domain_id": map[string]any{"type": "integer"},
-				"provider":  map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
-				"since":     map[string]any{"type": "integer"},
-				"limit":     map[string]any{"type": "integer"},
-				"history":   map[string]any{"type": "boolean"},
+				"location_id": map[string]any{"type": "integer"},
+				"domain_id":   map[string]any{"type": "integer"},
+				"provider":    map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
+				"since":       map[string]any{"type": "integer"},
+				"limit":       map[string]any{"type": "integer"},
+				"history":     map[string]any{"type": "boolean"},
 			}, []string{"domain_id"}),
 			Handler: a.toolRankingsForDomain},
 		{Name: "rankings_for_keyword",
@@ -841,7 +848,7 @@ func listDomains(db *sql.DB, pid string) ([]Domain, error) {
 // latestDomainMetrics returns the most recent shared domain_metrics row for a
 // host, optionally scoped to one provider. DomainID is filled in with the
 // caller's project domain id. Nil + no error if there are none.
-func latestDomainMetrics(db *sql.DB, d *Domain, provider string) (*DomainMetrics, error) {
+func latestDomainMetrics(db *sql.DB, d *Domain, provider string, location ...int64) (*DomainMetrics, error) {
 	query := `SELECT id, ?, location_id, provider, ts, country_iso,
 		        authority_score, spam_score, organic_traffic,
 		        organic_keywords, paid_traffic, paid_keywords,
@@ -852,7 +859,11 @@ func latestDomainMetrics(db *sql.DB, d *Domain, provider string) (*DomainMetrics
 		query += ` AND provider = ?`
 		args = append(args, strings.ToLower(provider))
 	}
-	query += ` ORDER BY ts DESC LIMIT 1`
+	if len(location) > 0 && location[0] > 0 {
+		query += " AND location_id=?"
+		args = append(args, location[0])
+	}
+	query += ` ORDER BY ts DESC,id DESC LIMIT 1`
 	row := db.QueryRow(query, args...)
 	var m DomainMetrics
 	err := row.Scan(&m.ID, &m.DomainID, &m.LocationID, &m.Provider, &m.TS, &m.CountryISO,
@@ -1074,7 +1085,7 @@ func (a *App) toolDomainsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	m, err := latestDomainMetrics(ctx.AppDB(), d, provider)
+	m, err := latestDomainMetrics(ctx.AppDB(), d, provider, toInt64(args["location_id"]))
 	if err != nil {
 		return nil, err
 	}
@@ -1304,6 +1315,10 @@ func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, 
 			   JOIN keywords k ON k.project_id = ? AND k.term_id = r.term_id
 			   WHERE r.host_id = ? AND r.ts >= ?`
 		qargs := []any{d.ID, d.ProjectID, d.HostID, since}
+		if loc := toInt64(args["location_id"]); loc > 0 {
+			query += " AND r.location_id=?"
+			qargs = append(qargs, loc)
+		}
 		if provider != "" {
 			query += ` AND r.provider = ?`
 			qargs = append(qargs, provider)
@@ -1312,7 +1327,7 @@ func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, 
 		qargs = append(qargs, limit)
 		rows, err = ctx.AppDB().Query(query, qargs...)
 	} else {
-		return currentRankingsForDomainProvider(ctx.AppDB(), d, since, limit, provider)
+		return currentRankingsForDomainProvider(ctx.AppDB(), d, since, limit, provider, toInt64(args["location_id"]))
 	}
 	if err != nil {
 		return nil, err
@@ -1327,12 +1342,16 @@ func currentRankingsForDomain(db *sql.DB, d *Domain, since int64, limit int) ([]
 // currentRankingsForDomainProvider reads the host's latest shared ranking
 // observation, limited to keywords the project follows (ranked keywords are
 // added to the project when it refreshes the domain).
-func currentRankingsForDomainProvider(db *sql.DB, d *Domain, since int64, limit int, provider string) ([]Ranking, error) {
+func currentRankingsForDomainProvider(db *sql.DB, d *Domain, since int64, limit int, provider string, location ...int64) ([]Ranking, error) {
 	providerFilter := ""
 	args := []any{d.HostID, since}
 	if provider != "" {
 		providerFilter = ` AND provider = ?`
 		args = append(args, provider)
+	}
+	if len(location) > 0 && location[0] > 0 {
+		providerFilter += " AND location_id=?"
+		args = append(args, location[0])
 	}
 	args = append(args, d.ID, d.ProjectID, limit)
 	rows, err := db.Query(
@@ -3412,6 +3431,9 @@ func (a *App) handleDomainsItem(w http.ResponseWriter, r *http.Request) {
 	ctx := mustCtx(r)
 	args := locationArgsFromQuery(r)
 	switch {
+	case len(parts) == 3 && parts[1] == "inventory":
+		out, err := inventoryAction(ctx, r, id, parts[2])
+		writeJSONOrErr(w, out, err)
 	case len(parts) == 2 && parts[1] == "refresh":
 		out, err := refreshDomain(ctx, id, args)
 		writeJSONOrErr(w, out, err)
@@ -3521,6 +3543,9 @@ var errProviderUnbound = errors.New("no SEO data provider is bound - connect Dat
 func refreshDomain(ctx *sdk.AppCtx, domainID int64, args map[string]any) (any, error) {
 	db := ctx.AppDB()
 	pid := projectScopeFromArgs(ctx, args)
+	if scoped := projectScope(ctx); scoped != "" && scoped != pid {
+		return nil, invalidInputf("project scope mismatch")
+	}
 	d, err := getDomain(db, pid, domainID)
 	if err != nil {
 		return nil, err
@@ -3542,10 +3567,15 @@ func refreshDomain(ctx *sdk.AppCtx, domainID int64, args map[string]any) (any, e
 	if err := validateProviderLocation(provider, loc); err != nil {
 		return nil, err
 	}
+	policy := freshnessFromArgs(fetchKindDomain, args)
+	// Inventory jobs own the shared cache and charge ledger across every page.
+	if provider.Slug() == "dataforseo" {
+		return provider.RefreshDomain(ctx.WithProject(pid), d, loc, policy)
+	}
 	var fetched map[string]any
 	outcome, err := runSharedFetch(db, pid, fetchKindDomain, keyPair(d.HostID, loc.ID), provider.Slug(), "desktop", 0,
-		freshnessFromArgs(fetchKindDomain, args), func() error {
-			out, err := provider.RefreshDomain(ctx, d, loc)
+		policy, func() error {
+			out, err := provider.RefreshDomain(ctx, d, loc, policy)
 			if err != nil {
 				return err
 			}

@@ -7,7 +7,7 @@ package main
 // their own working set (domains, keywords, entities, trackers, settings) and
 // read shared data through it.
 //
-// Every paid refresh outside scheduled tracking and paginated DataForSEO backlink jobs goes through runSharedFetch:
+// Every paid refresh outside scheduled tracking and paginated DataForSEO jobs goes through runSharedFetch:
 // it reuses data that is still fresh, joins a fetch another project already
 // started, or claims the fetch and calls the provider. Each request is logged
 // in seo_spend for the asking project. The project that starts a fetch pays
@@ -238,7 +238,7 @@ func projectSpendSummary(db *sql.DB, pid string, now time.Time) (*spendSummary, 
 	}
 	defer rows.Close()
 	out := &spendSummary{ProjectID: pid, Month: now.Format("2006-01"), Kinds: []spendKindSummary{},
-		CostNote: "Dollar amounts cover scheduled rank checks and confirmed DataForSEO backlink charges. Other refreshes count as calls. Unconfirmed backlink costs are reserved separately."}
+		CostNote: "Dollar amounts cover scheduled rank checks and confirmed DataForSEO backlink and inventory charges. Other refreshes count as calls. Unconfirmed import costs are reserved separately."}
 	for rows.Next() {
 		var item spendKindSummary
 		if err := rows.Scan(&item.Kind, &item.ProviderCalls, &item.CacheHits, &item.ChargedUSD); err != nil {

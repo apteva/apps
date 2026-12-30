@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestDomainRankOverviewInput_OmitsLanguageCode(t *testing.T) {
+func TestDomainRankOverviewInput_SelectsOneMarket(t *testing.T) {
 	locationCode := int64(2840)
 	input := domainRankOverviewInput(&Domain{Host: "marcoschwartz.com"}, &SEOLocation{
 		LocationCode: &locationCode,
@@ -23,8 +23,8 @@ func TestDomainRankOverviewInput_OmitsLanguageCode(t *testing.T) {
 	if got := input["location_code"]; got != locationCode {
 		t.Fatalf("location_code = %v, want %d", got, locationCode)
 	}
-	if _, ok := input["language_code"]; ok {
-		t.Fatal("domain_rank_overview input must not include language_code")
+	if input["language_code"] != "en" || input["limit"] != 1 {
+		t.Fatal("domain_rank_overview input must scope the overview to the same language as ranked_keywords")
 	}
 }
 

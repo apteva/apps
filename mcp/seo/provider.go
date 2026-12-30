@@ -17,7 +17,7 @@ type providerAdapter interface {
 	Slug() string
 	ConnectionID() int64
 	SyncLocations(*sdk.AppCtx) (any, error)
-	RefreshDomain(*sdk.AppCtx, *Domain, *SEOLocation) (any, error)
+	RefreshDomain(*sdk.AppCtx, *Domain, *SEOLocation, freshness) (any, error)
 	RefreshKeyword(*sdk.AppCtx, *Keyword, *SEOLocation) (any, error)
 	RefreshBacklinks(*sdk.AppCtx, *Domain, map[string]any) (any, error)
 	SERPSearch(*sdk.AppCtx, string, string, *SEOLocation, int, string) (*providerSERPResponse, error)
@@ -106,8 +106,8 @@ func (p *dataForSEOProvider) ConnectionID() int64 { return p.connID }
 func (p *dataForSEOProvider) SyncLocations(ctx *sdk.AppCtx) (any, error) {
 	return syncDataForSEOLocations(ctx, p.connID)
 }
-func (p *dataForSEOProvider) RefreshDomain(ctx *sdk.AppCtx, d *Domain, loc *SEOLocation) (any, error) {
-	return refreshDomainViaDataForSEO(ctx, p.connID, d, loc)
+func (p *dataForSEOProvider) RefreshDomain(ctx *sdk.AppCtx, d *Domain, loc *SEOLocation, f freshness) (any, error) {
+	return refreshInventory(ctx, d, loc, f)
 }
 func (p *dataForSEOProvider) RefreshKeyword(ctx *sdk.AppCtx, k *Keyword, loc *SEOLocation) (any, error) {
 	return refreshKeywordViaDataForSEO(ctx, p.connID, k, loc)
