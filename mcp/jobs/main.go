@@ -566,6 +566,10 @@ type Job struct {
 	PausedAt     string `json:"paused_at,omitempty"`
 	LeaseToken   string `json:"-"`
 	ScheduleSeed string `json:"-"`
+
+	// Set while dispatching; see alerts.go.
+	startedLate bool
+	lateAlert   *alertEvent
 }
 
 type JobRun struct {
@@ -1231,6 +1235,7 @@ func dispatchOne(ctx context.Context, app *sdk.AppCtx, j *Job) error {
 	if runID == 0 {
 		return nil
 	}
+	emitAlert(app, j, j.lateAlert)
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	leaseDone := make(chan struct{})
 	go renewLease(runCtx, db, j, cancel, leaseDone)
@@ -1306,6 +1311,15 @@ func dispatchOne(ctx context.Context, app *sdk.AppCtx, j *Job) error {
 		return fmt.Errorf("finalize schedule: %w", err)
 	}
 	updated := err == nil
+	var alerts []*alertEvent
+	if updated {
+		if alerts, err = recordOutcome(finalCtx, tx, j, status, started, finished, failedAttempt{
+			err: errStr, httpStatus: code, attempt: attempt, runStatus: finalStatus,
+			nextRun: nextRun, willRetry: nextAttempt > 0 && finalStatus == "pending",
+		}); err != nil {
+			return fmt.Errorf("record alerts: %w", err)
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("commit outcome: %w", err)
 	}
@@ -1315,6 +1329,9 @@ func dispatchOne(ctx context.Context, app *sdk.AppCtx, j *Job) error {
 			payload = map[string]any{"id": j.ParentJobID, "manual_run_id": j.ID, "manual_run_status": finalStatus}
 		}
 		app.EmitWithProject("job.updated", j.ProjectID, payload)
+		for _, ev := range alerts {
+			emitAlert(app, j, ev)
+		}
 	}
 	return nil
 }

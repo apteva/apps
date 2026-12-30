@@ -131,7 +131,9 @@ func dbResumeJob(db *sql.DB, pid string, id int64, parents ...context.Context) (
 	} else {
 		// Pending without a pause is a no-op; a running attempt with a pause
 		// request simply drops the request and re-arms normally on finalize.
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET paused_at=NULL,updated_at=? WHERE id=? AND project_id=? AND status='running' AND paused_at IS NOT NULL`, stamp, id, pid); err != nil {
+		// next_run_at moves to now so that, if the owner crashed, reclaiming the
+		// row does not report the paused time as a late start.
+		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET paused_at=NULL,next_run_at=?,updated_at=? WHERE id=? AND project_id=? AND status='running' AND paused_at IS NOT NULL`, stamp, stamp, id, pid); err != nil {
 			return nil, err
 		}
 	}

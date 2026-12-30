@@ -261,7 +261,15 @@ func beginAttempt(ctx context.Context, db *sql.DB, j *Job, started time.Time) (i
 	if j.ParentJobID != 0 {
 		logID = j.ParentJobID
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE job_runs SET status='interrupted',finished_at=?,error='Lease expired; delivery outcome is unknown' WHERE project_id=? AND execution_job_id=? AND status='running' AND lease_token<>?`, started.Format(time.RFC3339Nano), j.ProjectID, j.ID, j.LeaseToken); err != nil {
+	cut, err := tx.ExecContext(ctx, `UPDATE job_runs SET status='interrupted',finished_at=?,error='Lease expired; delivery outcome is unknown' WHERE project_id=? AND execution_job_id=? AND status='running' AND lease_token<>?`, started.Format(time.RFC3339Nano), j.ProjectID, j.ID, j.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	interrupted, err := cut.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if j.lateAlert, err = recordLateStart(ctx, tx, j, interrupted > 0, started); err != nil {
 		return 0, err
 	}
 	var nextRunID int64

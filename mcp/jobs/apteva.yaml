@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: jobs
 display_name: Jobs
-version: 0.2.0
+version: 0.3.0
 description: |
   Scheduled-job runner. Other apps (and agents) enqueue work to be
   delivered later — once at a future time, on an interval, on a cron
@@ -69,6 +69,25 @@ provides:
     - name: jobs_preview
       requires: jobs.read
       description: Preview deterministic randomized schedule occurrences.
+  publishes:
+    - name: job.failed
+      description: "A job's run failed. Carries name, error, consecutive_failures and will_retry. Sent on the first failure, when the job gives up for good, and otherwise at widening intervals (1h up to 23h) while it keeps failing."
+    - name: job.missed
+      description: "A run started more than 2 minutes late, or was skipped. Carries name, reason, expected_at, actual_at (late starts only) and skipped_runs. Paused time never counts. Repeats are limited."
+    - name: job.recovered
+      description: "A failing job succeeded again. Carries name, consecutive_failures, failing_since and recovered_at."
+    - name: job.updated
+      description: "An attempt finished, including every retry. For live views; use job.failed for alerts."
+    - name: job.scheduled
+      description: "A job was created."
+    - name: job.queued
+      description: "A manual run was queued."
+    - name: job.paused
+      description: "A job was paused."
+    - name: job.resumed
+      description: "A paused job was resumed."
+    - name: job.cancelled
+      description: "A job was cancelled."
   ui_panels:
     - slot: project.page
       label: Jobs

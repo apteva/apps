@@ -477,19 +477,22 @@ func TestPause_QueuedManualRunHeldWithParent(t *testing.T) {
 	}
 }
 
-func TestMigration005KeepsExistingJobsActive(t *testing.T) {
+func TestMigrationsKeepExistingJobsActive(t *testing.T) {
 	t.Setenv("APTEVA_PROJECT_ID", "test-proj")
 	db := fileDB(t, 4)
 	if _, err := db.Exec(`INSERT INTO jobs(id,project_id,name,schedule_kind,every_seconds,timezone,target_kind,target_json,status,next_run_at,scheduled_for) VALUES(1,'test-proj','old','every',60,'UTC','event','{"kind":"event","instance_id":1,"message":"x"}','pending',?,?)`, time.Now().Add(-time.Minute).UTC().Format(time.RFC3339), time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
-	paths, _ := filepath.Glob("migrations/005*")
-	if len(paths) != 1 {
-		t.Fatalf("migration 005 missing: %v", paths)
-	}
-	b, _ := os.ReadFile(paths[0])
-	if _, err := db.Exec(string(b)); err != nil {
-		t.Fatal(err)
+	// 006 as well: the current dispatcher needs the full schema.
+	for _, pattern := range []string{"migrations/005*", "migrations/006*"} {
+		paths, _ := filepath.Glob(pattern)
+		if len(paths) != 1 {
+			t.Fatalf("%s: %v", pattern, paths)
+		}
+		b, _ := os.ReadFile(paths[0])
+		if _, err := db.Exec(string(b)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	j, err := dbGetJob(db, "test-proj", 1)
 	if err != nil || j.Status != "pending" || j.Paused {

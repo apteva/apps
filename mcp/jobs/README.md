@@ -120,6 +120,23 @@ POST /api/apps/jobs/jobs?project_id=proj-1
 - Delivery is **at least once**. A process failure after a recipient acts but before Jobs commits can cause a retry. Recipients should deduplicate using the supplied occurrence key. `idempotency_key` identifies delivery attempts; it does not deduplicate job creation. Cancellation cannot undo work already accepted by a recipient.
 - The installation has one execution pool (default 8, max 50), shared fairly across stored project partitions including `""`. Capacity is acquired before claims; ten-minute claims renew every 15 seconds. HTTP requests are capped at five minutes and platform calls at ten minutes. Shutdown cancels network I/O and records an interrupted outcome using a bounded finalization context.
 
+## Alert events
+
+Subscribe to these to learn about problems. `job.updated` fires on every attempt and is meant for live views.
+
+| Event | When | Main fields |
+|---|---|---|
+| `job.failed` | A failed attempt | `error`, `consecutive_failures`, `failing_since`, `failed_at`, `attempt`, `will_retry`, `next_run_at`, `http_status` |
+| `job.missed` | A run started over 2 minutes late, or was skipped | `reason`, `expected_at`, `actual_at`, `late_seconds`, `skipped_runs`, `consecutive_missed` |
+| `job.recovered` | The first success after a failure | `consecutive_failures`, `failing_since`, `recovered_at` |
+
+All carry `id`, `name`, `status`, `owner_app` and `owner_instance`, plus `manual_run_id` for a `run-now`. A manual run shares its job's failure count, so a successful one ends the failure.
+
+- **Repeats.** `job.failed` is sent on the first failed attempt, then after gaps of 1, 2, 4, 8, 16 and then 23 hours while the job keeps failing. A job that gives up for good (`status: "failed"`) is always reported. `job.missed` uses the same gaps. The state is stored, so a restart does not repeat alerts. A job that alternates between failing and succeeding sends `job.failed` and `job.recovered` each time.
+- **Interrupted attempts** (Jobs shutting down mid-run) are neither a failure nor a recovery.
+- **`job.missed` reasons.** `late`: started late, for example after downtime. `interrupted`: a run was cut off by a crash and started again. `skipped`: `cron` times passed while the previous successful run was still going; it has no `actual_at`. Times lost to a failing run and its retries are covered by `job.failed`. Paused time never counts.
+- **Limit.** Jobs cannot report its own outage. `job.missed` arrives only once Jobs is running again, so a separate outside check is still needed. Events are best-effort and are not resent if the platform is unreachable.
+
 ## Scope, authorization and private data
 
 Global installations accept authenticated MCP project scope, including an explicitly empty project for global work. MCP `jobs_schedule` preserves the SDK's trusted caller identity; model-supplied project/owner fields cannot replace it. Agent ownership and the current `jobs.schedule` grant are rechecked before deferred delivery. The scheduling grant authorizes use of Jobs' configured target capabilities. Sibling app calls remain authorized by the platform broker. Reserved routing metadata in target input is replaced; event targets must belong to the stored job project.
