@@ -36,8 +36,11 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: media-studio
 display_name: Media Studio
-version: 0.13.0
+version: 0.13.1
 description: |
+  v0.13.1 corrects HeyGen Avatar 6 and Turbo cost estimates at 1080p and
+  2K. Select Fast in the avatar panel or set options.service_tier to fast
+  for twice the standard rate. Standard billing remains the default.
   v0.13.0 brings Eleven Music v2.5 and legacy v1, Mureka V9.6, Lyria 4
   and Suno to the Music tab and shared media tools. Includes queued tracks,
   composition plans and Lyria edits. Requires updated music integrations
@@ -265,7 +268,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: media-studio/v0.13.0
+    ref: media-studio/v0.13.1
     entry: mcp/media-studio
   port: 8080
   health_check: /health
@@ -449,7 +452,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				},
 				"options": map[string]any{
 					"type":        "object",
-					"description": "Per-provider extras. Images default to JPEG below 2 MB. output_format (png|jpeg|webp) can override the format and guarantees final stored bytes match it even when the provider returns something different. Music supports instrumental, lyrics, style, create_plan, source_composition_plan, composition_plan, seed, source_audio (storage:N) and edit_generation_id. Other extras include background, lyrics, style, seed, image_storage_id, background_url, fast, …",
+					"description": "Per-provider extras. Images default to JPEG below 2 MB. output_format (png|jpeg|webp) can override the format and guarantees final stored bytes match it even when the provider returns something different. Music supports instrumental, lyrics, style, create_plan, source_composition_plan, composition_plan, seed, source_audio (storage:N) and edit_generation_id. HeyGen Avatar 6 and Turbo accept service_tier (default or fast). Fast costs twice the standard rate. Other extras include background, lyrics, style, seed, image_storage_id, background_url, fast, …",
 				},
 			}, []string{"kind"}),
 			Handler: a.toolMediaGenerate,

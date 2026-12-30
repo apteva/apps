@@ -260,6 +260,7 @@ export function uploadValidationError(
 export interface HeyGenEngineProfile {
   label: string;
   resolutions?: string[];
+  usdPerMinute?: Record<string, number>;
   motionPrompt: boolean;
   maxMotionPromptChars?: number;
   /** "top" = expressiveness high/medium/low, "engine" = motion_expressiveness default/less. */
@@ -270,6 +271,7 @@ export interface HeyGenEngineProfile {
 export const HEYGEN_ENGINE_PROFILES: Record<string, HeyGenEngineProfile> = {
   "heygen-avatar-6": {
     label: "Avatar 6",
+    usdPerMinute: { "1080p": 6, "2k": 8.70 },
     resolutions: ["1080p", "2k"],
     motionPrompt: true,
     maxMotionPromptChars: 1200,
@@ -278,6 +280,7 @@ export const HEYGEN_ENGINE_PROFILES: Record<string, HeyGenEngineProfile> = {
   },
   "heygen-avatar-6-turbo": {
     label: "Avatar 6 Turbo",
+    usdPerMinute: { "1080p": 3, "2k": 5.25 },
     resolutions: ["1080p", "2k"],
     motionPrompt: true,
     maxMotionPromptChars: 1200,
@@ -355,15 +358,21 @@ export function heygenEngineBlocked(
   return !heygenEngineChoices(look).includes(engine);
 }
 
+export function heygenSupportsFast(engine: string): boolean {
+  return engine === "heygen-avatar-6" || engine === "heygen-avatar-6-turbo";
+}
+
 /** HeyGen request options for the selected engine and motion settings. */
 export function heygenAvatarEngineOptions(
   engine: string,
   motionPrompt: string,
   expressiveness: string,
+  fast = false,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (engine === "auto") return out;
   out.engine = { type: engine };
+  if (fast && heygenSupportsFast(engine)) out.service_tier = "fast";
   const motion = heygenEngineMotion(engine);
   const prompt = motionPrompt.trim();
   if (motion.prompt && prompt) out.motion_prompt = prompt;
@@ -376,17 +385,19 @@ export function heygenAvatarEngineOptions(
 
 /**
  * Estimated HeyGen API cost in USD, or 0 when there is no known rate
- * (Avatar 6 standard, 2K, unknown engines). Mirrors heygenAvatarQuote.
+ * for this engine and resolution. Mirrors heygenAvatarQuote.
  */
 export function estimateHeyGenAvatarCostUSD(
   seconds: number,
   engine: string,
   avatarType: string | undefined,
   resolution: string,
+  fast = false,
 ): number {
   if (seconds <= 0) return 0;
   const res = resolution.toLowerCase();
-  if (engine === "heygen-avatar-6-turbo") return res === "1080p" ? seconds * 0.05 : 0;
+  const prices = HEYGEN_ENGINE_PROFILES[engine]?.usdPerMinute;
+  if (prices) return seconds * (prices[res] ?? 0) * (fast && heygenSupportsFast(engine) ? 2 : 1) / 60;
   if (!["auto", "avatar_iii", "avatar_iv", "avatar_v"].includes(engine)) return 0;
   const type = avatarType || "photo_avatar";
   let rate = type === "studio_avatar" || type === "digital_twin" ? 0.0667 : 0.05;

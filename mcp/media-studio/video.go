@@ -245,7 +245,14 @@ func (a *App) handleAsyncQueueResponse(ctx *sdk.AppCtx, kind, role, providerSlug
 	}
 }
 
-// heygenAvatarQuote estimates API-key billing for HeyGen Avatar IV/V
+// Standard API rates in USD per minute, prorated by output duration.
+// https://help.heygen.com/en/articles/10060327-heygen-api-pricing-credits-explained
+var heygenAvatar6USDPerMinute = map[string]map[string]float64{
+	"heygen-avatar-6":       {"1080p": 6, "2k": 8.70},
+	"heygen-avatar-6-turbo": {"1080p": 3, "2k": 5.25},
+}
+
+// heygenAvatarQuote estimates API-key billing for HeyGen avatar
 // renders. HeyGen bills this path by output duration; before completion
 // we only have the script, so callers may pass options.estimated_duration_seconds
 // from the UI and we otherwise estimate speech at about 150 wpm.
@@ -263,18 +270,22 @@ func heygenAvatarQuote(providerSlug string, args map[string]any) float64 {
 	}
 	avatarType := strArg(opts, "avatar_type", "photo_avatar")
 	resolution := strings.ToLower(strArg(opts, "resolution", "1080p"))
-	switch engine := heygenEngineType(heygenEngineConfig(opts["engine"])); engine {
+	engine := heygenEngineType(heygenEngineConfig(opts["engine"]))
+	tier, err := heygenServiceTier(opts, engine)
+	if err != nil {
+		return 0
+	}
+	if prices, ok := heygenAvatar6USDPerMinute[engine]; ok {
+		perMinute := prices[resolution] // zero for unsupported resolutions
+		if tier == "fast" {
+			perMinute *= 2
+		}
+		return seconds * perMinute / 60
+	}
+	switch engine {
 	case "", "avatar_iii", "avatar_iv", "avatar_v":
 		// Classic per-avatar-type rates below.
-	case "heygen-avatar-6-turbo":
-		// Published "from $0.05/sec"; only the 1080p rate is known.
-		if resolution == "1080p" {
-			return seconds * 0.05
-		}
-		return 0
 	default:
-		// Avatar 6 standard, 2K and engines without published rates:
-		// return no quote rather than a guessed price.
 		return 0
 	}
 	rate := 0.05
