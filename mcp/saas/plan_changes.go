@@ -570,6 +570,9 @@ func (a *App) finalizePlanChange(ctx *sdk.AppCtx, pid, changeID string) error {
 	if err := a.removeObsoletePlanAccess(ctx, pid, acct, fromPlan, targetPlan); err != nil {
 		return err
 	}
+	// Usage up to now belongs to the old plan (v0.22.0). Best effort: when the
+	// new plan has the same metered source it goes on from the same total.
+	a.meterAccount(ctx, pid, acct)
 	if err := dbAccountCompletePlanChange(ctx.AppDB(), pid, acct.ID, targetPlan.Key, change); err != nil {
 		return err
 	}
@@ -838,6 +841,9 @@ func dbAccountCompletePlanChange(db *sql.DB, pid, accountID, targetPlan string, 
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM saas_quota_states WHERE project_id=? AND account_id=?`, pid, accountID); err != nil {
+		return err
+	}
+	if err := dbMeteredForgetUnlinked(tx, pid, targetPlan, accountID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE saas_plan_changes SET status='applied',stage='completed',last_error='',lease_until=NULL,next_attempt_at=NULL,completed_at=COALESCE(completed_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?`, pid, change.ID); err != nil {

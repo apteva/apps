@@ -150,7 +150,8 @@ func (p *includedStub) CallAppResult(appName, tool string, input map[string]any,
 		body = map[string]any{"lots": p.listLots(unit)}
 	case "credits:credits_reserve":
 		if id, ok := p.byRef[unit+"|"+strFromAny(input["reference"])]; ok && strFromAny(input["reference"]) != "" {
-			body = map[string]any{"hold_id": id, "available_after": p.available(unit)}
+			body = map[string]any{"hold_id": id, "available_after": p.available(unit), "replayed": true,
+				"hold": map[string]any{"id": id, "amount": p.holds[id].amount, "status": p.holds[id].status}}
 			break
 		}
 		amount := int64FromAny(input["amount"])

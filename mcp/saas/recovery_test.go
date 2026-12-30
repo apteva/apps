@@ -239,7 +239,7 @@ func TestFulfillmentScrubCheckpointsAndPolicyInvalidation(t *testing.T) {
 func TestUsageFreshnessCanBeStricterThanDefault(t *testing.T) {
 	_, db := newTestCtx(t, &platformStub{})
 	defer db.Close()
-	src, err := dbUsageSourceUpsert(db, "proj-test", map[string]any{"plan_key": "free", "app_name": "storage", "tool_name": "usage", "metadata": map[string]any{"freshness_seconds": 30}})
+	src, err := dbUsageSourceUpsert(db, "proj-test", map[string]any{"plan_key": "free", "app_name": "storage", "tool_name": "usage", "metadata": map[string]any{"freshness_seconds": 30}}, meteredLink{})
 	if err != nil {
 		t.Fatal(err)
 	}
