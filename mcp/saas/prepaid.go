@@ -768,6 +768,20 @@ func denyUsage(status int, errorType, reason, code string) map[string]any {
 }
 
 func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.authorizeUsage(ctx, args, authorizeOpts{})
+}
+
+type authorizeOpts struct {
+	// PastUsage: the usage already happened (metered sources), so an account
+	// that is no longer active still pays for it.
+	PastUsage bool
+	// Replay: this request id may have been authorized before a crash. An
+	// allowance hold it left behind is found again, instead of reading the
+	// allowance as used up and pricing its units from the wallet.
+	Replay bool
+}
+
+func (a *App) authorizeUsage(ctx *sdk.AppCtx, args map[string]any, opts authorizeOpts) (map[string]any, error) {
 	pid, err := requireProject(ctx, args)
 	if err != nil {
 		return nil, err
@@ -788,7 +802,7 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if snap == nil {
 		return denyUsage(http.StatusForbidden, "permission_error", "account not found", "no_account"), nil
 	}
-	if snap.Status != StatusActive {
+	if snap.Status != StatusActive && !opts.PastUsage {
 		return denyUsage(http.StatusForbidden, "permission_error", "account is "+snap.Status, "account_"+snap.Status), nil
 	}
 	sourceApp := firstNonEmpty(strings.TrimSpace(strArg(args, "source_app")), "llm")
@@ -839,7 +853,7 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 	var incHold, incTaken, incRemaining int64
 	if included != nil && quantity > 0 {
 		a.ensureIncludedIfDue(ctx, pid, accountID, snap.IncludedNextCheck)
-		incHold, incTaken, incRemaining, err = a.holdIncludedUsage(ctx, pid, accountID, included, quantity, reference, scope, holdTTL)
+		incHold, incTaken, incRemaining, err = a.holdIncludedUsage(ctx, pid, accountID, included, quantity, reference, scope, holdTTL, opts.Replay)
 		if err != nil {
 			return nil, err
 		}
@@ -987,7 +1001,7 @@ const (
 
 // holdIncludedUsage holds up to quantity units from the allowance wallet. It
 // returns the hold, the units held and the units that were available.
-func (a *App) holdIncludedUsage(ctx *sdk.AppCtx, pid, accountID string, item *includedUsageItem, quantity int64, reference, scope string, ttlSeconds int64) (int64, int64, int64, error) {
+func (a *App) holdIncludedUsage(ctx *sdk.AppCtx, pid, accountID string, item *includedUsageItem, quantity int64, reference, scope string, ttlSeconds int64, replay bool) (int64, int64, int64, error) {
 	var wallet map[string]any
 	if err := ctx.PlatformAPI().CallAppResult("credits", "credits_wallet_get", walletRef(pid, accountID, item.Unit), &wallet); err != nil {
 		return 0, 0, 0, fmt.Errorf("credits wallet %s: %w", item.Unit, err)
@@ -1000,6 +1014,9 @@ func (a *App) holdIncludedUsage(ctx *sdk.AppCtx, pid, accountID string, item *in
 	take := quantity
 	if take > available {
 		take = available
+	}
+	if take <= 0 && replay {
+		take = 1 // look for the hold; Credits refuses this when there is none
 	}
 	if take <= 0 {
 		return 0, 0, available, nil
@@ -1015,10 +1032,12 @@ func (a *App) holdIncludedUsage(ctx *sdk.AppCtx, pid, accountID string, item *in
 		input["ttl_seconds"] = ttlSeconds
 	}
 	var reserve struct {
-		Denied bool  `json:"denied"`
-		HoldID int64 `json:"hold_id"`
-		Hold   *struct {
-			ID int64 `json:"id"`
+		Denied   bool  `json:"denied"`
+		Replayed bool  `json:"replayed"`
+		HoldID   int64 `json:"hold_id"`
+		Hold     *struct {
+			ID     int64 `json:"id"`
+			Amount int64 `json:"amount"`
 		} `json:"hold"`
 	}
 	if err := ctx.PlatformAPI().CallAppResult("credits", "credits_reserve", input, &reserve); err != nil {
@@ -1032,6 +1051,9 @@ func (a *App) holdIncludedUsage(ctx *sdk.AppCtx, pid, accountID string, item *in
 		// The balance moved since it was read (another request, or a cap);
 		// the rest is priced from the paid wallet.
 		return 0, 0, available, nil
+	}
+	if reserve.Replayed && reserve.Hold != nil && reserve.Hold.Amount > 0 {
+		take = reserve.Hold.Amount
 	}
 	return holdID, take, available, nil
 }
@@ -1650,6 +1672,9 @@ func (a *App) handleCreditsTopupPaid(ctx *sdk.AppCtx, event sdk.Event) error {
 	if acct == nil {
 		return nil
 	}
+	// Cancels the delayed credit_grace_ended actions right away; the
+	// credit-grace worker does the same check every minute.
+	a.creditToppedUp(ctx, pid, acct.ID)
 	topupID := int64FromAny(event.Data["topup_id"])
 	unit := strFromAny(event.Data["unit"])
 	paid := formatAmountCents(int64FromAny(event.Data["price_cents"]), firstNonEmpty(strFromAny(event.Data["currency"]), unit))

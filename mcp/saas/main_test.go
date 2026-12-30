@@ -354,8 +354,8 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Name != "saas" {
 		t.Errorf("manifest.Name=%q, want saas", m.Name)
 	}
-	if m.Version != "0.21.2" {
-		t.Errorf("manifest.Version=%q, want 0.21.0", m.Version)
+	if m.Version != "0.22.0" {
+		t.Errorf("manifest.Version=%q, want 0.22.0", m.Version)
 	}
 	if !m.Requires.DynamicAppCalls {
 		t.Error("manifest should allow dynamic app calls for configured usage sources")

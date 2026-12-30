@@ -379,7 +379,9 @@ Later lifecycle actions can use stored metadata:
 
 Supported lifecycle events are `account_active`, `account_past_due`,
 `account_suspended`, `account_resumed`, `account_cancelled`, `plan_upgraded`,
-`plan_downgraded`, and `plan_changed`.
+`plan_downgraded`, and `plan_changed`. Metered plans also have
+`credit_exhausted`, `credit_grace_ended` and `credit_restored` (see Metered
+Usage Sources).
 
 Fulfillment inputs and outputs are persisted as `redacted` by default. Common
 credential fields are removed recursively, and actions can name additional
@@ -540,6 +542,78 @@ payloads include the account, customer, plan, feature, quantity, limit,
 percentage, threshold, and previous/current state. Quotas remain scoped to a
 SaaS account (tenant); `auth_user_id` identifies its owner but does not make
 the quota user-specific.
+
+## Metered Usage Sources (0.22.0)
+
+A usage source marked `metered` is charged, not only compared with limits. No
+billing Function per product is needed:
+
+```json
+{
+  "plan_key": "phone",
+  "app_name": "hosting",
+  "tool_name": "rental_totals",
+  "read_path": "minutes",
+  "metered": true,
+  "meter": "phone:minutes",
+  "meter_source_app": "phones"
+}
+```
+
+`meter_source_app` (default: `app_name`) and `meter` name a meter of the plan
+that has only a `unit_price_id`. The plan needs a wallet (prepaid, or
+`credits_unit`). Omitted `metered`, `count_only`, `meter` and
+`meter_source_app` keep their stored value.
+
+**The source must return a running total per account that never goes down**,
+including resources that were already released. Every minute SaaS charges the
+new total minus the last charged total: included usage first, then the wallet.
+
+- The first reading only sets the starting point. A new account is read when
+  it is created. A changed `read_path` or `call_args`, or time in which the
+  source was not metered, also starts from a new reading.
+- Parts of a unit are charged once the unit is complete.
+- A total that goes down charges nothing and raises an error. Charging goes on
+  when the total is above the last charged one again, or after
+  `saas_metered_usage_reset` takes the next reading as a new starting point.
+- A failed or unreadable reading charges nothing; the next good one catches up.
+- `saas.usage.metering_failed` is sent once per problem: at once for a lower
+  total, a refused charge or a missing price, and after 5 failures in a row
+  for a source or Credits that does not answer.
+- Each charge is saved before Credits is called, with a fixed request id, and
+  the new total is saved together with the result. A crash in between is
+  finished with the same id, so nothing is charged twice or skipped.
+- Suspended accounts are still charged. Cancelled ones are read for one more
+  hour (up to a day while the source fails), so the final minutes are charged.
+  A plan change charges the last minutes at the old price first.
+
+### When credit runs out
+
+SaaS charges the whole units the account can pay for. The rest stays due and
+is taken from the next top-up. The plan's `credit_exhausted` actions run at
+once. Set `credit_grace_minutes` in the plan metadata to run
+`credit_grace_ended` actions that long after. A top-up that pays for at least
+one unit cancels them; the balance is read again right before they run, and
+they wait while it cannot be read. `credit_restored` actions then run, for
+example to resume a paused service. If the usage still due uses up the top-up,
+credit runs out again and a new delay starts.
+
+Actions get `{{credit.meter}}`, `{{credit.exhausted_at}}` and
+`{{credit.grace_ends_at}}`. Failed ones are retried. The events are
+`saas.credit.exhausted`, `saas.credit.grace_ended` and `saas.credit.restored`.
+
+A frozen wallet, a spending cap or an add-on rule is not a lack of credit:
+those charges are refused and reported, the usage stays due, and no credit
+actions run.
+
+### Count only
+
+`count_only: true` records what would be charged, including the use of the
+allowance, without charging it or running credit actions.
+`saas_metered_usage_get` returns the sums (`totals.counted`, and `since`) to
+compare with an existing billing Function. Setting `count_only: false` charges
+only what comes after the last counted total. Turn the old Function off first,
+or both will charge.
 
 ## Account and Billing Reporting
 

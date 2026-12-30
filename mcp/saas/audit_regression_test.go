@@ -141,7 +141,7 @@ func TestAuditUsageSourceFreshnessOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := dbUsageSourceUpsert(db, "proj-test", map[string]any{"plan_key": "free", "app_name": "storage", "tool_name": "usage", "metadata": map[string]any{"freshness_seconds": 3600}})
+	src, err := dbUsageSourceUpsert(db, "proj-test", map[string]any{"plan_key": "free", "app_name": "storage", "tool_name": "usage", "metadata": map[string]any{"freshness_seconds": 3600}}, meteredLink{})
 	if err != nil {
 		t.Fatal(err)
 	}

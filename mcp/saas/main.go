@@ -114,8 +114,20 @@ func (a *App) Workers() []sdk.Worker {
 			if projectID(ctx, nil) == "" {
 				return nil
 			}
-			_, err := a.toolUsageSync(ctx, map[string]any{})
+			_, err := a.syncUsage(ctx, map[string]any{}, true)
 			return err
+		},
+	}, {
+		Name:     "metered-usage",
+		Schedule: "@every 60s",
+		Run: func(_ context.Context, ctx *sdk.AppCtx) error {
+			return a.runMeteredUsage(ctx)
+		},
+	}, {
+		Name:     "credit-grace",
+		Schedule: "@every 60s",
+		Run: func(_ context.Context, ctx *sdk.AppCtx) error {
+			return a.runCreditEpisodes(ctx)
 		},
 	}, {
 		Name:     "checkout-recovery",
@@ -206,7 +218,8 @@ func (a *App) MCPTools() []sdk.Tool {
 		}, []string{"key", "name"}), Handler: a.toolPlanUpsert},
 		{Name: "saas_plan_feature_add", Description: "Add a feature grant to a SaaS plan.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "feature_key": strSchema(), "grant_type": strSchema(), "metadata": objSchema()}, []string{"plan_key", "feature_key"}), Handler: a.toolPlanFeatureAdd},
 		{Name: "saas_plan_limit_set", Description: "Set a plan limit. reset_interval is deprecated and never applied (Entitlements stores it but does not reset usage); for a recurring allowance such as 60 minutes a month, use plan metadata included_usage.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "feature_key": strSchema(), "limit_value": intSchema(), "reset_interval": strSchema(), "metadata": objSchema()}, []string{"plan_key", "feature_key"}), Handler: a.toolPlanLimitSet},
-		{Name: "saas_plan_usage_source_add", Description: "Register a live usage source for a SaaS plan.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_plan_usage_source_add", Description: "Register a live usage source for a SaaS plan, read every minute. With metered=true the source reports a running total that never goes down, and its growth is charged against the plan meter meter_source_app (default: app_name) + meter: included usage first, then the wallet. The first reading only sets the starting point. count_only=true records what would be charged without charging (saas_metered_usage_get). metered, count_only, meter and meter_source_app keep their stored value when omitted.", InputSchema: schemaObject(map[string]any{
+			"metered": boolSchema(), "count_only": boolSchema(), "meter": strSchema(), "meter_source_app": strSchema(),
 			"plan_key": strSchema(), "app_name": strSchema(), "tool_name": strSchema(), "feature_prefix": strSchema(), "feature_key": strSchema(),
 			"read_path": strSchema(), "quantity_path": strSchema(), "call_args": objSchema(), "metadata": objSchema(),
 		}, []string{"plan_key", "app_name", "tool_name"}), Handler: a.toolPlanUsageSourceAdd},
@@ -269,6 +282,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	tools = append(tools, a.creditMCPTools()...)
 	tools = append(tools, sdk.Tool{Name: "saas_account_included_usage", Description: "Show an account's included usage for the current period per meter (included, used, remaining, resets_at) and its paid balance, e.g. \"42 of 60 free minutes left, resets 1 Dec\". Grants come from account activation, plan changes, paid renewals and the included-usage worker.", InputSchema: schemaObject(map[string]any{"account_id": strSchema()}, []string{"account_id"}), Handler: a.toolAccountIncludedUsage})
 	tools = append(tools, a.addonMCPTools()...)
+	tools = append(tools, a.meteredMCPTools()...)
 	return append(tools, a.prepaidMCPTools()...)
 }
 
@@ -349,9 +363,16 @@ type UsageSource struct {
 	AppName       string          `json:"app_name"`
 	ToolName      string          `json:"tool_name"`
 	FeaturePrefix string          `json:"feature_prefix,omitempty"`
-	Metadata      json.RawMessage `json:"metadata,omitempty"`
-	CreatedAt     string          `json:"created_at"`
-	UpdatedAt     string          `json:"updated_at"`
+	// Metered sources (v0.22.0) charge the growth of a running total against
+	// the plan meter MeterSourceApp + Meter; CountOnly records the charge
+	// without making it.
+	Metered        bool            `json:"metered,omitempty"`
+	CountOnly      bool            `json:"count_only,omitempty"`
+	MeterSourceApp string          `json:"meter_source_app,omitempty"`
+	Meter          string          `json:"meter,omitempty"`
+	Metadata       json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt      string          `json:"created_at"`
+	UpdatedAt      string          `json:"updated_at"`
 }
 
 type PlanAction struct {
@@ -839,7 +860,11 @@ func (a *App) toolPlanUsageSourceAdd(ctx *sdk.AppCtx, args map[string]any) (any,
 	if err != nil {
 		return nil, err
 	}
-	s, err := dbUsageSourceUpsert(ctx.AppDB(), pid, args)
+	link, err := a.meteredLinkFrom(ctx, pid, args)
+	if err != nil {
+		return nil, err
+	}
+	s, err := dbUsageSourceUpsert(ctx.AppDB(), pid, args, link)
 	if err != nil {
 		return nil, err
 	}
@@ -857,6 +882,9 @@ func (a *App) toolPlanActionAdd(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		}
 	} else if !validAddonEvent(normalizeFulfillmentEvent(strArg(args, "event"))) {
 		return nil, errors.New("add-on actions run on addon_activated, addon_cancelled or addon_grace_ended")
+	}
+	if err := validateCreditAction(ctx.AppDB(), pid, args); err != nil {
+		return nil, err
 	}
 	action, err := dbPlanActionInsert(ctx.AppDB(), pid, args)
 	if err != nil {
@@ -1188,6 +1216,13 @@ func (a *App) toolSubscriptionSync(ctx *sdk.AppCtx, args map[string]any) (any, e
 }
 
 func (a *App) toolUsageSync(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.syncUsage(ctx, args, false)
+}
+
+// syncUsage reads the accounts' usage sources. The usage-sync worker leaves
+// metered sources to the metered-usage worker, so a slow limit source never
+// delays a charge.
+func (a *App) syncUsage(ctx *sdk.AppCtx, args map[string]any, skipMetered bool) (any, error) {
 	pid, err := requireProject(ctx, args)
 	if err != nil {
 		return nil, err
@@ -1207,7 +1242,7 @@ func (a *App) toolUsageSync(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		if err != nil || acct == nil {
 			return nil, firstErr(err, errors.New("account not found"))
 		}
-		records, failed, syncErrors = a.syncAccountBatch(ctx, pid, []*Account{acct}, concurrency, timeout)
+		records, failed, syncErrors = a.syncAccountBatch(ctx, pid, []*Account{acct}, concurrency, timeout, skipMetered)
 		syncedAccounts = 1
 	} else {
 		statuses := []string{StatusActive, StatusPastDue}
@@ -1219,7 +1254,7 @@ func (a *App) toolUsageSync(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 			if pageErr != nil {
 				return nil, pageErr
 			}
-			pageRecords, pageFailed, pageErrors := a.syncAccountBatch(ctx, pid, page, concurrency, timeout)
+			pageRecords, pageFailed, pageErrors := a.syncAccountBatch(ctx, pid, page, concurrency, timeout, skipMetered)
 			syncedAccounts += len(page)
 			records += pageRecords
 			failed += pageFailed
@@ -1232,7 +1267,7 @@ func (a *App) toolUsageSync(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	return map[string]any{"synced_accounts": syncedAccounts, "records": records, "failed_sources": failed, "errors": syncErrors}, nil
 }
 
-func (a *App) syncAccountBatch(ctx *sdk.AppCtx, pid string, accounts []*Account, concurrency int, timeout time.Duration) (int, int, []string) {
+func (a *App) syncAccountBatch(ctx *sdk.AppCtx, pid string, accounts []*Account, concurrency int, timeout time.Duration, skipMetered bool) (int, int, []string) {
 	type syncResult struct {
 		records int
 		failed  int
@@ -1252,7 +1287,7 @@ func (a *App) syncAccountBatch(ctx *sdk.AppCtx, pid string, accounts []*Account,
 		go func() {
 			defer wg.Done()
 			for acct := range jobs {
-				records, failed, errs := a.syncAccountUsage(ctx, pid, acct, timeout)
+				records, failed, errs := a.syncAccountUsage(ctx, pid, acct, timeout, skipMetered)
 				results <- syncResult{records: records, failed: failed, errors: errs}
 			}
 		}()
@@ -1275,7 +1310,7 @@ func (a *App) syncAccountBatch(ctx *sdk.AppCtx, pid string, accounts []*Account,
 	return records, failed, syncErrors
 }
 
-func (a *App) syncAccountUsage(ctx *sdk.AppCtx, pid string, acct *Account, timeout time.Duration) (int, int, []string) {
+func (a *App) syncAccountUsage(ctx *sdk.AppCtx, pid string, acct *Account, timeout time.Duration, skipMetered bool) (int, int, []string) {
 	sources, err := dbUsageSources(ctx.AppDB(), pid, acct.PlanKey)
 	if err != nil {
 		return 0, 1, []string{acct.ID + ": " + err.Error()}
@@ -1283,12 +1318,21 @@ func (a *App) syncAccountUsage(ctx *sdk.AppCtx, pid string, acct *Account, timeo
 	records, failed, succeeded := 0, 0, 0
 	var syncErrors []string
 	for _, src := range sources {
-		cfg := parseUsageSourceConfig(src.Metadata)
-		input := map[string]any{"_project_id": pid, "account_id": acct.ID, "customer_id": acct.CustomerID, "auth_org_id": int64PtrValue(acct.AuthOrgID), "plan_key": acct.PlanKey}
-		for k, v := range expandUsageArgs(cfg.CallArgs, pid, acct) {
-			input[k] = v
+		if src.Metered {
+			if skipMetered {
+				continue
+			}
+			if n, err := a.syncMeteredSource(ctx, pid, acct, src, timeout); err != nil {
+				failed++
+				syncErrors = append(syncErrors, fmt.Sprintf("%s/%s.%s: %v", acct.ID, src.AppName, src.ToolName, err))
+			} else {
+				succeeded++
+				records += n
+			}
+			continue
 		}
-		out, callErr := callAppResultWithTimeout(ctx, src.AppName, src.ToolName, input, timeout)
+		cfg := parseUsageSourceConfig(src.Metadata)
+		out, callErr := callUsageSource(ctx, pid, acct, src, cfg, timeout)
 		var gauges []usageGauge
 		if callErr == nil {
 			gauges, callErr = usageGaugesFromResponse(src, cfg, out)
@@ -1322,6 +1366,14 @@ func (a *App) syncAccountUsage(ctx *sdk.AppCtx, pid string, acct *Account, timeo
 		_ = dbAccountSetLastError(ctx.AppDB(), pid, acct.ID, strings.Join(syncErrors, "; "))
 	}
 	return records, failed, syncErrors
+}
+
+func callUsageSource(ctx *sdk.AppCtx, pid string, acct *Account, src UsageSource, cfg usageSourceConfig, timeout time.Duration) (map[string]any, error) {
+	input := map[string]any{"_project_id": pid, "account_id": acct.ID, "customer_id": acct.CustomerID, "auth_org_id": int64PtrValue(acct.AuthOrgID), "plan_key": acct.PlanKey}
+	for k, v := range expandUsageArgs(cfg.CallArgs, pid, acct) {
+		input[k] = v
+	}
+	return callAppResultWithTimeout(ctx, src.AppName, src.ToolName, input, timeout)
 }
 
 func callAppResultWithTimeout(ctx *sdk.AppCtx, appName, toolName string, input map[string]any, timeout time.Duration) (map[string]any, error) {
@@ -3811,6 +3863,9 @@ func dbPlanUpsert(db *sql.DB, pid string, args map[string]any) (*Plan, error) {
 	if err := validateLifecyclePolicy(metadata); err != nil {
 		return nil, err
 	}
+	if err := validateCreditGrace(metadata); err != nil {
+		return nil, err
+	}
 	if err := validatePlanAuthOrg(db, pid, key, metadata); err != nil {
 		return nil, err
 	}
@@ -4142,7 +4197,7 @@ func dbPlanLimits(db *sql.DB, pid, planKey string) ([]PlanLimit, error) {
 	return out, rows.Err()
 }
 
-func dbUsageSourceUpsert(db *sql.DB, pid string, args map[string]any) (*UsageSource, error) {
+func dbUsageSourceUpsert(db *sql.DB, pid string, args map[string]any, link meteredLink) (*UsageSource, error) {
 	planKey, err := normalizeKey(strArg(args, "plan_key"))
 	if err != nil {
 		return nil, err
@@ -4167,14 +4222,22 @@ func dbUsageSourceUpsert(db *sql.DB, pid string, args map[string]any) (*UsageSou
 		meta["call_args"] = callArgs
 	}
 	_, err = db.Exec(`
-		INSERT INTO saas_usage_sources (project_id, plan_key, app_name, tool_name, feature_prefix, metadata_json)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO saas_usage_sources (project_id, plan_key, app_name, tool_name, feature_prefix, metered, count_only, meter_source_app, meter, metadata_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_id, plan_key, app_name, tool_name) DO UPDATE SET
 			feature_prefix=excluded.feature_prefix,
+			metered=excluded.metered,
+			count_only=excluded.count_only,
+			meter_source_app=excluded.meter_source_app,
+			meter=excluded.meter,
 			metadata_json=excluded.metadata_json,
 			updated_at=CURRENT_TIMESTAMP`,
-		pid, planKey, app, tool, strArg(args, "feature_prefix"), jsonOrEmpty(meta, "{}"))
+		pid, planKey, app, tool, strArg(args, "feature_prefix"), boolInt(link.Metered), boolInt(link.CountOnly), link.SourceApp, link.Meter, jsonOrEmpty(meta, "{}"))
 	if err != nil {
+		return nil, err
+	}
+	// Usage while a source was not metered is never charged later.
+	if err := dbMeteredForgetUnlinked(db, pid, planKey, ""); err != nil {
 		return nil, err
 	}
 	return dbUsageSourceGet(db, pid, planKey, app, tool)
@@ -4183,8 +4246,8 @@ func dbUsageSourceUpsert(db *sql.DB, pid string, args map[string]any) (*UsageSou
 func dbUsageSourceGet(db *sql.DB, pid, planKey, app, tool string) (*UsageSource, error) {
 	var s UsageSource
 	var meta string
-	err := db.QueryRow(`SELECT id, project_id, plan_key, app_name, tool_name, feature_prefix, metadata_json, created_at, updated_at FROM saas_usage_sources WHERE project_id=? AND plan_key=? AND app_name=? AND tool_name=?`, pid, planKey, app, tool).
-		Scan(&s.ID, &s.ProjectID, &s.PlanKey, &s.AppName, &s.ToolName, &s.FeaturePrefix, &meta, &s.CreatedAt, &s.UpdatedAt)
+	err := db.QueryRow(`SELECT id, project_id, plan_key, app_name, tool_name, feature_prefix, metered, count_only, meter_source_app, meter, metadata_json, created_at, updated_at FROM saas_usage_sources WHERE project_id=? AND plan_key=? AND app_name=? AND tool_name=?`, pid, planKey, app, tool).
+		Scan(&s.ID, &s.ProjectID, &s.PlanKey, &s.AppName, &s.ToolName, &s.FeaturePrefix, &s.Metered, &s.CountOnly, &s.MeterSourceApp, &s.Meter, &meta, &s.CreatedAt, &s.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -4193,7 +4256,7 @@ func dbUsageSourceGet(db *sql.DB, pid, planKey, app, tool string) (*UsageSource,
 }
 
 func dbUsageSources(db *sql.DB, pid, planKey string) ([]UsageSource, error) {
-	query := `SELECT id, project_id, plan_key, app_name, tool_name, feature_prefix, metadata_json, created_at, updated_at FROM saas_usage_sources WHERE project_id=?`
+	query := `SELECT id, project_id, plan_key, app_name, tool_name, feature_prefix, metered, count_only, meter_source_app, meter, metadata_json, created_at, updated_at FROM saas_usage_sources WHERE project_id=?`
 	args := []any{pid}
 	if planKey != "" {
 		query += ` AND plan_key=?`
@@ -4209,7 +4272,7 @@ func dbUsageSources(db *sql.DB, pid, planKey string) ([]UsageSource, error) {
 	for rows.Next() {
 		var s UsageSource
 		var meta string
-		if err := rows.Scan(&s.ID, &s.ProjectID, &s.PlanKey, &s.AppName, &s.ToolName, &s.FeaturePrefix, &meta, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.PlanKey, &s.AppName, &s.ToolName, &s.FeaturePrefix, &s.Metered, &s.CountOnly, &s.MeterSourceApp, &s.Meter, &meta, &s.CreatedAt, &s.UpdatedAt); err != nil {
 			return nil, err
 		}
 		s.Metadata = json.RawMessage(meta)

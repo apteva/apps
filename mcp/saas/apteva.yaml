@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.21.2
+version: 0.22.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -138,6 +138,12 @@ description: |
   active checkout and checkout.paid / invoice.paid events, and a
   fulfillment's stored output is written onto the current account metadata
   so it can no longer put checkout_status back to awaiting_payment.
+  v0.22.0 adds metered usage sources: a source marked metered reports a
+  running total that is read every minute, and its growth is charged against
+  a plan meter through authorize and settle, exactly once also after a crash.
+  When credit runs out the plan's credit_exhausted actions run, and its
+  credit_grace_ended actions after credit_grace_minutes unless the customer
+  tops up. count_only records what would be charged without charging.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -293,6 +299,18 @@ provides:
     - name: saas.addon.quantity_changed
       description: An account's add-on quantity changed (addon_quantity_changed actions ran).
       payload: {account_id: string, addon_key: string, quantity: integer, previous_quantity: integer}
+    - name: saas.credit.exhausted
+      description: A metered account cannot pay for more usage; the plan's credit_exhausted actions run.
+      payload: &credit_event_payload {account_id: string, episode_id: string, meter_source_app: string, meter: string, exhausted_at: string, grace_ends_at: string, restored_at: string}
+    - name: saas.credit.restored
+      description: A metered account has credit again; delayed actions that had not started are cancelled.
+      payload: *credit_event_payload
+    - name: saas.credit.grace_ended
+      description: A metered account did not top up in time and the plan's credit_grace_ended actions ran.
+      payload: *credit_event_payload
+    - name: saas.usage.metering_failed
+      description: Metered usage is not being charged - a total went down, a charge was refused, or readings or charges keep failing. Sent once per problem.
+      payload: {account_id: string, plan_key: string, app_name: string, tool_name: string, meter_source_app: string, meter: string, code: string, error: string, failure_count: integer}
     - name: saas.usage.exhausted
       description: An account's usage went past an allowance for the first time this period; rule is the add-on's pay, ask or pause.
       payload: {account_id: string, source_app: string, meter: string, unit: string, included: integer, period_start: string, resets_at: string, priced: boolean, addon_key: string, rule: string}
@@ -319,7 +337,13 @@ provides:
       description: Set a live usage limit for a SaaS plan.
       requires: saas.admin
     - name: saas_plan_usage_source_add
-      description: Register an app/tool plus response extraction config for live usage.
+      description: Register an app/tool plus response extraction config for live usage; metered charges the growth of a running total against a plan meter, count_only only records it.
+      requires: saas.admin
+    - name: saas_metered_usage_get
+      description: Show an account's metered usage - totals read and charged, quantity due, errors, and charges made or only counted.
+      requires: saas.read
+    - name: saas_metered_usage_reset
+      description: Take the next reading of an account's metered source as a new starting point.
       requires: saas.admin
     - name: saas_plan_action_add
       description: Register a generic fulfillment action with durable, configurable redaction that calls another app/tool or an integration on a SaaS lifecycle event.
