@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -71,11 +72,36 @@ func mobileCall(ctx *sdk.AppCtx, projectID, tool string, args map[string]any, ou
 	return ctx.PlatformAPI().CallAppResult(managedByMobile, tool, withProject(projectID, args), out)
 }
 
+// sweepTimeout bounds the sweep's questions to Mobile. A hung runner answers
+// after minutes, and tenants would stay active meanwhile.
+var sweepTimeout = 25 * time.Second
+
+// mobileCallSoon is mobileCall with sweepTimeout, for calls that are safe to
+// abandon. Opening a session is not: Mobile would keep one nobody knows.
+func mobileCallSoon(ctx *sdk.AppCtx, projectID, tool string, args map[string]any, out any) error {
+	if _, ok := ctx.PlatformAPI().(sdk.AppContextClient); !ok {
+		return mobileCall(ctx, projectID, tool, args, out)
+	}
+	c, cancel := context.WithTimeout(context.Background(), sweepTimeout)
+	defer cancel()
+	return sdk.CallAppResultContext(c, ctx.PlatformAPI(), managedByMobile, tool, withProject(projectID, args), out)
+}
+
+func mobileSessionSoon(ctx *sdk.AppCtx, projectID string, args map[string]any) (*mobileSessionInfo, error) {
+	var out struct {
+		Session mobileSessionInfo `json:"session"`
+	}
+	if err := mobileCallSoon(ctx, projectID, "mobile_session", args, &out); err != nil {
+		return nil, err
+	}
+	return &out.Session, nil
+}
+
 func mobileDevices(ctx *sdk.AppCtx, projectID string) (map[string]*mobileDeviceInfo, error) {
 	var out struct {
 		Devices []mobileDeviceInfo `json:"devices"`
 	}
-	if err := mobileCall(ctx, projectID, "mobile_devices", map[string]any{}, &out); err != nil {
+	if err := mobileCallSoon(ctx, projectID, "mobile_devices", map[string]any{}, &out); err != nil {
 		return nil, err
 	}
 	byID := map[string]*mobileDeviceInfo{}
@@ -780,8 +806,9 @@ func managedMachines(ctx *sdk.AppCtx) ([]*Machine, error) {
 }
 
 // refreshDevices records whether each phone is online, keeps the session of
-// every rented phone open, and marks a tenant degraded while its phone is
-// offline longer than degraded_after_minutes or held by someone else.
+// every rented phone open, and marks a tenant degraded from the first check
+// that does not find its phone usable, whatever the cause: callers bill
+// active tenants, so only a phone Hosting just saw working keeps one active.
 func (a *App) refreshDevices(ctx *sdk.AppCtx) {
 	machines, err := managedMachines(ctx)
 	if err != nil || len(machines) == 0 {
@@ -799,6 +826,9 @@ func (a *App) refreshDevices(ctx *sdk.AppCtx) {
 				_, _ = db.Exec(`UPDATE hosting_machines SET online=0, updated_at=CURRENT_TIMESTAMP WHERE id=?`, m.ID)
 				a.setQuietOffline(m.ID, true)
 				quiet++
+			}
+			if m.TenantID != "" {
+				a.holdRentedDevice(ctx, m, &phoneCheck{verdict: phoneUnknown, problem: "Mobile cannot be reached"})
 			}
 		}
 		ctx.Logger().Warn("hosting cannot reach Mobile; phones marked offline without alerts", "phones", quiet, "err", err)
@@ -829,7 +859,7 @@ func (a *App) refreshDevices(ctx *sdk.AppCtx) {
 		}
 		m.Online, m.LastSeenAt = online, seen
 		if m.TenantID != "" {
-			a.holdRentedDevice(ctx, m)
+			a.holdRentedDevice(ctx, m, nil)
 		}
 	}
 }
@@ -839,9 +869,26 @@ func (a *App) refreshDevices(ctx *sdk.AppCtx) {
 // release (or any run) that starts during its slow Mobile calls wins.
 const noRunOn = `NOT EXISTS (SELECT 1 FROM hosting_operations o WHERE o.status IN ('queued','running','waiting') AND (o.tenant_id=? OR o.machine_id=?))`
 
+// phoneCheck is what one sweep found out about a rented phone.
+type phoneCheck struct {
+	verdict phoneVerdict
+	problem string // why it is not good
+	urgent  bool   // someone else holds the phone: alert without waiting
+}
+
+type phoneVerdict int
+
+const (
+	phoneUnknown phoneVerdict = iota // Hosting could not find out
+	phoneBad                         // the customer cannot use the phone
+	phoneGood                        // seen working, with the customer's session
+)
+
 // holdRentedDevice keeps the tenant's session on its phone and moves the
-// tenant between active and degraded.
-func (a *App) holdRentedDevice(ctx *sdk.AppCtx, seen *Machine) {
+// tenant between active and degraded. Only a good check makes or keeps it
+// active; the degraded event waits for degraded_after_minutes. known is a
+// result the caller already has, nil to check the phone.
+func (a *App) holdRentedDevice(ctx *sdk.AppCtx, seen *Machine, known *phoneCheck) {
 	db := ctx.AppDB()
 	m, err := dbMachineGet(db, seen.ID)
 	if err != nil || m == nil || m.TenantID == "" {
@@ -854,76 +901,92 @@ func (a *App) holdRentedDevice(ctx *sdk.AppCtx, seen *Machine) {
 	if op, _ := activeOperationFor(db, t.ID, m.ID); op != nil {
 		return // a run owns the phone right now
 	}
-	problem, urgent := "", false
-	if m.Online {
-		problem, urgent = a.keepDeviceSession(ctx, m, t)
-	} else {
-		problem = "phone offline"
-		if since, ok := parseSQLTime(m.LastSeenAt); ok && now().Sub(since) < degradedAfter(ctx) {
-			return // a short drop: Mobile pauses the session and resumes it
-		}
-	}
-	setStatus := func(to, reason string) bool {
-		res, err := db.Exec(`UPDATE hosting_tenants SET status=?, last_error=?, updated_at=CURRENT_TIMESTAMP
-			WHERE id=? AND machine_id=? AND status=? AND `+noRunOn, to, reason, t.ID, m.ID, t.Status, t.ID, m.ID)
-		if err != nil {
-			return false
-		}
-		n, _ := res.RowsAffected()
-		return n == 1
-	}
+	var check phoneCheck
 	switch {
-	case problem == "" && t.Status == TenantDegraded:
-		if !setStatus(TenantActive, "") {
-			return
-		}
-		_ = recordEvent(db, t.ID, "tenant.recovered", "worker", map[string]any{"machine_id": m.ID, "device_ref": m.DeviceRef})
-		ctx.Emit("hosting.tenant.recovered", map[string]any{"tenant_id": t.ID, "external_ref": t.ExternalRef, "machine_id": m.ID,
-			"managed_by": m.ManagedBy, "device_ref": m.DeviceRef})
-	case problem != "" && t.Status == TenantActive && (urgent || !m.Online):
-		if !setStatus(TenantDegraded, problem) {
-			return
-		}
-		_ = recordEvent(db, t.ID, "tenant.degraded", "worker", map[string]any{"machine_id": m.ID, "device_ref": m.DeviceRef, "reason": problem})
-		ctx.Logger().Info("hosting tenant degraded", "tenant_id", t.ID, "machine_id", m.ID, "reason", problem)
-		ctx.Emit("hosting.tenant.degraded", map[string]any{"tenant_id": t.ID, "external_ref": t.ExternalRef, "machine_id": m.ID,
-			"managed_by": m.ManagedBy, "device_ref": m.DeviceRef, "reason": problem, "last_seen_at": m.LastSeenAt})
+	case known != nil:
+		check = *known
+	case !m.Online:
+		check = phoneCheck{verdict: phoneBad, problem: "phone offline"}
+	default:
+		check = a.keepDeviceSession(ctx, m, t)
 	}
+	// Every write holds only while the tenant is as read above and no run was
+	// requested meanwhile.
+	update := func(set string, args ...any) bool {
+		res, err := db.Exec(`UPDATE hosting_tenants SET `+set+`, updated_at=CURRENT_TIMESTAMP
+			WHERE id=? AND machine_id=? AND status=? AND degraded_alerted=? AND `+noRunOn,
+			append(args, t.ID, m.ID, t.Status, boolToInt(t.degradedAlerted), t.ID, m.ID)...)
+		return rowsAffected(res, err) == 1
+	}
+	if check.verdict == phoneGood {
+		if t.Status != TenantDegraded || !update(`status=?, last_error='', degraded_since='', degraded_alerted=0`, TenantActive) {
+			return
+		}
+		_ = recordEvent(db, t.ID, "tenant.recovered", "worker", map[string]any{"machine_id": m.ID, "device_ref": m.DeviceRef, "degraded_since": t.DegradedSince})
+		if t.degradedAlerted {
+			ctx.Emit("hosting.tenant.recovered", map[string]any{"tenant_id": t.ID, "external_ref": t.ExternalRef, "machine_id": m.ID,
+				"managed_by": m.ManagedBy, "device_ref": m.DeviceRef})
+		}
+		return
+	}
+	if t.Status == TenantActive {
+		since := sqlTime(now())
+		// The flag of an earlier outage may be left over from a suspend.
+		if !update(`status=?, last_error=?, degraded_since=?, degraded_alerted=0`, TenantDegraded, check.problem, since) {
+			return
+		}
+		t.Status, t.DegradedSince, t.degradedAlerted = TenantDegraded, since, false
+		_ = recordEvent(db, t.ID, "tenant.degraded", "worker", map[string]any{"machine_id": m.ID, "device_ref": m.DeviceRef, "reason": check.problem})
+		ctx.Logger().Info("hosting tenant degraded", "tenant_id", t.ID, "machine_id", m.ID, "reason", check.problem)
+	}
+	since, ok := parseSQLTime(t.DegradedSince)
+	if t.degradedAlerted || (!check.urgent && ok && now().Sub(since) < degradedAfter(ctx)) {
+		return // alerted already, or a short drop
+	}
+	if !update(`last_error=?, degraded_alerted=1`, check.problem) {
+		return
+	}
+	ctx.Emit("hosting.tenant.degraded", map[string]any{"tenant_id": t.ID, "external_ref": t.ExternalRef, "machine_id": m.ID,
+		"managed_by": m.ManagedBy, "device_ref": m.DeviceRef, "reason": check.problem, "last_seen_at": m.LastSeenAt, "degraded_since": isoTime(t.DegradedSince)})
 }
 
 // keepDeviceSession renews the tenant's session, or opens a new one when it
 // ended (the phone was away past Mobile's offline grace, or it expired). A
 // new session id reaches the customer through hosting_tenant_get and
-// hosting.tenant.access_updated. urgent: someone else holds the phone.
-func (a *App) keepDeviceSession(ctx *sdk.AppCtx, m *Machine, t *Tenant) (problem string, urgent bool) {
+// hosting.tenant.access_updated. The check is good only when the customer
+// has a session that Mobile just renewed or opened.
+func (a *App) keepDeviceSession(ctx *sdk.AppCtx, m *Machine, t *Tenant) phoneCheck {
 	db := ctx.AppDB()
 	pid := ctx.CurrentProject()
 	old := m.DeviceSession
+	good := phoneCheck{verdict: phoneGood}
+	unknown := phoneCheck{verdict: phoneUnknown, problem: "Mobile could not check the phone's session"}
 	if old != "" {
-		s, err := mobileSession(ctx, pid, map[string]any{"action": "get", "session_id": old})
+		s, err := mobileSessionSoon(ctx, pid, map[string]any{"action": "get", "session_id": old})
 		switch {
 		case err != nil && !sessionGone(err):
-			return "", false // cannot tell; try again next minute
+			return unknown
 		case err == nil && s.live() && m.DeviceSessionOwner != t.ID:
 			// A session Hosting left from a run: never renew or show it. It
 			// expires within the hour and the tenant gets its own then.
-			return "", false
+			return phoneCheck{verdict: phoneBad, problem: "the phone is still held by an earlier Hosting run"}
 		case err == nil && s.live():
 			if s.Status == "paused" {
-				return "phone offline (session paused)", false
+				return phoneCheck{verdict: phoneBad, problem: "phone offline (session paused)"}
 			}
-			if _, err := mobileSession(ctx, pid, map[string]any{"action": "renew", "session_id": old, "ttl_seconds": deviceSessionTTL}); err != nil {
+			if _, err := mobileSessionSoon(ctx, pid, map[string]any{"action": "renew", "session_id": old, "ttl_seconds": deviceSessionTTL}); err != nil {
 				ctx.Logger().Info("hosting device session renew failed", "machine_id", m.ID, "err", err)
+				return unknown
 			}
-			return "", false
+			return good
 		}
 	}
 	s, err := openDeviceSession(ctx, pid, m, "hosting-tenant:"+t.ID)
 	if err != nil {
 		if deviceBusy(err) {
-			return "another session holds the phone", true
+			return phoneCheck{verdict: phoneBad, problem: "another session holds the phone", urgent: true}
 		}
-		return "cannot open a session on the phone: " + err.Error(), false
+		return phoneCheck{verdict: phoneBad, problem: "cannot open a session on the phone: " + err.Error()}
 	}
 	// Stored only if the rental is still live, the machine still has the
 	// session we saw, and no run started meanwhile; otherwise give it back.
@@ -933,12 +996,12 @@ func (a *App) keepDeviceSession(ctx *sdk.AppCtx, m *Machine, t *Tenant) (problem
 		AND `+noRunOn, s.ID, t.ID, m.ID, t.ID, old, t.ID, m.ID, t.ID, m.ID)
 	if n := rowsAffected(res, err); n != 1 {
 		_ = endDeviceSession(ctx, pid, s.ID, "close", "")
-		return "", false
+		return unknown
 	}
 	_ = recordEvent(db, t.ID, "access.session_changed", "worker", map[string]any{"machine_id": m.ID, "reason": "session_reopened"})
 	ctx.Emit("hosting.tenant.access_updated", map[string]any{"tenant_id": t.ID, "external_ref": t.ExternalRef, "machine_id": m.ID,
 		"managed_by": m.ManagedBy, "device_ref": m.DeviceRef, "reason": "session_reopened"})
-	return "", false
+	return good
 }
 
 func rowsAffected(res sql.Result, err error) int64 {

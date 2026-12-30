@@ -28,8 +28,8 @@ const (
 	TenantReleasing         = "releasing"
 	TenantReleased          = "released"
 	TenantFailed            = "failed"
-	// TenantDegraded: an app-managed tenant whose device is offline or held
-	// by someone else. It returns to active by itself when that is over.
+	// TenantDegraded: an app-managed tenant whose device Hosting does not
+	// see working (offline, held by someone else, or not checkable). It returns to active by itself when that is over.
 	TenantDegraded = "degraded"
 )
 
@@ -545,9 +545,12 @@ type Tenant struct {
 	// DueAt is when a tenant that had to wait was promised its machine
 	// (order time + the profile's presale_ready_minutes, or days), in ISO
 	// 8601 UTC.
-	DueAt     string `json:"due_at,omitempty"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	DueAt string `json:"due_at,omitempty"`
+	// DegradedSince is when the first check of a rented phone failed.
+	DegradedSince   string `json:"degraded_since,omitempty"`
+	degradedAlerted bool
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 // TenantDevice is how a customer reaches a rented phone: Mobile's tools
@@ -600,7 +603,7 @@ const tenantSelect = `SELECT id, external_ref, profile_key, backend, workload_id
 	COALESCE((SELECT hm.endpoint_issue FROM hosting_machines hm WHERE hm.id = hosting_tenants.machine_id), ''),
 	COALESCE((SELECT hm.device_ref || char(9) || hm.device_session || char(9) || hm.online || char(9) || p.managed_by || char(9) || hm.device_session_owner
 	  FROM hosting_machines hm JOIN hosting_pools p ON p.key = hm.pool_key WHERE hm.id = hosting_tenants.machine_id AND hm.device_ref != ''), ''),
-	customer_role, screen_sharing, password_set, reinstall_requested_at,
+	customer_role, screen_sharing, password_set, reinstall_requested_at, CASE WHEN status='degraded' THEN degraded_since ELSE '' END, degraded_alerted,
 	COALESCE((SELECT hm.public_ssh FROM hosting_machines hm WHERE hm.id = hosting_tenants.machine_id), '')
 	FROM hosting_tenants`
 
@@ -611,12 +614,13 @@ func scanTenant(row rowScanner) (*Tenant, error) {
 	if err := row.Scan(&t.ID, &t.ExternalRef, &t.ProfileKey, &t.Backend, &t.WorkloadID, &t.MachineID, &t.InstanceID, &t.ReservationID,
 		&t.Slug, &t.DefaultHostname, &t.OwnerEmail, &t.SSHUser, &keys, &t.Status, &t.AptevaVersion, &t.Image, &t.LastHealthStatus, &t.LastError,
 		&meta, &t.ReleasedAt, &t.CreatedAt, &t.UpdatedAt, &t.DueAt, &machineHost, &machinePort, &machineIssue, &device,
-		&t.CustomerRole, &screen, &passwordSet, &t.ReinstallRequestedAt, &publicSSH); err != nil {
+		&t.CustomerRole, &screen, &passwordSet, &t.ReinstallRequestedAt, &t.DegradedSince, &t.degradedAlerted, &publicSSH); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(keys), &t.AccessKeys)
 	t.DueAt = isoTime(t.DueAt)
 	t.ReinstallRequestedAt = isoTime(t.ReinstallRequestedAt)
+	t.DegradedSince = isoTime(t.DegradedSince)
 	t.ScreenSharing, t.PasswordSet = screen != 0, passwordSet != 0
 	if t.CustomerRole == RoleStandard {
 		t.CustomerRole = "" // the default stays out of replies

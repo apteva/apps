@@ -20,33 +20,34 @@ type fakeSession struct {
 }
 
 type fakeMobile struct {
-	devices   map[string]*mobileDeviceInfo
-	sessions  map[string]*fakeSession
-	order     []string
-	next      int
-	baselines map[string][]string // device → third-party apps at capture
-	installed map[string][]string // device → apps added since
-	stuck     map[string]bool     // clean leaves the phone dirty
-	uncleared map[string]bool     // apps whose data clean fails to clear
-	apps      []string            // third-party apps a baseline records
-	cleans    []map[string]any
-	down      bool
-	lock      map[string]string   // device → keyguard now: none, swipe, secure, unknown
-	baseLock  map[string]string   // device → lock recorded at capture
-	users     map[string]int      // device → users on the phone (default 1)
-	coverage  int                 // baseline coverage recorded (default 2)
-	notUndone map[string][]string // device → what clean reports it cannot undo
-	system    map[string]bool     // Mobile's clean_system_apps
-	wakes     []string            // devices woken
-	actions   []string            // mobile_device actions, in order
-	reboots   []string            // devices rebooted
-	rebootErr []error             // what the next reboots return (nil: fine)
-	onReboot  func(device string) // the phone after its restart
-	prepared  map[string]bool     // device → enrolled with prepare
-	managed   map[string]bool     // device → baseline captured while prepared
-	cleanedIn map[string]string   // device → session of its last clean (prepared phones)
-	helperErr error               // the management helper stopped working
-	onStop    func()              // each mobile_session stop
+	devices    map[string]*mobileDeviceInfo
+	sessions   map[string]*fakeSession
+	order      []string
+	next       int
+	baselines  map[string][]string // device → third-party apps at capture
+	installed  map[string][]string // device → apps added since
+	stuck      map[string]bool     // clean leaves the phone dirty
+	uncleared  map[string]bool     // apps whose data clean fails to clear
+	apps       []string            // third-party apps a baseline records
+	cleans     []map[string]any
+	down       bool
+	lock       map[string]string   // device → keyguard now: none, swipe, secure, unknown
+	baseLock   map[string]string   // device → lock recorded at capture
+	users      map[string]int      // device → users on the phone (default 1)
+	coverage   int                 // baseline coverage recorded (default 2)
+	notUndone  map[string][]string // device → what clean reports it cannot undo
+	system     map[string]bool     // Mobile's clean_system_apps
+	wakes      []string            // devices woken
+	actions    []string            // mobile_device actions, in order
+	reboots    []string            // devices rebooted
+	rebootErr  []error             // what the next reboots return (nil: fine)
+	onReboot   func(device string) // the phone after its restart
+	prepared   map[string]bool     // device → enrolled with prepare
+	managed    map[string]bool     // device → baseline captured while prepared
+	cleanedIn  map[string]string   // device → session of its last clean (prepared phones)
+	sessionErr map[string]error    // mobile_session action → what it returns
+	helperErr  error               // the management helper stopped working
+	onStop     func()              // each mobile_session stop
 }
 
 func newFakeMobile(ids ...string) *fakeMobile {
@@ -121,6 +122,9 @@ func (f *fakeMobile) handle(tool string, in map[string]any) (any, error) {
 	case "mobile_session":
 		sid := strFromAny(in["session_id"])
 		s := f.sessions[sid]
+		if err := f.sessionErr[strFromAny(in["action"])]; err != nil {
+			return nil, err
+		}
 		switch strFromAny(in["action"]) {
 		case "open":
 			ns, err := f.open(strFromAny(in["device_id"]), strFromAny(in["caller_ref"]))
@@ -346,14 +350,14 @@ func TestPhonePoolEndToEnd(t *testing.T) {
 		t.Fatalf("renew = %v", r)
 	}
 
-	// Short drop: offline alert, tenant still active. Long drop: degraded.
+	// Offline: degraded (not billable) at once, the event only after 5 minutes.
 	fm.setOnline("android:p1", false)
 	_ = a.tick(ctx)
 	if got := ev.take("hosting.machine.offline"); len(got) != 1 {
 		t.Fatalf("offline events = %v", got)
 	}
-	if rented(t, db, id).Status != TenantActive {
-		t.Fatal("a short drop must not degrade the tenant")
+	if rented(t, db, id).Status != TenantDegraded || len(ev.take("hosting.tenant.degraded")) != 0 {
+		t.Fatal("a short drop must degrade the tenant without an event")
 	}
 	advanceClock(t, 6*time.Minute)
 	_ = a.tick(ctx)
@@ -588,7 +592,7 @@ func TestMigration009KeepsMachines(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	for _, f := range []string{"migrations/009_app_managed.sql", "migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql", "migrations/013_phone_reset_retry.sql"} {
+	for _, f := range []string{"migrations/009_app_managed.sql", "migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql", "migrations/013_phone_reset_retry.sql", "migrations/014_phone_degraded.sql"} {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
@@ -825,7 +829,7 @@ func TestMigration010RecordsRentedPhoneOwner(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	for _, f := range []string{"migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql", "migrations/013_phone_reset_retry.sql"} {
+	for _, f := range []string{"migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql", "migrations/013_phone_reset_retry.sql", "migrations/014_phone_degraded.sql"} {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

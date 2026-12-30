@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: hosting
 display_name: Hosting
-version: 2.10.0
+version: 2.11.0
 description: |
   Tenants on containers and machines. Hosting gives each customer a
   container or a whole machine and runs its lifecycle: set up, grant SSH
@@ -176,7 +176,7 @@ config_schema:
   - name: degraded_after_minutes
     type: text
     default: "5"
-    label: Phone offline before degraded (minutes)
-    description: How long a rented phone may stay offline before its tenant is marked degraded and hosting.tenant.degraded is emitted.
+    label: Phone unusable before the alert (minutes)
+    description: How long a rented phone may stay unusable before hosting.tenant.degraded is emitted. The tenant is marked degraded at the first failed check.
 
 upgrade_policy: auto-patch
