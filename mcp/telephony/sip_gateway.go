@@ -454,11 +454,6 @@ func (g *sipGateway) handleInvite(request *sip.Request, transaction sip.ServerTr
 		respond(488, "Unsupported Media")
 		return
 	}
-	if err := g.app.validatePublishedFlowForInboundRoute(route); err != nil {
-		g.appCtx.Logger().Error("direct SIP published flow is not executable", "route", route.ID, "err", err)
-		respond(sip.StatusServiceUnavailable, "Routing Unavailable")
-		return
-	}
 	dialog, err := g.dialogs.ReadInvite(request, transaction)
 	if err != nil {
 		respond(sip.StatusBadRequest, "Invalid Dialog")
@@ -467,9 +462,15 @@ func (g *sipGateway) handleInvite(request *sip.Request, transaction sip.ServerTr
 	caller := sipCallerNumber(request)
 	routeForCall := *route
 	// Local recording preserves the same project/route policy on SIP.
-	call, created, err := g.app.recordInboundCall(&routeForCall, providerCallID, caller, calledNumber, inboundCallMetadata{
+	call, plan, created, err := g.app.admitInboundCall(&routeForCall, providerCallID, caller, calledNumber, inboundCallMetadata{
 		IngressPath: "sip_direct",
 	})
+	if errors.Is(err, errIVRUnavailable) {
+		g.appCtx.Logger().Warn("direct SIP safe exit", "route", route.ID, "err", err)
+		_ = dialog.Respond(sipStatusDecline, "Routing Unavailable", nil)
+		_ = dialog.Close()
+		return
+	}
 	if errors.Is(err, errInboundDisabled) {
 		_ = dialog.Respond(sipStatusDecline, "Route Disabled", nil)
 		_ = dialog.Close()
@@ -529,7 +530,7 @@ func (g *sipGateway) handleInvite(request *sip.Request, transaction sip.ServerTr
 	if err := g.app.deliverOutboxCall(projectCtx, call.ID); err != nil {
 		projectCtx.Logger().Warn("deliver direct SIP incoming call event", "call", call.ID, "err", err)
 	}
-	if plan, err := g.app.resolveInboundRoutingPlanFor(call.ID, &routeForCall, caller, nil); err == nil && plan != nil {
+	if plan != nil {
 		// The call may already have moved on (nobody could be offered it) and be
 		// playing its next step; that is not a failure.
 		if err = g.app.executeSIPRoutingPlan(projectCtx, call, plan); err != nil && !errors.Is(err, errAnswerPreparationInProgress) {

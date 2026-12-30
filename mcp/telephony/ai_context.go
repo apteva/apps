@@ -413,7 +413,9 @@ func (a *App) recordAIContextLookup(row *callRow, l aiContextLookup, response st
 	}
 	at := ringTime(time.Now())
 	eventID := l.ID + ":" + l.Status
-	payload, err := json.Marshal(map[string]any{"schema_version": 1, "event_id": eventID, "revision": revision, "topic": topic, "occurred_at": at, "project_id": row.ProjectID, "call_id": row.ID, "context_id": l.ID, "destination_id": l.DestinationID, "function_id": l.FunctionID, "status": l.Status, "reason": l.Reason, "duration_ms": l.DurationMS})
+	eventFields := map[string]any{"schema_version": 1, "event_id": eventID, "revision": revision, "topic": topic, "occurred_at": at, "project_id": row.ProjectID, "call_id": row.ID, "context_id": l.ID, "destination_id": l.DestinationID, "function_id": l.FunctionID, "status": l.Status, "reason": l.Reason, "duration_ms": l.DurationMS}
+	markTestCall(eventFields, row.ID)
+	payload, err := json.Marshal(eventFields)
 	if err != nil {
 		return err
 	}

@@ -170,6 +170,9 @@ func (a *App) forwardSIPTrunk(ctx *sdk.AppCtx, parent *callRow, line string) car
 // is the only place outside numbers are dialed, so the project's forwarding
 // rules and the number's own settings apply to every forward.
 func (a *App) placeForwardLeg(ctx *sdk.AppCtx, parent *callRow, leg forwardLeg) error {
+	if isTestPhoneCall(parent.ID) || sdk.CurrentEnvironmentID() != "" {
+		return errTestDial
+	}
 	var config map[string]any
 	if err := json.Unmarshal([]byte(leg.ConfigJSON), &config); err != nil {
 		return err
@@ -203,7 +206,7 @@ func (a *App) placeForwardLeg(ctx *sdk.AppCtx, parent *callRow, leg forwardLeg) 
 	if timeout < 1 {
 		return nil
 	}
-	childID := "leg_" + newCallID()
+	childID := "leg_" + newPhoneCallID()
 	// Insert once before the provider request. A lost response/restart does not
 	// make another paid call: callbacks correlate through this durable child ID.
 	var res sql.Result

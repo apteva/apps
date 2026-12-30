@@ -358,3 +358,5 @@ alternative). Outbound calls retain their configured termination hostname.
 The `sip_tls_peer_names` map can override inbound identities. Destination network
 restrictions, certificate trust/name verification and TLS 1.2 minimum remain
 enabled. This also applies to in-dialog refresh requests, not only hangup.
+
+See [Country IVR safety](ivr-safety.md) for per-number pauses, staffed fallback and isolated local tests.

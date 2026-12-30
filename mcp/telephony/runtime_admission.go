@@ -194,7 +194,12 @@ func (a *App) handleSoftphoneNumbers(w http.ResponseWriter, r *http.Request, pro
 
 // An external ring-group leg belongs to a previously admitted inbound call;
 // stopping new outbound calls must not interrupt that call's routing.
+var errTestDial = errors.New("test calls cannot dial external carriers")
+
 func (a *App) checkOutboundPlacement(row *callRow) error {
+	if isTestPhoneCall(row.ID) || sdk.CurrentEnvironmentID() != "" {
+		return errTestDial
+	}
 	if row.IngressPath == "ring_group" {
 		var continuing int
 		err := a.db().db.QueryRow(`SELECT COUNT(*) FROM call_legs l JOIN calls parent ON parent.id=l.call_id WHERE l.id=? AND parent.carrier_connection_id=? AND parent.project_id=? AND parent.to_number=? AND parent.status NOT IN ('completed','failed','no-answer','busy','canceled')`, row.ID, row.CarrierConnectionID, row.ProjectID, row.FromNumber).Scan(&continuing)

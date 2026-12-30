@@ -51,7 +51,9 @@ func (a *App) recordPickupRefusal(call, project, reason string, automatic bool) 
 	}
 	const topic = "telephony.routing.offer.answer_refused"
 	at, id := ringTime(time.Now()), "refusal_"+newCallID()
-	raw, err := json.Marshal(map[string]any{"event_id": id, "call_id": call, "project_id": project, "revision": revision, "topic": topic, "reason": reason, "automatic": automatic, "occurred_at": at})
+	eventFields := map[string]any{"event_id": id, "call_id": call, "project_id": project, "revision": revision, "topic": topic, "reason": reason, "automatic": automatic, "occurred_at": at}
+	markTestCall(eventFields, call)
+	raw, err := json.Marshal(eventFields)
 	if err != nil {
 		return err
 	}

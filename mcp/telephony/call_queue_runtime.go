@@ -292,6 +292,7 @@ func queueEventTx(tx *sql.Tx, entryID, kind string, extra map[string]any) error 
 	for k, v := range extra {
 		payload[k] = v
 	}
+	markTestCall(payload, e.CallID)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err

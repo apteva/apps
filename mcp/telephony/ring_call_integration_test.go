@@ -37,9 +37,10 @@ func TestTier2RingGroupPhoneCallsEndToEnd(t *testing.T) {
 		}
 		return out
 	}
+	// Use mock destinations in the +33 line’s allowed country.
 	members := []any{}
 	for i := 0; i < 3; i++ {
-		dest := post("/routing/destinations/save", map[string]any{"name": fmt.Sprint("Phone ", i), "kind": "pstn", "config": map[string]any{"phone_number": fmt.Sprintf("+1202555010%d", i)}, "enabled": true})
+		dest := post("/routing/destinations/save", map[string]any{"name": fmt.Sprint("Phone ", i), "kind": "pstn", "config": map[string]any{"phone_number": fmt.Sprintf("+3319900000%d", i)}, "enabled": true})
 		members = append(members, map[string]any{"destination_id": dest["id"], "enabled": true})
 	}
 	group := post("/routing/ring-groups/save", map[string]any{"name": "Phone team", "strategy": "simultaneous", "timeout_sec": 30, "members": members})

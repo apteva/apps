@@ -346,6 +346,7 @@ func lifecycleEventPublic(call callRow, eventID, topic, occurredAt string, facts
 		"routing_resolution":      call.RoutingResolution,
 		"max_duration_sec":        call.MaxDurationSec, "duration_started_at": call.DurationStartedAt, "connected_deadline_at": call.ConnectedDeadlineAt,
 	}
+	markTestCall(payload, call.ID)
 	addOptionalString(payload, "provider_leg_id", call.CarrierLegID)
 	addOptionalString(payload, "provider_session_id", call.CarrierSessionID)
 	addOptionalString(payload, "answered_at", call.AnsweredAt)
@@ -550,7 +551,9 @@ func (a *App) publishLifecycleEventsContext(workerCtx context.Context, ctx *sdk.
 	if ctx == nil {
 		return errors.New("app context unavailable")
 	}
-	where, index := "published_at = ''", "idx_call_events_unpublished"
+	// Keep simulation events available to the local inspector and reconciliation,
+	// but never send them to live topic subscribers (including after a restart).
+	where, index := "published_at = '' AND call_id NOT GLOB 'test_*' AND call_id NOT GLOB 'leg_test_*'", "idx_call_events_unpublished"
 	var args []any
 	if callID != "" {
 		where += " AND call_id=?"
@@ -708,6 +711,7 @@ func (c *callsDB) listLifecycleEvents(callID string, afterRevision int64, limit 
 		if err := json.Unmarshal([]byte(payloadJSON), &event.Payload); err != nil {
 			return nil, err
 		}
+		markTestCall(event.Payload, event.CallID)
 		out = append(out, event)
 	}
 	return out, rows.Err()
