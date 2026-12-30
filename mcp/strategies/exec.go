@@ -77,6 +77,14 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 			e.logger.Warn("strategy cannot run live", "assignment_id", a.ID, "err", err)
 			continue
 		}
+		if def.Selector == vwID {
+			n, issue := vwEvaluate(e, app, a, strategy, def, now)
+			if issue != nil {
+				e.logger.Warn("VWAP simulation deferred", "assignment_id", a.ID, "err", issue)
+			}
+			totalOrders += n
+			continue
+		}
 		var pendingTargets string
 		err = e.db.QueryRow(`SELECT targets_json FROM strategy_rebalances WHERE assignment_id=? AND strategy_version=? AND status='pending'`, a.ID, strategy.Version).Scan(&pendingTargets)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
