@@ -197,10 +197,14 @@ Phone pools need Mobile 0.12.0 or later.
 - **Health**: every minute Hosting reads `mobile_devices`. A phone Mobile does
   not list as ready, configured or busy is offline and not sold. When Mobile
   cannot be reached, phones go off sale without alerts.
-- **Degraded**: a rented phone offline longer than `degraded_after_minutes`
-  (default 5), or taken by another session while Hosting's had ended, puts
-  the tenant in `degraded` (`hosting.tenant.degraded`). It returns to
-  `active` by itself (`hosting.tenant.recovered`). The minute sweep never
+- **Degraded**: a tenant is `active` only while Hosting sees its phone
+  working, so callers can bill `active` tenants. The first check that finds
+  the phone offline, taken by another session or without a session for the
+  renter, or that cannot reach Mobile, makes it `degraded`
+  (`degraded_since`); the next good check makes it `active` again.
+  `hosting.tenant.degraded` follows only after `degraded_after_minutes`
+  (default 5; at once when another session took the phone), and
+  `hosting.tenant.recovered` only if it was sent. The minute sweep never
   changes a tenant or opens a session once a run (a release, suspend, swap)
   has been requested for it. `hosting_tenant_swap` (confirm = tenant id)
   moves the tenant to a free phone in the same pool and quarantines the old
@@ -375,7 +379,7 @@ chat message. Nothing needs polling.
 | `hosting.tenant.password_set` | a password was set through Hosting (never the password) |
 | `hosting.tenant.reinstall_requested` | an admin tenant asked for a reinstall, which support does by hand. Once per tenant |
 | `hosting.machine.quarantined` | a run failed on a machine (a phone that failed its handover included), or a phone was swapped away from its tenant |
-| `hosting.tenant.degraded` / `hosting.tenant.recovered` | a rented phone is offline longer than `degraded_after_minutes`, or held by someone else; and when that is over |
+| `hosting.tenant.degraded` / `hosting.tenant.recovered` | a rented phone is unusable, or cannot be checked, for longer than `degraded_after_minutes`, or held by someone else (at once); and when that is over. Shorter drops only change the tenant's status |
 | `hosting.tenant.swapped` | `hosting_tenant_swap` moved a tenant to another phone (`from_device_ref`, `device_ref`) |
 | `hosting.tenant.handover_failed` | a phone could not be handed over on create or resume (`reason`: `phone_locked` or `lock_unknown`); `moved` says whether the tenant went to another phone (`to_machine_id`, `to_device_ref`) or the run failed (`not_moved_reason`) |
 | `hosting.tenant.waiting` | a paid order started waiting for a machine (none free): `tenant_id`, `external_ref`, `profile`, `owner_email`, `due_at`, `ready_within_minutes`. Sent once per order, never when a machine is free at once. The moment to fetch a machine |
@@ -413,6 +417,15 @@ reinstall, swap phone, release, run log), machines (pools, phone pools,
 execution switch, add, inspect, validate, maintenance, quarantine, clean,
 remove, reviewed retry, resolve a stuck tenant, confirm a wipe)
 and profiles (with availability).
+
+## Upgrading to 2.11.0
+
+Rented phones become `degraded` at the first failed check, also when Mobile
+cannot be reached or gives no clear answer; before, the tenant stayed
+`active`, and was billed, for `degraded_after_minutes` or for as long as
+Mobile was down. The setting now only delays the event. Callers that act on
+the `degraded` status will see it for short drops too. Migration 014 adds
+two columns.
 
 ## Upgrading to 2.10.0
 

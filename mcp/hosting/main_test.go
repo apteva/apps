@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type fakeInstance struct {
 }
 
 type platformStub struct {
+	hangs map[string]bool // tools that never answer
 	tk.BasePlatformClient
 	mu             sync.Mutex
 	calls          []callAppCall
@@ -80,6 +82,23 @@ var opIDRE = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4
 
 var allMarkerSteps = []string{"prepare", "preflight", "grant", "verify_access", "revoke", "verify_revoked", "check_clean", "check_secrets", "set_password", "reboot",
 	"wipe", "reinstall", "verify_clean", "install_wipe", "install_reinstall", "install_verify-clean"}
+
+// The context calls make the stub an sdk.AppContextClient like the real one.
+func (p *platformStub) CallAppContext(context.Context, string, string, map[string]any) (json.RawMessage, error) {
+	return nil, errors.New("not used")
+}
+
+func (p *platformStub) CallAppBatchContext(context.Context, string, []sdk.AppCall, sdk.AppBatchOptions) ([]sdk.AppCallResult, error) {
+	return nil, errors.New("not used")
+}
+
+func (p *platformStub) CallAppResultContext(c context.Context, appName, tool string, input map[string]any, out any) error {
+	if p.hangs[tool] {
+		<-c.Done()
+		return c.Err()
+	}
+	return p.CallAppResult(appName, tool, input, out)
+}
 
 func (p *platformStub) CallAppResult(appName, tool string, input map[string]any, out any) error {
 	if hook := p.onCall[tool]; hook != nil {

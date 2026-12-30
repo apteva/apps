@@ -22,7 +22,7 @@ import (
 //go:embed apteva.yaml
 var manifestYAML string
 
-const appVersion = "2.10.0"
+const appVersion = "2.11.0"
 
 type App struct {
 	// quietOffline holds machines marked offline because Instances could not
