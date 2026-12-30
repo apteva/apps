@@ -473,7 +473,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/vwap-reclaim-paper-20261230
+    ref: b2af2cd4fea0a50812de3f0e9301e747dcbf4a23
     entry: mcp/trading
   port: 8080
   health_check: /health
