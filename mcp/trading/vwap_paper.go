@@ -14,7 +14,10 @@ import (
 
 const vwBook = "US VWAP Reclaim 30m — Paper"
 
+const vwStagedBook = "US VWAP Staged 30–40m — Paper"
+
 type vwQuote struct {
+	step int
 	Time string  `json:"t"`
 	Bid  float64 `json:"bp"`
 	Ask  float64 `json:"ap"`
@@ -22,6 +25,8 @@ type vwQuote struct {
 	AS   float64 `json:"as"`
 }
 type vwRun struct {
+	Staged, Extended                                          bool
+	buys                                                      []vwQuote
 	Date, Status, Reason, Symbol                              string
 	Universe, Printed, Liquid, Gaps, Known, Cached, Qualified int
 	FloatShares, SpreadBP                                     float64
@@ -53,6 +58,7 @@ func vwObserve(t time.Time, rows []vwQuote, steps int) []vwQuote {
 		if at.Sub(stamp) > 5*time.Second || !stamp.After(last) || current.Bid <= 0 || current.Ask < current.Bid || min(current.BS, current.AS) <= 0 {
 			continue
 		}
+		current.step = n
 		out = append(out, current)
 		last = stamp
 		if len(out) == 1 && n > 12 {
@@ -124,6 +130,20 @@ func (s *vwSource) price(run *vwRun, p vwPick, open time.Time) error {
 	run.buy = buy
 	run.maxQty = math.Floor(min(p.volume*.01, buy.AS))
 	run.reference = max(buy.Ask, p.px)
+	if run.Staged {
+		run.maxQty = math.Floor(p.volume * .01)
+		run.buys = rows
+		// The bar ending at the scheduled 30-minute exit is observable then.
+		m := p.minute + 1 + 30
+		bars, err := s.bars([]string{p.sym}, open, m, m+1, "1Min")
+		if err != nil {
+			return err
+		}
+		if bars[p.sym][m].c > p.entryClose {
+			run.Extended = true
+			run.Exit = run.Exit.Add(10 * time.Minute)
+		}
+	}
 	if run.maxQty < 1 {
 		run.Reason = "below one share"
 		return nil
@@ -145,7 +165,30 @@ func (r vwRun) legs(cash float64) (float64, []vwLeg) {
 	if r.Reason != "qualified" || len(r.sells) == 0 || r.reference <= 0 {
 		return 0, nil
 	}
-	q := math.Floor(min(cash*.95/r.reference, r.maxQty))
+	capQty := math.Floor(min(cash*.95/r.reference, r.maxQty))
+	q := min(capQty, r.buy.AS)
+	cost := q * r.buy.Ask
+	entrySpread := q * (r.buy.Ask - r.buy.Bid) / 2
+	if r.Staged && len(r.buys) > 1 {
+		// At each price subtract previously consumed size, even if the quote changed.
+		taken := map[float64]float64{r.buy.Ask: q}
+		for _, v := range r.buys[1:] {
+			if q >= capQty || v.step > r.buy.step+5 {
+				break
+			}
+			if v.Ask > r.buy.Ask || 20000*(v.Ask-v.Bid)/(v.Ask+v.Bid) > 30 {
+				continue
+			}
+			add := math.Floor(min(capQty-q, v.AS-taken[v.Ask], (.95*cash-cost)/v.Ask))
+			if add <= 0 {
+				continue
+			}
+			taken[v.Ask] += add
+			cost += add * v.Ask
+			q += add
+			entrySpread += add * (v.Ask - v.Bid) / 2
+		}
+	}
 	if q < 1 {
 		return 0, nil
 	}
@@ -163,11 +206,14 @@ func (r vwRun) legs(cash float64) (float64, []vwLeg) {
 	proceeds += left * last.Bid
 	spread += left * (last.Ask - last.Bid) / 2
 	impact := proceeds*.0001 + left*last.Bid*.0025
-	cost := q * r.buy.Ask
-	return q, []vwLeg{{"buy", r.buy.Ask * 1.0001, cost * .0002, cost * .0001, q * (r.buy.Ask - r.buy.Bid) / 2, r.Entry}, {"sell", (proceeds - impact) / q, proceeds * .0002, impact, spread, r.Exit}}
+	return q, []vwLeg{{"buy", cost / q * 1.0001, cost * .0002, cost * .0001, entrySpread, r.Entry}, {"sell", (proceeds - impact) / q, proceeds * .0002, impact, spread, r.Exit}}
 }
-func vwAllowed(p *Portfolio) bool {
-	return p != nil && p.Name == vwBook && p.Status == "active" && p.Mode == "paper" && p.ExecutionEnvironment == "simulation" && !p.LiveArmed && p.BrokerSlug == "" && p.AgentID == "" && len(p.AllowedClasses) == 1 && p.AllowedClasses[0] == "equity"
+func vwAllowed(p *Portfolio, staged bool) bool {
+	name := vwBook
+	if staged {
+		name = vwStagedBook
+	}
+	return p != nil && p.Name == name && p.Status == "active" && p.Mode == "paper" && p.ExecutionEnvironment == "simulation" && !p.LiveArmed && p.BrokerSlug == "" && p.AgentID == "" && len(p.AllowedClasses) == 1 && p.AllowedClasses[0] == "equity"
 }
 
 // A delayed round trip must be atomic. Never enqueue a working order for
@@ -177,7 +223,7 @@ func vwSettle(db *sql.DB, pid string, book, strategy, install int64, run *vwRun)
 	if err != nil {
 		return err
 	}
-	if !vwAllowed(pf) || strategy <= 0 || install <= 0 || run.Status != "ready" {
+	if !vwAllowed(pf, run.Staged) || strategy <= 0 || install <= 0 || run.Status != "ready" {
 		return errors.New("dedicated VWAP simulation account required")
 	}
 	ref := fmt.Sprintf("vwap-%d-%s", book, run.Date)
@@ -213,7 +259,7 @@ func vwSettle(db *sql.DB, pid string, book, strategy, install int64, run *vwRun)
 	}
 	defer tx.Rollback()
 	current, err := scanPortfolio(tx.QueryRow(`SELECT id,project_id,name,COALESCE(agent_id,''),mandate,allowed_classes,starting_cash,cash,available_cash,status,mode,COALESCE(broker_slug,''),execution_environment,live_armed,created_at,updated_at FROM portfolios WHERE id=? AND project_id=?`, book, pid))
-	if err != nil || !vwAllowed(current) || current.Cash != pf.Cash || current.Cash < qty*legs[0].px+legs[0].fee {
+	if err != nil || !vwAllowed(current, run.Staged) || current.Cash != pf.Cash || current.Cash < qty*legs[0].px+legs[0].fee {
 		return errors.New("VWAP paper account changed")
 	}
 	var occupied int
@@ -239,7 +285,7 @@ func vwSettle(db *sql.DB, pid string, book, strategy, install int64, run *vwRun)
 		if !ok {
 			return errors.New("VWAP order not claimed")
 		}
-		meta := map[string]any{"order_id": o.ID, "symbol": o.Symbol, "side": v.side, "market_at": v.at.UTC().Format(time.RFC3339), "source": "delayed_sip", "fee": v.fee, "spread_cost": v.spread, "slippage_cost": v.impact}
+		meta := map[string]any{"order_id": o.ID, "symbol": o.Symbol, "side": v.side, "market_at": v.at.UTC().Format(time.RFC3339), "source": "delayed_sip", "staged": run.Staged, "extended": run.Extended, "fee": v.fee, "spread_cost": v.spread, "slippage_cost": v.impact}
 		if err = dbInsertFillDetailed(tx, pid, o.ID, book, qty, v.px, v.fee, FillCostDetails{VenueSlug: "simulation", FeeCurrency: "USD", LiquidityRole: "taker", FeeBps: 2, SpreadCost: v.spread, SlippageCost: v.impact, Metadata: meta}); err != nil {
 			return err
 		}
@@ -274,24 +320,31 @@ var vwJobs = struct {
 	byProject map[string]*vwJob
 }{byProject: map[string]*vwJob{}}
 
-func vwDay(now time.Time) usEquitySession {
+func vwDay(now time.Time, staged bool) usEquitySession {
+	offset := 115 * time.Minute
+	if staged {
+		offset += 10 * time.Minute
+	}
 	loc, _ := time.LoadLocation("America/New_York")
 	for i := 0; i < 12; i++ {
 		d := usEquitySessionAt(now.In(loc).AddDate(0, 0, -i))
-		if d.OpenDay && !now.Before(d.Open.Add(115*time.Minute)) {
+		if d.OpenDay && !now.Before(d.Open.Add(offset)) {
 			return d
 		}
 	}
 	return usEquitySession{}
 }
-func vwLookup(ctx *sdk.AppCtx, pid string, d usEquitySession) vwRun {
+func vwLookup(ctx *sdk.AppCtx, pid string, d usEquitySession, staged bool) vwRun {
 	key := pid + "@" + d.Open.Format(time.DateOnly)
+	if staged {
+		key += ":staged"
+	}
 	vwJobs.Lock()
 	defer vwJobs.Unlock()
 	if j := vwJobs.byProject[key]; j != nil && (j.retry.IsZero() || time.Now().Before(j.retry)) {
 		return j.run
 	}
-	job := &vwJob{run: vwRun{Date: d.Open.Format(time.DateOnly), Status: "scanning", Reason: "connecting to SIP"}}
+	job := &vwJob{run: vwRun{Staged: staged, Date: d.Open.Format(time.DateOnly), Status: "scanning", Reason: "connecting to SIP"}}
 	for k, j := range vwJobs.byProject {
 		if len(vwJobs.byProject) > 12 && j.run.Status != "scanning" {
 			delete(vwJobs.byProject, k)
@@ -323,7 +376,7 @@ func vwLookup(ctx *sdk.AppCtx, pid string, d usEquitySession) vwRun {
 		}
 		c, cancel := context.WithTimeout(context.Background(), 22*time.Minute)
 		defer cancel()
-		src := vwSource{c, api, id, func(label string) { vwJobs.Lock(); job.run.Reason = label; vwJobs.Unlock() }}
+		src := vwSource{staged, c, api, id, func(label string) { vwJobs.Lock(); job.run.Reason = label; vwJobs.Unlock() }}
 		result, issue = src.scan(d)
 	}()
 	return job.run
@@ -337,7 +390,12 @@ func vwTool(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, er
 		return nil, errors.New("Strategies caller required")
 	}
 	now := time.Now()
-	day := vwDay(now)
+	variant := strArg(args, "variant")
+	if variant != "" && variant != "staged" {
+		return nil, errors.New("invalid VWAP variant")
+	}
+	staged := variant == "staged"
+	day := vwDay(now, staged)
 	if !day.OpenDay {
 		return nil, errors.New("session unavailable")
 	}
@@ -345,7 +403,7 @@ func vwTool(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, er
 	if book > 0 && (!now.Before(day.Close) || strArg(args, "session") != day.Open.Format(time.DateOnly)) {
 		return nil, errors.New("outside VWAP paper replay window")
 	}
-	r := vwLookup(ctx, pid, day)
+	r := vwLookup(ctx, pid, day, staged)
 	if book > 0 && r.Status == "ready" {
 		if err = vwSettle(ctx.AppDB(), pid, book, int64Arg(args, "strategy_id", 0), caller.AppInstallID, &r); err != nil {
 			return nil, err

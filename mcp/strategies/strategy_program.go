@@ -31,7 +31,7 @@ func parseStrategyDefinition(raw map[string]any) (*StrategyDefinition, error) {
 	if raw == nil {
 		return nil, errors.New("definition required")
 	}
-	if selector, _ := raw["selector"].(string); (selector == blendID || selector == breakoutID || selector == vwID) && len(raw) == 1 {
+	if selector, _ := raw["selector"].(string); (selector == blendID || selector == breakoutID || vwSelector(selector)) && len(raw) == 1 {
 		return &StrategyDefinition{Selector: selector, Cadence: "1d", Program: &rules.Program{Timeframe: "1d", Timezone: "America/New_York"}}, nil
 	}
 	for key := range raw {

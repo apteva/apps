@@ -24,12 +24,12 @@ func TestVWAPBooking(t *testing.T) {
 			t.Fatalf("cash %+v %v", p, err)
 		}
 		p.LiveArmed = true
-		if vwAllowed(p) {
+		if vwAllowed(p, false) {
 			t.Fatal("live accepted")
 		}
 		p.LiveArmed = false
 		p.BrokerSlug = "alpaca-trading"
-		if vwAllowed(p) {
+		if vwAllowed(p, false) {
 			t.Fatal("broker accepted")
 		}
 	}
@@ -45,7 +45,7 @@ func TestVWAPObservation(t *testing.T) {
 		q = append(q, vwQuote{Time: at.Add(time.Duration(ms) * time.Millisecond).Format(time.RFC3339Nano), Bid: 101, Ask: 102, AS: 2, BS: 3})
 	}
 	r := vwObserve(at, q, 12)
-	if len(r) != 1 || r[0] != q[1] {
+	if len(r) != 1 || r[0].Time != q[1].Time || r[0].step != 1 {
 		t.Fatal(r)
 	}
 	b := vwSeries{}
@@ -59,5 +59,39 @@ func TestVWAPObservation(t *testing.T) {
 	delete(b, 2)
 	if _, ok := vwReclaim(b); ok {
 		t.Fatal("crossed gap")
+	}
+}
+func TestVWAPStagedSettlement(t *testing.T) {
+	ctx := newTestCtx(t)
+	db := ctx.AppDB()
+	id := mustCreatePortfolio(t, ctx, vwStagedBook, []string{"equity"})
+	other := mustCreatePortfolio(t, ctx, vwBook, []string{"equity"})
+	buys := []vwQuote{
+		{step: 1, Bid: 99.98, Ask: 100, AS: 10},
+		{step: 2, Bid: 99.97, Ask: 100, AS: 10},
+		{step: 3, Bid: 99.97, Ask: 100, AS: 12},
+		{step: 4, Bid: 99.99, Ask: 100.01, AS: 3},
+		{step: 5, Bid: 98, Ask: 99.99, AS: 10},
+		{step: 6, Bid: 99.97, Ask: 99.99, AS: 4},
+		{step: 7, Bid: 99.96, Ask: 99.98, AS: 10},
+	}
+	r := vwRun{Staged: true, Status: "ready", Date: "2026-12-30", Symbol: "AAPL", Reason: "qualified", buy: buys[0], buys: buys, reference: 100, maxQty: 25, sells: []vwQuote{{Bid: 102, Ask: 102.01, BS: 20}}}
+	if vwSettle(db, "test-proj", other, 14, 331, &r) == nil {
+		t.Fatal("staged trade accepted in original account")
+	}
+	if q, _ := r.legs(1000); q != 9 {
+		t.Fatal("cash limit", q)
+	}
+	if q, _ := r.legs(100000); q != 16 {
+		t.Fatal("staged quantity", q)
+	}
+	for i := 0; i < 2; i++ {
+		if err := vwSettle(db, "test-proj", id, 14, 331, &r); err != nil {
+			t.Fatal(err)
+		}
+		p, err := dbGetPortfolio(db, "test-proj", id)
+		if err != nil || len(r.OrderIDs) != 2 || math.Abs(p.Cash-(100000+1632*.9997-1599.96*1.0003)) > 1e-6 {
+			t.Fatalf("cash %+v %v", p, err)
+		}
 	}
 }

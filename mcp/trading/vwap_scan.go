@@ -55,6 +55,7 @@ func vwRoster() (map[string]vwIssuer, []string, error) {
 type vwBar struct{ o, h, l, c, v float64 }
 type vwSeries map[int]vwBar
 type vwSource struct {
+	staged   bool
 	ctx      context.Context
 	api      sdk.PlatformClient
 	conn     int64
@@ -303,7 +304,7 @@ func (s *vwSource) scan(day usEquitySession) (*vwRun, error) {
 	if len(hist) != 20 {
 		return nil, errors.New("missing prior sessions")
 	}
-	result := &vwRun{Date: open.Format(time.DateOnly), Universe: len(names), Status: "ready", Reason: "no qualifying reclaim"}
+	result := &vwRun{Staged: s.staged, Date: open.Format(time.DateOnly), Universe: len(names), Status: "ready", Reason: "no qualifying reclaim"}
 	pm := map[string]vwStats{}
 	var liquid []string
 	for i := 0; i < len(names); i += 115 {

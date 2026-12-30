@@ -78,7 +78,7 @@ func (p *fixtureTrading) CallAppResult(app, tool string, args map[string]any, ou
 		if args["portfolio_id"] != nil {
 			ids = []string{"sim-buy", "sim-sell"}
 		}
-		result = map[string]any{"Date": "2026-12-30", "Status": "ready", "Symbol": "AAPL", "Reason": "qualified", "OrderIDs": ids}
+		result = map[string]any{"Staged": args["variant"] == "staged", "Date": "2026-12-30", "Status": "ready", "Symbol": "AAPL", "Reason": "qualified", "OrderIDs": ids}
 	case "market_weekly_breakout":
 		result = map[string]any{"date": "2026-12-31", "rank": weeklyRank{Members: 2569, Priced: 2563, Eligible: 2, Holdings: "2026-12-30", Leaders: []string{"AAPL", "MSFT"}, Scores: []float64{.4, .3}}}
 	case "market_sp500_blend":

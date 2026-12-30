@@ -77,7 +77,7 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 			e.logger.Warn("strategy cannot run live", "assignment_id", a.ID, "err", err)
 			continue
 		}
-		if def.Selector == vwID {
+		if vwSelector(def.Selector) {
 			n, issue := vwEvaluate(e, app, a, strategy, def, now)
 			if issue != nil {
 				e.logger.Warn("VWAP simulation deferred", "assignment_id", a.ID, "err", issue)

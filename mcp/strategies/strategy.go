@@ -251,8 +251,8 @@ func enrichStrategyRuntime(db *sql.DB, projectID string, strategies []*Strategy,
 }
 
 func decorateStrategyAssignmentSchedule(assignment *StrategyAssignment, def *StrategyDefinition, now time.Time) {
-	if def.Selector == vwID {
-		vwSchedule(assignment, now)
+	if vwSelector(def.Selector) {
+		vwSchedule(assignment, now, def.Selector)
 		return
 	}
 	if def.Selector != "" {
@@ -412,9 +412,9 @@ func (a *App) toolStrategyEvaluate(ctx *sdk.AppCtx, args map[string]any) (any, e
 			return nil, err
 		}
 	}
-	if def.Selector == vwID {
+	if vwSelector(def.Selector) {
 		var report map[string]any
-		err := callTrading(ctx, "market_vwap_paper", map[string]any{"_project_id": pid}, &report)
+		err := callTrading(ctx, "market_vwap_paper", vwArgs(pid, def.Selector), &report)
 		return map[string]any{"reports": []map[string]any{report}}, err
 	}
 	var result *liveRuleResult
@@ -460,7 +460,7 @@ func (a *App) toolStrategyAssign(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	portfolio := state.Portfolio
-	if def.Selector == vwID && (strategy.Version != 1 || !vwAccount(portfolio)) {
+	if vwSelector(def.Selector) && (strategy.Version != 1 || !vwAccount(portfolio, def.Selector)) {
 		return nil, errors.New("dedicated VWAP simulation portfolio required")
 	}
 	if def.Selector != "" && (!blendPaper(portfolio) || !contains(portfolio.AllowedClasses, "equity") || (strArg(args, "cadence") != "" && strArg(args, "cadence") != "1d")) {

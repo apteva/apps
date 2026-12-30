@@ -8,17 +8,42 @@ import (
 
 const vwID = "us_vwap_reclaim_30m_liquid_v1"
 
-func vwAccount(p *Portfolio) bool {
-	return blendPaper(p) && p.Name == "US VWAP Reclaim 30m — Paper" && p.AgentID == "" && len(p.AllowedClasses) == 1 && p.AllowedClasses[0] == "equity"
+const vwStageID = "us_vwap_reclaim_staged_extend_v1"
+
+func vwSelector(selector string) bool { return selector == vwID || selector == vwStageID }
+func vwArgs(pid, selector string) map[string]any {
+	args := map[string]any{"_project_id": pid}
+	if selector == vwStageID {
+		args["variant"] = "staged"
+	}
+	return args
 }
-func vwSchedule(a *StrategyAssignment, now time.Time) {
+func vwSlot(a *StrategyAssignment, open time.Time, selector string) time.Time {
+	if selector == vwStageID {
+		// Do not add a morning trade retroactively to a newly assigned portfolio.
+		created, err := time.Parse(time.RFC3339, a.CreatedAt)
+		if err != nil || created.After(open.Add(-time.Minute)) {
+			return time.Time{}
+		}
+		return open.Add(125 * time.Minute).UTC()
+	}
+	return open.Add(115 * time.Minute).UTC()
+}
+func vwAccount(p *Portfolio, selector string) bool {
+	name := "US VWAP Reclaim 30m — Paper"
+	if selector == vwStageID {
+		name = "US VWAP Staged 30–40m — Paper"
+	}
+	return blendPaper(p) && vwSelector(selector) && p.Name == name && p.AgentID == "" && len(p.AllowedClasses) == 1 && p.AllowedClasses[0] == "equity"
+}
+func vwSchedule(a *StrategyAssignment, now time.Time, selector string) {
 	a.Eligibility = "waiting"
 	a.EligibilityReason = "waiting_for_delayed_sip"
 	loc, _ := time.LoadLocation("America/New_York")
 	for i := 0; i <= 12; i++ {
 		d := usEquitySessionAt(now.In(loc).AddDate(0, 0, i))
-		slot := d.Open.Add(115 * time.Minute).UTC()
-		if !d.OpenDay || !now.Before(d.Close) || !strategyAssignmentCheckDue(a, slot) {
+		slot := vwSlot(a, d.Open, selector)
+		if slot.IsZero() || !d.OpenDay || !now.Before(d.Close) || !strategyAssignmentCheckDue(a, slot) {
 			continue
 		}
 		a.NextEligibleAt = slot.Format(time.RFC3339)
@@ -31,17 +56,21 @@ func vwSchedule(a *StrategyAssignment, now time.Time) {
 }
 func vwEvaluate(e *engine, app *sdk.AppCtx, a *StrategyAssignment, strategy *Strategy, def *StrategyDefinition, now time.Time) (int, error) {
 	d := usEquitySessionAt(now)
-	slot := d.Open.Add(115 * time.Minute).UTC()
-	if !d.OpenDay || now.Before(slot) || !now.Before(d.Close) || !strategyAssignmentCheckDue(a, slot) || strategy.Version != 1 {
+	slot := vwSlot(a, d.Open, def.Selector)
+	if slot.IsZero() || !d.OpenDay || now.Before(slot) || !now.Before(d.Close) || !strategyAssignmentCheckDue(a, slot) || strategy.Version != 1 {
 		return 0, nil
 	}
 	var r struct {
 		Date, Status, Reason, Symbol string
 		OrderIDs                     []string
+		Staged                       bool
 	}
-	args := map[string]any{"_project_id": a.ProjectID}
+	args := vwArgs(a.ProjectID, def.Selector)
 	if err := callTrading(app, "market_vwap_paper", args, &r); err != nil {
 		return 0, err
+	}
+	if r.Staged != (def.Selector == vwStageID) {
+		return 0, fmt.Errorf("VWAP variant mismatch")
 	}
 	if r.Status != "ready" || r.Date != d.Open.Format(time.DateOnly) {
 		return 0, nil
@@ -51,7 +80,7 @@ func vwEvaluate(e *engine, app *sdk.AppCtx, a *StrategyAssignment, strategy *Str
 		return 0, err
 	}
 	pf := state.Portfolio
-	if !vwAccount(pf) || pf.Status != "active" || !portfolioAllowsAutomatedExecution(pf) || state.UsesBacktestPricing() || validateStrategyUniverse(pf, def, state.Violations) != nil {
+	if !vwAccount(pf, def.Selector) || pf.Status != "active" || !portfolioAllowsAutomatedExecution(pf) || state.UsesBacktestPricing() || validateStrategyUniverse(pf, def, state.Violations) != nil {
 		return 0, fmt.Errorf("VWAP account unavailable")
 	}
 	if ok, reason := scorecardAllowsExecution(e.db, state, strategy.ID); !ok {
