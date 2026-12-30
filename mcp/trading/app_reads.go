@@ -439,7 +439,7 @@ func toolFillsFeed(call context.Context, ctx *sdk.AppCtx, args map[string]any) (
 func (a *App) appReadTools() []sdk.Tool {
 	symbols := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	return []sdk.Tool{
-		{Name: "market_vwap_paper", Exposure: sdk.ToolExposureAppOnly, Description: "Delayed session replay for dedicated VWAP paper portfolios.", InputSchema: schemaObject(map[string]any{"portfolio_id": map[string]any{"type": "integer"}, "strategy_id": map[string]any{"type": "integer"}, "session": map[string]any{"type": "string"}, "variant": map[string]any{"type": "string", "enum": []string{"staged"}}}, nil), HandlerCtx: vwTool},
+		{Name: "market_vwap_paper", Exposure: sdk.ToolExposureAppOnly, Description: "Delayed session replay for dedicated VWAP paper portfolios.", InputSchema: schemaObject(map[string]any{"portfolio_id": map[string]any{"type": "integer"}, "strategy_id": map[string]any{"type": "integer"}, "session": map[string]any{"type": "string"}, "variant": map[string]any{"type": "string", "enum": []string{"staged", "calm"}}}, nil), HandlerCtx: vwTool},
 		{Name: "market_weekly_breakout", Exposure: sdk.ToolExposureAppOnly, Description: "Latest complete weekly IWV breakout ranking from public daily bars.",
 			InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 				caller, _, err := appReadCaller(call, args)

@@ -24,12 +24,12 @@ func TestVWAPBooking(t *testing.T) {
 			t.Fatalf("cash %+v %v", p, err)
 		}
 		p.LiveArmed = true
-		if vwAllowed(p, false) {
+		if vwAllowed(p, false, false) {
 			t.Fatal("live accepted")
 		}
 		p.LiveArmed = false
 		p.BrokerSlug = "alpaca-trading"
-		if vwAllowed(p, false) {
+		if vwAllowed(p, false, false) {
 			t.Fatal("broker accepted")
 		}
 	}
@@ -93,5 +93,69 @@ func TestVWAPStagedSettlement(t *testing.T) {
 		if err != nil || len(r.OrderIDs) != 2 || math.Abs(p.Cash-(100000+1632*.9997-1599.96*1.0003)) > 1e-6 {
 			t.Fatalf("cash %+v %v", p, err)
 		}
+	}
+}
+func TestVWAPSPYVol(t *testing.T) {
+	d := usEquitySessionAt(time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC))
+	var bars []alpacaWireBar
+	px := 100.
+	for i := 1; len(bars) < 21; i++ {
+		day := usEquitySessionAt(d.Open.AddDate(0, 0, -i))
+		if !day.OpenDay {
+			continue
+		}
+		bars = append(bars, alpacaWireBar{Time: day.Open.UTC().Format(time.RFC3339), Close: px})
+		if len(bars)%2 == 1 {
+			px /= 1.01
+		} else {
+			px /= .99
+		}
+	}
+	bars = append(bars, alpacaWireBar{Time: d.Open.UTC().Format(time.RFC3339), Close: 5000})
+	vol, asof, err := vwSPYVol(d.Open, bars)
+	if err != nil || asof != "2026-12-29" || math.Abs(vol-math.Sqrt(.0001*20*252/19)) > 1e-10 {
+		t.Fatal(vol, asof, err)
+	}
+	if _, _, err := vwSPYVol(d.Open, bars[1:]); err == nil {
+		t.Fatal("missing close")
+	}
+	if _, _, err := vwSPYVol(d.Open, append(bars, bars[0])); err == nil {
+		t.Fatal("duplicate close")
+	}
+}
+func TestVWAPFilterAccount(t *testing.T) {
+	ctx := newTestCtx(t)
+	db := ctx.AppDB()
+	id := mustCreatePortfolio(t, ctx, vwCalmBook, []string{"equity"})
+	other := mustCreatePortfolio(t, ctx, vwStagedBook, []string{"equity"})
+	r := vwRun{Staged: true, Calm: true, SPYAsOf: "2026-12-29", SPYVol20: .20, Status: "ready", Date: "2026-12-30", Symbol: "AAPL", Reason: "qualified", buy: vwQuote{Bid: 99.98, Ask: 100, AS: 10}, reference: 100, maxQty: 10, sells: []vwQuote{{Bid: 102, Ask: 102.01, BS: 10}}}
+	if vwSettle(db, "test-proj", id, 15, 331, &r) == nil {
+		t.Fatal("accepted threshold trade")
+	}
+	r.Reason = "prior SPY volatility at or above 20%"
+	if err := vwSettle(db, "test-proj", id, 15, 331, &r); err != nil || len(r.OrderIDs) > 0 {
+		t.Fatal("expected cash", err)
+	}
+	r.Reason = "qualified"
+	r.SPYVol20 = .19999
+	if vwSettle(db, "test-proj", other, 15, 331, &r) == nil {
+		t.Fatal("other book accepted")
+	}
+	if err := vwSettle(db, "test-proj", id, 15, 331, &r); err != nil || len(r.OrderIDs) != 2 {
+		t.Fatal(err)
+	}
+}
+func TestVWAPSPYSpecialClosure(t *testing.T) {
+	open := usEquitySessionAt(time.Date(2025, 1, 10, 15, 0, 0, 0, time.UTC)).Open
+	var bars []alpacaWireBar
+	for i := 1; len(bars) < 21; i++ {
+		day := usEquitySessionAt(open.AddDate(0, 0, -i))
+		if day.OpenDay && day.Open.Format(time.DateOnly) != "2025-01-09" {
+			bars = append(bars, alpacaWireBar{Time: day.Open.UTC().Format(time.RFC3339), Close: 500})
+		}
+	}
+	v, asof, err := vwSPYVol(open, bars)
+	if err != nil || asof != "2025-01-08" || v != 0 {
+		t.Fatal(v, asof, err)
 	}
 }

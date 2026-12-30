@@ -25,6 +25,9 @@ type vwQuote struct {
 	AS   float64 `json:"as"`
 }
 type vwRun struct {
+	Calm                                                      bool
+	SPYVol20                                                  float64
+	SPYAsOf                                                   string
 	Staged, Extended                                          bool
 	buys                                                      []vwQuote
 	Date, Status, Reason, Symbol                              string
@@ -208,10 +211,16 @@ func (r vwRun) legs(cash float64) (float64, []vwLeg) {
 	impact := proceeds*.0001 + left*last.Bid*.0025
 	return q, []vwLeg{{"buy", cost / q * 1.0001, cost * .0002, cost * .0001, entrySpread, r.Entry}, {"sell", (proceeds - impact) / q, proceeds * .0002, impact, spread, r.Exit}}
 }
-func vwAllowed(p *Portfolio, staged bool) bool {
+func vwAllowed(p *Portfolio, staged, calm bool) bool {
 	name := vwBook
 	if staged {
 		name = vwStagedBook
+	}
+	if calm {
+		if !staged {
+			return false
+		}
+		name = vwCalmBook
 	}
 	return p != nil && p.Name == name && p.Status == "active" && p.Mode == "paper" && p.ExecutionEnvironment == "simulation" && !p.LiveArmed && p.BrokerSlug == "" && p.AgentID == "" && len(p.AllowedClasses) == 1 && p.AllowedClasses[0] == "equity"
 }
@@ -223,8 +232,11 @@ func vwSettle(db *sql.DB, pid string, book, strategy, install int64, run *vwRun)
 	if err != nil {
 		return err
 	}
-	if !vwAllowed(pf, run.Staged) || strategy <= 0 || install <= 0 || run.Status != "ready" {
+	if !vwAllowed(pf, run.Staged, run.Calm) || strategy <= 0 || install <= 0 || run.Status != "ready" {
 		return errors.New("dedicated VWAP simulation account required")
+	}
+	if run.Calm && (run.SPYAsOf == "" || run.SPYAsOf >= run.Date || run.SPYVol20 < 0 || math.IsNaN(run.SPYVol20) || math.IsInf(run.SPYVol20, 0) || (run.SPYVol20 >= .20 && run.Reason == "qualified")) {
+		return errors.New("invalid SPY volatility gate")
 	}
 	ref := fmt.Sprintf("vwap-%d-%s", book, run.Date)
 	ids := []string{ref + "-buy", ref + "-sell"}
@@ -259,7 +271,7 @@ func vwSettle(db *sql.DB, pid string, book, strategy, install int64, run *vwRun)
 	}
 	defer tx.Rollback()
 	current, err := scanPortfolio(tx.QueryRow(`SELECT id,project_id,name,COALESCE(agent_id,''),mandate,allowed_classes,starting_cash,cash,available_cash,status,mode,COALESCE(broker_slug,''),execution_environment,live_armed,created_at,updated_at FROM portfolios WHERE id=? AND project_id=?`, book, pid))
-	if err != nil || !vwAllowed(current, run.Staged) || current.Cash != pf.Cash || current.Cash < qty*legs[0].px+legs[0].fee {
+	if err != nil || !vwAllowed(current, run.Staged, run.Calm) || current.Cash != pf.Cash || current.Cash < qty*legs[0].px+legs[0].fee {
 		return errors.New("VWAP paper account changed")
 	}
 	var occupied int
@@ -285,7 +297,7 @@ func vwSettle(db *sql.DB, pid string, book, strategy, install int64, run *vwRun)
 		if !ok {
 			return errors.New("VWAP order not claimed")
 		}
-		meta := map[string]any{"order_id": o.ID, "symbol": o.Symbol, "side": v.side, "market_at": v.at.UTC().Format(time.RFC3339), "source": "delayed_sip", "staged": run.Staged, "extended": run.Extended, "fee": v.fee, "spread_cost": v.spread, "slippage_cost": v.impact}
+		meta := map[string]any{"order_id": o.ID, "symbol": o.Symbol, "side": v.side, "market_at": v.at.UTC().Format(time.RFC3339), "source": "delayed_sip", "staged": run.Staged, "spy_filter": run.Calm, "spy_vol20": run.SPYVol20, "spy_as_of": run.SPYAsOf, "extended": run.Extended, "fee": v.fee, "spread_cost": v.spread, "slippage_cost": v.impact}
 		if err = dbInsertFillDetailed(tx, pid, o.ID, book, qty, v.px, v.fee, FillCostDetails{VenueSlug: "simulation", FeeCurrency: "USD", LiquidityRole: "taker", FeeBps: 2, SpreadCost: v.spread, SlippageCost: v.impact, Metadata: meta}); err != nil {
 			return err
 		}
@@ -334,17 +346,20 @@ func vwDay(now time.Time, staged bool) usEquitySession {
 	}
 	return usEquitySession{}
 }
-func vwLookup(ctx *sdk.AppCtx, pid string, d usEquitySession, staged bool) vwRun {
+func vwLookup(ctx *sdk.AppCtx, pid string, d usEquitySession, staged, gateOnly bool) vwRun {
 	key := pid + "@" + d.Open.Format(time.DateOnly)
 	if staged {
 		key += ":staged"
+	}
+	if gateOnly {
+		key += ":spy"
 	}
 	vwJobs.Lock()
 	defer vwJobs.Unlock()
 	if j := vwJobs.byProject[key]; j != nil && (j.retry.IsZero() || time.Now().Before(j.retry)) {
 		return j.run
 	}
-	job := &vwJob{run: vwRun{Staged: staged, Date: d.Open.Format(time.DateOnly), Status: "scanning", Reason: "connecting to SIP"}}
+	job := &vwJob{run: vwRun{Staged: staged, Calm: gateOnly, Date: d.Open.Format(time.DateOnly), Status: "scanning", Reason: "connecting to SIP"}}
 	for k, j := range vwJobs.byProject {
 		if len(vwJobs.byProject) > 12 && j.run.Status != "scanning" {
 			delete(vwJobs.byProject, k)
@@ -377,6 +392,10 @@ func vwLookup(ctx *sdk.AppCtx, pid string, d usEquitySession, staged bool) vwRun
 		c, cancel := context.WithTimeout(context.Background(), 22*time.Minute)
 		defer cancel()
 		src := vwSource{staged, c, api, id, func(label string) { vwJobs.Lock(); job.run.Reason = label; vwJobs.Unlock() }}
+		if gateOnly {
+			result, issue = src.vwGate(d)
+			return
+		}
 		result, issue = src.scan(d)
 	}()
 	return job.run
@@ -391,10 +410,10 @@ func vwTool(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, er
 	}
 	now := time.Now()
 	variant := strArg(args, "variant")
-	if variant != "" && variant != "staged" {
+	if variant != "" && variant != "staged" && variant != "calm" {
 		return nil, errors.New("invalid VWAP variant")
 	}
-	staged := variant == "staged"
+	staged := variant == "staged" || variant == "calm"
 	day := vwDay(now, staged)
 	if !day.OpenDay {
 		return nil, errors.New("session unavailable")
@@ -403,7 +422,22 @@ func vwTool(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, er
 	if book > 0 && (!now.Before(day.Close) || strArg(args, "session") != day.Open.Format(time.DateOnly)) {
 		return nil, errors.New("outside VWAP paper replay window")
 	}
-	r := vwLookup(ctx, pid, day, staged)
+	var r vwRun
+	if variant == "calm" {
+		gate := vwLookup(ctx, pid, day, true, true)
+		if gate.Status != "ready" || gate.SPYVol20 >= .20 {
+			r = gate
+		} else {
+			// Attach the filter to a copy. Both staged accounts use the exact same
+			// unmodified quotes, but calculate quantities against their own cash.
+			r = vwLookup(ctx, pid, day, true, false)
+			r.Calm = true
+			r.SPYAsOf = gate.SPYAsOf
+			r.SPYVol20 = gate.SPYVol20
+		}
+	} else {
+		r = vwLookup(ctx, pid, day, staged, false)
+	}
 	if book > 0 && r.Status == "ready" {
 		if err = vwSettle(ctx.AppDB(), pid, book, int64Arg(args, "strategy_id", 0), caller.AppInstallID, &r); err != nil {
 			return nil, err
