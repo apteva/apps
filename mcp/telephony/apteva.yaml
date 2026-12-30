@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.42.0
+version: 0.43.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -119,6 +119,7 @@ provides:
     - { name: telephony_routes_set_transport, description: "Select programmable WebSocket or direct SIP transport for an inbound route." }
     - { name: telephony_routes_configure_carrier, description: "Configure carrier routing for an inbound route. Args: route_id." }
     - { name: telephony_routes_set_enabled, description: "Enable or disable new inbound admission without changing active calls or carrier resources. Args: route_id, enabled." }
+    - { name: telephony_ivr_safety, description: "Read or change one country direct SIP route. Args: route_id, paused?, fallback_version_id? (published browser flow, empty clears). Platform only." }
     - { name: telephony_outbound_policy, description: "Read or change project outbound admission controls for a number, provider or connection; platform principals only." }
     - { name: telephony_routes_disable, description: "Disable new inbound admission on a route without changing carrier resources or active calls. Args: route_id." }
     - { name: telephony_routes_list,  description: "List inbound call routes. Agents see their own; platform callers see the whole project." }
@@ -477,7 +478,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.42.0
+    ref: telephony/v0.43.0
     entry: mcp/telephony
   port: 8080
   health_check: /health

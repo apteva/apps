@@ -450,6 +450,7 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 			requestFields["queue"] = policyQueueHistory(entry)
 		}
 	}
+	markTestCall(requestFields, callID)
 	request, _ := json.Marshal(requestFields)
 	res, e := tx.Exec(`INSERT OR IGNORE INTO routing_decisions(id,call_id,project_id,flow_version_id,node_id,request_json,created_at,deadline_at,not_before,queue_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, callID, project, plan.VersionID, plan.NodeID, string(request), ringTime(now), deadline, plan.DecisionNotBefore, queueID)
 	if e != nil {
@@ -1291,6 +1292,7 @@ func decisionEventTx(tx *sql.Tx, id, kind, key, dest, at string, identity json.R
 	if len(identity) > 0 && string(identity) != "" {
 		payload["answering_identity"] = identity
 	}
+	markTestCall(payload, call)
 	raw, e := json.Marshal(payload)
 	if e != nil {
 		return fmt.Errorf("encode routing outcome: %w", e)

@@ -1908,7 +1908,7 @@ func (a *App) placeHumanCallForUserWithOptions(ctx *sdk.AppCtx, principal *phone
 	}
 
 	now := time.Now().UTC()
-	callID := newCallID()
+	callID := newPhoneCallID()
 	peerToken := newSecret()
 	// calls.thread_id is unique even for human calls that never spawn a
 	// realtime thread. A stable synthetic id prevents a legacy empty-id row

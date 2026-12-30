@@ -10,6 +10,9 @@ func callbackOpportunityID(call callRow) string {
 }
 
 func callbackEligible(call callRow) bool {
+	if isTestPhoneCall(call.ID) {
+		return false
+	}
 	if call.HandlingReason == "voicemail" {
 		return false
 	}

@@ -26,6 +26,15 @@ func (a *App) applyRouteTransport(ctx *sdk.AppCtx, id, transport string, agentID
 	if !supportsInboundTransport(before.CarrierSlug, desired) {
 		return nil, errors.New("provider does not support selected inbound transport")
 	}
+	if before.InboundTransport == inboundTransportSIPDirect && desired != inboundTransportSIPDirect {
+		paused, fallback, err := a.ivrSafety(before)
+		if err != nil {
+			return nil, err
+		}
+		if paused || fallback != "" {
+			return nil, errors.New("clear IVR pause and fallback before changing transport")
+		}
+	}
 	next := *before
 	next.InboundTransport = desired
 	if err = a.validatePublishedFlowForInboundRoute(&next); err != nil {

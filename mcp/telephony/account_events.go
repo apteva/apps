@@ -221,6 +221,7 @@ func recordAccountObservation(db *sql.DB, o accountObservation) error {
 		payload := map[string]any{"event_id": id, "issue_id": v.ID, "revision": v.Revision, "provider": v.Provider, "carrier_connection_id": o.Connection, "reason": v.Reason, "severity": severity, "affected_operations": []string{v.Operation}, "message": message, "source": o.Source, "occurred_at": o.At.UTC().Format(time.RFC3339Nano)}
 		if o.CallID != "" {
 			payload["call_id"] = o.CallID
+			markTestCall(payload, o.CallID)
 		}
 		raw, _ := json.Marshal(payload)
 		if _, err = tx.ExecContext(request, `INSERT INTO telephony_account_event_outbox(event_id,issue_id,revision,project_id,topic,payload_json) VALUES(?,?,?,?,?,?)`, id, v.ID, v.Revision, o.Project, topic, string(raw)); err != nil {

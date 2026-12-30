@@ -1118,6 +1118,7 @@ func (c *carrierSimCall) report(label string, fields map[string]any) {
 		}
 	}
 	c.mu.Unlock()
+	excludeTestPayout(snapshot)
 	err := c.reporter.ReportIntegrationSimulation(sdk.IntegrationSimulationReport{
 		Integration: c.event.Integration, ConnectionID: c.event.ConnectionID,
 		Collection: c.event.Collection, ID: c.event.ID, Event: label, Fields: snapshot,

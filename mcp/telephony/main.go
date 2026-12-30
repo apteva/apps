@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.42.0
+version: 0.43.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -166,6 +166,7 @@ provides:
     - { name: telephony_routes_set_transport, description: "Select programmable WebSocket or direct SIP transport for an inbound route." }
     - { name: telephony_routes_configure_carrier, description: "Configure carrier routing for an inbound route. Args: route_id." }
     - { name: telephony_routes_set_enabled, description: "Enable or disable new inbound admission without changing active calls or carrier resources. Args: route_id, enabled." }
+    - { name: telephony_ivr_safety, description: "Read or change one country direct SIP route. Args: route_id, paused?, fallback_version_id? (published browser flow, empty clears). Platform only." }
     - { name: telephony_outbound_policy, description: "Read or change project outbound admission controls for a number, provider or connection; platform principals only." }
     - { name: telephony_routes_disable, description: "Disable new inbound admission on a route without changing carrier resources or active calls. Args: route_id." }
     - { name: telephony_routes_list,  description: "List inbound call routes. Agents see their own; platform callers see the whole project." }
@@ -524,7 +525,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.42.0
+    ref: telephony/v0.43.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -1064,6 +1065,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			HandlerCtx:  a.toolRoutesList,
 		},
 		{Name: "telephony_routes_set_enabled", Description: "Enable or disable new inbound admission without changing active calls or carrier resources. Args: route_id, enabled.", InputSchema: schemaObject(map[string]any{"route_id": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}}, []string{"route_id", "enabled"}), HandlerCtx: a.toolRoutesSetEnabled},
+		{Name: "telephony_ivr_safety", Description: "Read or change one country direct SIP route. Args: route_id, paused?, fallback_version_id? (published browser flow, empty clears). Platform only.", InputSchema: schemaObject(map[string]any{"route_id": map[string]any{"type": "string"}, "paused": map[string]any{"type": "boolean"}, "fallback_version_id": map[string]any{"type": "string"}}, []string{"route_id"}), HandlerCtx: a.toolIVRSafety},
 		{Name: "telephony_outbound_policy", Description: "Read or change project outbound admission controls. Platform principals only. Args: scope? (number|provider|connection), value?, enabled?. Disable affects new outbound calls only.", InputSchema: schemaObject(map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"number", "provider", "connection"}}, "value": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}}, nil), HandlerCtx: a.toolOutboundPolicy},
 
 		{
@@ -1685,7 +1687,7 @@ func (a *App) toolPlaceCall(callerCtx context.Context, ctx *sdk.AppCtx, args map
 		return mcpError("direct SIP does not support provider answering machine detection"), nil
 	}
 
-	callID := newCallID()
+	callID := newPhoneCallID()
 	threadID := "tel-" + callID
 	callbackSecret := newSecret()
 	now := time.Now().UTC()
@@ -2199,6 +2201,7 @@ func (a *App) toolActiveCalls(callerCtx context.Context, ctx *sdk.AppCtx, _ map[
 			"placed_at": r.PlacedAt,
 			"duration":  callDuration(r),
 		})
+		markTestCall(out[len(out)-1], r.ID)
 	}
 	return map[string]any{"calls": out}, nil
 }
@@ -3499,30 +3502,37 @@ type inboundCallMetadata struct {
 }
 
 func (a *App) recordInboundCall(route *routeRow, carrierSID, from, to string, metadata ...inboundCallMetadata) (*callRow, bool, error) {
+	call, _, created, err := a.admitInboundCall(route, carrierSID, from, to, metadata...)
+	return call, created, err
+}
+
+// Return the exact plan committed at admission. A second resolution could
+// select a different schedule or fall through to automatic pickup on error.
+func (a *App) admitInboundCall(route *routeRow, carrierSID, from, to string, metadata ...inboundCallMetadata) (*callRow, *inboundRoutingPlan, bool, error) {
 	existing, err := a.db().findInboundCallByCarrierSID(route.ID, route.CarrierConnectionID, carrierSID)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if existing != nil {
 		pinned, plan, err := a.routingPlanForCall(existing, nil)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		if pinned != nil {
 			*route = *pinned
 		}
 		applyRoutingPlanToRoute(route, plan)
-		return existing, false, nil
+		return existing, plan, false, nil
 	}
 	runtimeDone, err := a.runtimeBegin(true)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	defer runtimeDone()
 	a.admissionMu.RLock()
 	defer a.admissionMu.RUnlock()
 	if err := a.checkInboundAdmission(route); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	policy := loadInboundBurstPolicy(nil)
@@ -3531,14 +3541,14 @@ func (a *App) recordInboundCall(route *routeRow, carrierSID, from, to string, me
 	}
 	suppression, err := a.registerInboundAttempt(route, carrierSID, from, to, time.Now().UTC(), policy)
 	if err != nil {
-		return nil, false, fmt.Errorf("check inbound burst: %w", err)
+		return nil, nil, false, fmt.Errorf("check inbound burst: %w", err)
 	}
 	var plan *inboundRoutingPlan
 	if suppression == "" {
-		plan, err = a.resolveInboundRoutingPlan(route, from, nil)
+		plan, err = a.initialRoutingPlan(route, from)
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("resolve published routing flow: %w", err)
+		return nil, nil, false, fmt.Errorf("resolve published routing flow: %w", err)
 	}
 	if plan != nil {
 		route.AnswerMode = plan.AnswerMode
@@ -3555,11 +3565,11 @@ func (a *App) recordInboundCall(route *routeRow, carrierSID, from, to string, me
 		route.RoutingPrompt = plan.Prompt
 		route.RoutingValidDigits = plan.ValidDigits
 	}
-	callID := newCallID()
+	callID := newPhoneCallID()
 	now := time.Now().UTC()
 	recordingPolicy, err := a.db().recordingSettings(route.ProjectID)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	recordingMode := recordingPolicy.DefaultMode
 	if route.RecordingMode != "" && route.RecordingMode != recordingModeInherit {
@@ -3641,7 +3651,7 @@ func (a *App) recordInboundCall(route *routeRow, carrierSID, from, to string, me
 	}
 	stored, created, err := a.db().insertInboundCallWithEvent(call, msg, plan)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if created && globalCtx != nil {
 		if err := a.publishLifecycleEvents(globalCtx.WithProject(route.ProjectID), stored.ID); err != nil {
@@ -3651,13 +3661,13 @@ func (a *App) recordInboundCall(route *routeRow, carrierSID, from, to string, me
 	if !created {
 		pinned, oldPlan, err := a.routingPlanForCall(stored, nil)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		if pinned != nil {
 			*route = *pinned
 		}
 		applyRoutingPlanToRoute(route, oldPlan)
-		return stored, false, nil
+		return stored, oldPlan, false, nil
 	}
 	a.emitRoutingTrace(route.ProjectID, stored.ID, plan, true)
 	// Only agent-decided routes need the main agent woken to make a pickup
@@ -3670,7 +3680,7 @@ func (a *App) recordInboundCall(route *routeRow, carrierSID, from, to string, me
 			globalCtx.Logger().Warn("send incoming call event deferred", "route", route.ID, "agent", route.AgentID, "err", err)
 		}
 	}
-	return stored, created, nil
+	return stored, plan, created, nil
 }
 
 func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
@@ -4562,6 +4572,7 @@ func callsPublic(rows []callRow) []map[string]any {
 			"hold_state":       r.HoldState, "recording_state": effectiveRecordingControlState(r),
 			"control_error": r.ControlError, "capabilities": callControlCapabilities(r),
 		})
+		markTestCall(out[len(out)-1], r.ID)
 	}
 	return out
 }
@@ -4614,6 +4625,7 @@ func callsPanelPublic(rows []callRow, includeDiagnostics ...bool) []map[string]a
 			"routing_waiting": r.RoutingFlowVersionID != "" && r.RoutingDestinationID == "" && !ringHasBrowser(r.RingOffers),
 			"ring_offers":     r.RingOffers,
 		})
+		markTestCall(out[len(out)-1], r.ID)
 		// Lists do not load it.
 		if r.Directive != "" {
 			out[len(out)-1]["directive"] = r.Directive
@@ -4669,11 +4681,13 @@ func callsPanelErrorMessage(row callRow) string {
 }
 
 func callEventPublic(r callRow) map[string]any {
-	return map[string]any{
+	payload := map[string]any{
 		"call_id": r.ID, "direction": r.Direction, "agent_id": r.AgentID,
 		"route_id": r.RouteID, "carrier": r.CarrierSlug, "to": r.ToNumber,
 		"from": r.FromNumber, "status": r.Status, "placed_at": r.PlacedAt,
 	}
+	markTestCall(payload, r.ID)
+	return payload
 }
 
 func (a *App) panelProject(r *http.Request) (string, error) {

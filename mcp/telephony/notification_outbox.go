@@ -137,6 +137,7 @@ func (a *App) flushCallNotificationsLocked(ctx context.Context) error {
 		payload["event_id"] = v.id
 		payload["revision"] = revision
 		payload["call_id"] = v.call
+		markTestCall(payload, v.call)
 		payload["project_id"] = v.project
 		if _, ok := payload["occurred_at"]; !ok {
 			payload["occurred_at"] = v.at
