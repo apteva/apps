@@ -776,6 +776,8 @@ function LiveVideo({ sessionID, call, label, onState, onUnavailable }: { session
   useEffect(() => { onState(state); if (state === "live") setInputError(""); }, [state, onState]);
 
   useEffect(() => {
+    const started = performance.now();
+    let reported = false;
     let closed = false, token = "", attempt = 0, needKey = true, codec = "";
     let decoder: VideoDecoder | null = null, config: Uint8Array | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
@@ -785,7 +787,14 @@ function LiveVideo({ sessionID, call, label, onState, onUnavailable }: { session
       const c = canvas.current;
       if (c) {
         if (c.width !== frame.displayWidth || c.height !== frame.displayHeight) { c.width = frame.displayWidth; c.height = frame.displayHeight; }
-        c.getContext("2d")?.drawImage(frame, 0, 0);
+        const context = c.getContext("2d");
+        if (context) {
+          context.drawImage(frame, 0, 0);
+          if (!reported) {
+            reported = true;
+            send({ type: "first_picture", ms: Math.round(performance.now() - started) });
+          }
+        }
       }
       frame.close();
       setState("live");

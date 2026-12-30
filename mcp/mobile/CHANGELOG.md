@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.0 — 2026-12-30
+
+- Added optional private runner maintenance sessions. Prepared Android test devices support a cleanup fixture, independent verification and bounded Wi-Fi, simulated disconnect and supervised restart drills.
+- Added Wi-Fi loss and restoration events, managed radio recovery and per-stream statistics including the first frame drawn by the Mobile panel.
+- Upgrade the app and runner together and repeat preparation and baseline capture between rentals. Migration 007 retains pending test seeds until verification. See MAINTENANCE.md for operator setup and limitations.
+
 ## 0.18.0 — 2026-12-28
 
 - Signed Android helper 1.2 requests USB debugging recovery on changes and boot, restricts safe boot and supports credential reset during Direct Boot.

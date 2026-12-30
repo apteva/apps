@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,6 +38,8 @@ const (
 )
 
 type phoneState struct {
+	wifiState    string
+	readMu       sync.Mutex
 	online       bool
 	adbState     string
 	transport    string // adb transport_id; a new one means the phone re-attached
@@ -143,6 +146,11 @@ func (m *healthMonitor) refresh(parent context.Context) map[string]adbListing {
 		return nil // adb itself unavailable: not evidence that phones left
 	}
 	found := parseADBDevices(string(out))
+	for serial := range found {
+		if m.e.drivers.disconnected(serial) {
+			delete(found, serial)
+		}
+	}
 	now := time.Now()
 	var wentOffline, cameBack []string
 	m.mu.Lock()
@@ -205,6 +213,16 @@ func (m *healthMonitor) refresh(parent context.Context) map[string]adbListing {
 func (m *healthMonitor) deviceID(serial string) string {
 	for _, s := range m.adbSessions(serial) {
 		return s.DeviceID
+	}
+	if raw := m.e.drivers.cfg.DevicesJSON; raw != "" {
+		var inventory []Device
+		if json.Unmarshal([]byte(raw), &inventory) == nil {
+			for _, d := range inventory {
+				if d.Platform == "android" && d.UDID == serial {
+					return d.ID
+				}
+			}
+		}
 	}
 	return "android:" + serial
 }
@@ -356,9 +374,16 @@ func (m *healthMonitor) readAll() {
 	wg.Wait()
 }
 
-const healthScript = `echo @battery; dumpsys battery; echo @thermal; dumpsys thermalservice 2>/dev/null | grep -m1 'Thermal Status'; echo @wifi; cmd wifi status 2>/dev/null | grep -E '^Wifi is (enabled|disabled|connected|not connected)'; echo @signal; dumpsys telephony.registry 2>/dev/null | grep -m1 mSignalStrength; echo @screen; dumpsys power | grep -m1 -E 'mWakefulness='; echo @storage; df -k /data | tail -n 1; echo @uptime; cat /proc/uptime; ` + lockScript
+const healthScript = `echo @battery; dumpsys battery; echo @thermal; dumpsys thermalservice 2>/dev/null | grep -m1 'Thermal Status'; echo @wifi; cmd wifi status 2>/dev/null | grep -E '^Wifi is (enabled|disabled|connected|disconnected|not connected)'; echo @signal; dumpsys telephony.registry 2>/dev/null | grep -m1 mSignalStrength; echo @screen; dumpsys power | grep -m1 -E 'mWakefulness='; echo @storage; df -k /data | tail -n 1; echo @uptime; cat /proc/uptime; ` + lockScript
 
 func (m *healthMonitor) read(serial string) {
+	m.mu.Lock()
+	phone := m.phones[serial]
+	m.mu.Unlock()
+	if phone == nil || !phone.readMu.TryLock() {
+		return
+	}
+	defer phone.readMu.Unlock()
 	ctx, cancel := context.WithTimeout(m.e.ctx, 8*time.Second)
 	defer cancel()
 	out, err := m.e.drivers.adb(ctx, serial, "shell", healthScript)
@@ -369,10 +394,39 @@ func (m *healthMonitor) read(serial string) {
 	h.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	h.Alerts = healthAlerts(h)
 	m.mu.Lock()
-	if p := m.phones[serial]; p != nil {
-		p.health = h
-	}
+	phone.health = h
+	online := phone.online
 	m.mu.Unlock()
+	if online {
+		m.wifi(ctx, serial, phone, h)
+	}
+}
+
+// readMu serializes samples per phone. Unknown samples preserve the last
+// confirmed association. A powered radio alone never proves restoration.
+func (m *healthMonitor) wifi(ctx context.Context, serial string, p *phoneState, h *DeviceHealth) {
+	disabled := h.WifiEnabled != nil && !*h.WifiEnabled
+	state := ""
+	if disabled || h.WifiConnected != nil && !*h.WifiConnected {
+		state = "lost"
+	} else if h.WifiConnected != nil && *h.WifiConnected {
+		state = "restored"
+	}
+	if state != "" && p.wifiState != state {
+		if p.wifiState != "" {
+			m.e.events.add("", "mobile.device.wifi_"+state, map[string]any{"device_id": m.deviceID(serial), "time": h.CheckedAt, "enabled": h.WifiEnabled})
+		}
+		p.wifiState = state
+	}
+	if !disabled {
+		return
+	}
+	var prepared int
+	if m.e.db.QueryRow("SELECT count(*) FROM mobile_management WHERE device_id=? AND state='prepared'", m.deviceID(serial)).Scan(&prepared) == nil && prepared == 1 {
+		// The device owner checks its own persistent drill deadline even when
+		// multiple runners observe the same device.
+		_ = m.e.drivers.ownerCall(ctx, serial, "wifi_restore", "ok")
+	}
 }
 
 var (
@@ -440,7 +494,7 @@ func parseHealth(out string) *DeviceHealth {
 				t := true
 				h.WifiConnected = &t
 			}
-			if strings.Contains(l, "wifi is not connected") {
+			if strings.Contains(l, "wifi is not connected") || strings.Contains(l, "wifi is disconnected") {
 				f := false
 				h.WifiConnected = &f
 			}

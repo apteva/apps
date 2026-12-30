@@ -16,7 +16,7 @@ const ownerPackage = "ai.apteva.deviceowner"
 func (a androidLifecycle) actions() []string {
 	ops := []string{"system_apps", "baseline_capture", "baseline_get", "clean", "verify_clean", "wake", "reboot"}
 	if len(ownerAPK) > 0 {
-		ops = append(ops, "prepare", "release")
+		ops = append(ops, "prepare", "release", "test_seed", "drill")
 	}
 	return ops
 }
@@ -36,10 +36,20 @@ func (d *drivers) verifyOwnerAPK(ctx context.Context, serial string) error {
 }
 
 func (d *drivers) ownerCall(ctx context.Context, serial, op, want string) error {
+	return d.ownerOp(ctx, serial, op, want, 0, "")
+}
+func (d *drivers) ownerOp(ctx context.Context, serial, op, want string, seconds int, seed string) error {
 	if err := d.verifyOwnerAPK(ctx, serial); err != nil {
 		return err
 	}
-	out, err := d.shell(ctx, serial, "am", "broadcast", "--user", "0", "-n", ownerPackage+"/.Control", "--es", "op", op)
+	cmd := []string{"am", "broadcast", "--user", "0", "-n", ownerPackage + "/.Control", "--es", "op", op}
+	if seconds > 0 {
+		cmd = append(cmd, "--ei", "seconds", strconv.Itoa(seconds))
+	}
+	if seed != "" {
+		cmd = append(cmd, "--es", "seed", seed)
+	}
+	out, err := d.shell(ctx, serial, cmd...)
 	if err == nil && strings.Contains(string(out), `data="mobile_v1_locked"`) {
 		return problem("device_locked", "management operation requires an unlocked device or a successful credential reset")
 	}

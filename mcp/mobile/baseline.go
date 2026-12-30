@@ -86,6 +86,15 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 	if action == "system_apps" {
 		return e.drivers.systemApps(ctx, s.Device.UDID, m.required)
 	}
+	if action == "prepare" || action == "release" || action == "baseline_capture" {
+		var pending int
+		if err := e.db.QueryRow("SELECT count(*) FROM mobile_test_seeds WHERE device_id=?", s.DeviceID).Scan(&pending); err != nil {
+			return nil, err
+		}
+		if pending != 0 {
+			return nil, problem("setup_required", "clean and verify outstanding test data first")
+		}
+	}
 	if action == "prepare" || action == "release" {
 		return e.enroll(ctx, s, args, m)
 	}
@@ -97,6 +106,14 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 		return nil, problem("device_locked", "cannot inspect locked storage")
 	}
 	switch action {
+	case "drill", "test_seed":
+		if !managed {
+			return nil, problem("setup_required", "prepare the test device first")
+		}
+		if action == "drill" {
+			return e.drill(ctx, s, args)
+		}
+		return e.seed(ctx, s)
 	case "reboot":
 		return e.reboot(ctx, s, managed)
 	case "baseline_capture":
@@ -152,7 +169,7 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 				diff = append(diff, map[string]any{"kind": "app_data_unverified"})
 			}
 		}
-		return map[string]any{"clean": len(diff) == 0, "differences": diff}, nil
+		return e.verifySeed(ctx, s, str(args, "seed_id"), diff)
 	case "wake":
 		return e.drivers.wake(ctx, s.Device.UDID)
 	case "clean":

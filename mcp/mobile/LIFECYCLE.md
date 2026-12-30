@@ -5,7 +5,7 @@ The returned actions describe the driver and build. They do not certify a device
 There is no iOS reset provider yet. Unsupported operations fail without attempting
 a fallback. No operation performs a factory reset.
 
-## Upgrading managed Android devices to 0.18.0
+## Upgrading managed Android devices to 0.19.0
 
 Schedule maintenance between rentals. Finish existing rentals and clean each
 phone with its matching runner before upgrading. Keep the prior runner available
@@ -17,6 +17,10 @@ in place, replaces the reset token and invalidates the old baseline. Capture a
 new baseline before use. The lifecycle actions and database schema are unchanged.
 Unmanaged devices do not receive the helper or these policies.
 
+The 0.19.0 migration creates `mobile_test_seeds` to retain incomplete test
+cleanup across runner restarts. See [Maintenance and recovery](MAINTENANCE.md)
+for the private operator socket, drill limits and Wi-Fi policy.
+
 ## Android management preview
 
 Use a dedicated single-user Android 9+ device on USB ADB, with a working
@@ -27,7 +31,7 @@ prepare request. Management is an operator function. Restrict
 access to Mobile accordingly. Projects with limited device grants cannot prepare
 or release devices. Existing baselines from other projects block enrollment.
 
-1. Upgrade both the app and remote runner to 0.18.0. Open a session and call
+1. Upgrade both the app and remote runner to 0.19.0. Open a session and call
    `mobile_device` with `action=system_apps` before enrollment. This read-only
    operation requires Android ADB and works on an unmanaged phone.
 

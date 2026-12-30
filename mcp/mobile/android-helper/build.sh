@@ -6,7 +6,9 @@ cd "$(dirname "$0")"
 : "${MOBILE_KEYSTORE:?set MOBILE_KEYSTORE to the path of the signing keystore}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-javac --release 8 -classpath "$ANDROID_JAR" -d "$tmp" Admin.java Control.java ConnectionPolicy.java
+javac --release 8 -d "$tmp/tests" WifiRecovery.java tests/WifiRecoveryTest.java
+java -cp "$tmp/tests" ai.apteva.deviceowner.WifiRecoveryTest
+javac --release 8 -classpath "$ANDROID_JAR" -d "$tmp" Admin.java Control.java ConnectionPolicy.java WifiPolicy.java WifiRecovery.java
 java -cp "${D8_JAR:?set D8_JAR to build-tools lib/d8.jar}" com.android.tools.r8.D8 --min-api 28 --lib "$ANDROID_JAR" --output "$tmp" "$tmp"/ai/apteva/deviceowner/*.class
 aapt package -f -M AndroidManifest.xml -S res -I "${FRAMEWORK_RES:-$ANDROID_JAR}" -F "$tmp/base.apk"
 (cd "$tmp"; aapt add base.apk classes.dex)

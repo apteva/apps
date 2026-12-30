@@ -200,6 +200,9 @@ func (h *streamHub) suspend(sid string) {
 	st := h.streams[sid]
 	h.mu.Unlock()
 	if st != nil {
+		st.mu.Lock()
+		st.stats.lastError = "device_unavailable"
+		st.mu.Unlock()
 		st.stopDevice()
 	}
 }
@@ -356,6 +359,10 @@ func (v *viewer) readLoop(st *liveStream) {
 		if json.Unmarshal(data, &in) != nil {
 			continue
 		}
+		if in.Type == "first_picture" && in.Millis != nil {
+			st.picture(*in.Millis)
+			continue
+		}
 		if err := st.input(in); err != nil {
 			msg, _ := json.Marshal(map[string]any{"type": "error", "code": errorCode(err), "error": err.Error()})
 			v.send(wsMessage{websocket.TextMessage, msg})
@@ -364,6 +371,7 @@ func (v *viewer) readLoop(st *liveStream) {
 }
 
 type streamInput struct {
+	Millis  *int    `json:"ms"`
 	Type    string  `json:"type"`   // touch | key | text | keyframe
 	Action  string  `json:"action"` // down | move | up (touch)
 	X       float64 `json:"x"`
@@ -375,8 +383,9 @@ type streamInput struct {
 }
 
 type liveStream struct {
-	hub *streamHub
-	s   Session
+	stats streamStats
+	hub   *streamHub
+	s     Session
 
 	mu       sync.Mutex
 	opts     streamOptions
@@ -430,6 +439,9 @@ func (st *liveStream) viewerCount() int {
 
 func (st *liveStream) addViewer(v *viewer) {
 	st.mu.Lock()
+	if st.stats.started.IsZero() {
+		st.stats.started = time.Now()
+	}
 	st.viewers[v] = true
 	hello, _ := json.Marshal(map[string]any{"type": "hello", "codec": "h264", "width": st.width, "height": st.height, "session_id": st.s.ID})
 	v.send(wsMessage{websocket.TextMessage, hello})
@@ -549,6 +561,9 @@ func (st *liveStream) tryStart() error {
 	err := st.start(gen, opts)
 	st.mu.Lock()
 	st.starting = false
+	if err != nil {
+		st.stats.lastError = errorCode(err)
+	}
 	unwatched := len(st.viewers) == 0
 	st.mu.Unlock()
 	if unwatched {
@@ -617,6 +632,9 @@ func (st *liveStream) recover() {
 func (st *liveStream) lost(gen int) {
 	st.mu.Lock()
 	current := st.gen == gen && st.running
+	if current {
+		st.stats.lastError = "video_connection_lost"
+	}
 	st.mu.Unlock()
 	if !current {
 		return
@@ -835,6 +853,15 @@ func (st *liveStream) readVideo(gen int, video net.Conn) {
 		if config {
 			st.mu.Lock()
 			st.config = msg
+			st.mu.Unlock()
+		}
+		if !config && size > 0 {
+			st.mu.Lock()
+			if gen != st.gen {
+				st.mu.Unlock()
+				return
+			}
+			st.stats.frame(time.Now(), gen)
 			st.mu.Unlock()
 		}
 		st.broadcast(msg, config, key)
