@@ -21,6 +21,7 @@ type deviceGate struct {
 	sessionID string
 }
 type engine struct {
+	restart restartControl
 	db      *sql.DB
 	drivers *drivers
 	backend Backend
@@ -373,6 +374,11 @@ func (e *engine) open(ctx context.Context, pid string, args map[string]any) (Ses
 	return Session{}, problem("device_unavailable", "no matching device; inspect mobile_devices for setup diagnostics")
 }
 func (e *engine) openDevice(ctx context.Context, pid string, d Device, mode string, t int, callerRef string) (Session, error) {
+	e.restart.mu.RLock()
+	defer e.restart.mu.RUnlock()
+	if e.restart.pending {
+		return Session{}, problem("device_busy", "runner restart pending")
+	}
 	g := e.gate(d.ID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -389,11 +395,23 @@ func (e *engine) openDevice(ctx context.Context, pid string, d Device, mode stri
 			return Session{}, problem("device_busy", "device already has an exclusive session")
 		}
 	}
+	prefix := "ses_"
+	if operator(ctx) {
+		prefix = "ses_maint_"
+	} else {
+		var n int
+		if err := e.db.QueryRow("SELECT count(*) FROM mobile_test_seeds WHERE device_id=?", d.ID).Scan(&n); err != nil {
+			return Session{}, err
+		}
+		if n != 0 || e.drivers.disconnected(d.UDID) {
+			return Session{}, problem("device_busy", "maintenance verification pending")
+		}
+	}
 	f, err := lockDevice(e.drivers.cfg.LockDir, e.lockIdentity(d))
 	if err != nil {
 		return Session{}, err
 	}
-	s := Session{ID: id("ses_"), ProjectID: pid, DeviceID: d.ID, Device: d, Mode: mode, Status: "opening", CreatedAt: time.Now().Unix(), ExpiresAt: time.Now().Unix() + int64(t), CallerRef: callerRef}
+	s := Session{ID: id(prefix), ProjectID: pid, DeviceID: d.ID, Device: d, Mode: mode, Status: "opening", CreatedAt: time.Now().Unix(), ExpiresAt: time.Now().Unix() + int64(t), CallerRef: callerRef}
 	_, err = e.db.Exec(`INSERT INTO mobile_sessions (`+sessionColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`, s.ID, pid, d.ID, jsonText(d), mode, s.Status, "", s.CreatedAt, s.ExpiresAt, "")
 	if err != nil {
 		unlockDevice(f)
@@ -493,6 +511,13 @@ func (e *engine) withSessionFor(ctx context.Context, limit time.Duration, pid, s
 }
 
 func (e *engine) Execute(ctx context.Context, pid, tool string, args map[string]any) (any, error) {
+	sid := str(args, "session_id")
+	if !operator(ctx) && (diagnostic(tool, args) || maintenanceID(sid) || boolean(args, "maintenance")) {
+		return nil, problem("forbidden", "private maintenance session required")
+	}
+	if operator(ctx) && tool == "mobile_session" && str(args, "action") == "open" && str(args, "device_id") == "" {
+		return nil, problem("invalid_argument", "maintenance requires an explicit device_id")
+	}
 	if strings.TrimSpace(pid) == "" {
 		return nil, problem("invalid_argument", "an authenticated project scope is required")
 	}
@@ -723,6 +748,13 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			return e.deviceTool(ctx, s, args)
 		})
 	case "mobile_stream":
+		if str(args, "mode") == "stats" {
+			s, err := e.session(pid, str(args, "session_id"))
+			if err != nil {
+				return nil, err
+			}
+			return e.streams.statsFor(s)
+		}
 		return e.withSession(ctx, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
 			switch str(args, "mode") {
 			case "", "poll":
@@ -730,7 +762,7 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			case "video":
 				return e.streams.issue(s, args)
 			}
-			return nil, problem("invalid_argument", "mode must be poll or video")
+			return nil, problem("invalid_argument", "mode must be poll, video or stats")
 		})
 	case "mobile_record":
 		return e.recordTool(ctx, pid, args)

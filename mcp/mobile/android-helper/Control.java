@@ -23,7 +23,7 @@ public final class Control extends BroadcastReceiver {
         PendingResult result = goAsync();
         new Thread(() -> {
             String status = "failed";
-            try { status = execute(c, i.getStringExtra("op")); }
+            try { status = execute(c, i); }
             catch (Exception ignored) { /* closed on permission denial or timeout */ }
             finally {
                 result.setResultData("mobile_v1_" + status);
@@ -56,14 +56,20 @@ public final class Control extends BroadcastReceiver {
     }
 
     @SuppressWarnings("deprecation")
-    private static String execute(Context c, String op) throws Exception {
+    private static String execute(Context c, Intent request) throws Exception {
+        String op = request.getStringExtra("op");
         DevicePolicyManager d = c.getSystemService(DevicePolicyManager.class);
         ComponentName admin = new ComponentName(c, Admin.class);
         KeyguardManager lock = c.getSystemService(KeyguardManager.class);
         if (!d.isDeviceOwnerApp(c.getPackageName()) || !d.isAdminActive(admin)) return "not_owner";
         boolean unlocked = c.getSystemService(UserManager.class).isUserUnlocked();
+        if ("wifi_restore".equals(op)) {
+            WifiPolicy.restore(c, false);
+            return "ok";
+        }
         if (!unlocked && !"status".equals(op) && !"clear_lock".equals(op)) return "locked";
         if ("release".equals(op)) {
+            WifiPolicy.release(c);
             if (!ConnectionPolicy.disable(c)) return "failed";
             for (String rule : RULES) d.clearUserRestriction(admin, rule);
             d.clearResetPasswordToken(admin);
@@ -87,6 +93,13 @@ public final class Control extends BroadcastReceiver {
         if (!d.isResetPasswordTokenActive(admin)) return "inactive";
         for (String rule : RULES) if (!d.getUserRestrictions(admin).getBoolean(rule)) return "policy_missing";
         byte[] secret = token(c, false);
+        if ("wifi_off".equals(op)) return WifiPolicy.off(c, request.getIntExtra("seconds", 0)) ? "ok" : "unavailable";
+        if ("seed_wifi".equals(op)) return WifiPolicy.seed(c, request.getStringExtra("seed")) ? "ok" : "unavailable";
+        if ("seed_pin".equals(op)) {
+            if (lock.isDeviceSecure()) return "locked";
+            String pin = Integer.toString(10000000 + new SecureRandom().nextInt(90000000));
+            return d.resetPasswordWithToken(admin, pin, secret, 0) && lock.isDeviceSecure() ? "ok" : "failed";
+        }
         if ("check_locale".equals(op)) {
             String actual = android.content.res.Resources.getSystem().getConfiguration()
                 .getLocales().toLanguageTags();

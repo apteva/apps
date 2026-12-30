@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -295,6 +296,8 @@ func runnerServer(listen string, h http.Handler) *http.Server {
 
 func runRunner(args []string) error {
 	flags := flag.NewFlagSet("mobile --runner", flag.ContinueOnError)
+	maintenance := flags.Bool("maintenance", false, "enable private local maintenance socket")
+	supervisor := flags.String("restart-supervisor", "", "trusted Unix socket for supervised restart drills")
 	listen := flags.String("listen", "127.0.0.1:9086", "loopback listen address; expose through an HTTPS reverse proxy or SSH tunnel")
 	data := flags.String("data-dir", "", "persistent runner directory (required)")
 	appium := flags.String("appium-url", "", "trusted Appium server URL")
@@ -357,7 +360,24 @@ func runRunner(args []string) error {
 	defer e.Shutdown()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	server := runnerServer(*listen, runnerHandler(e, token))
+	handler := runnerHandler(e, token)
+	if *maintenance {
+		l, err := maintenanceListener(*data)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(filepath.Dir(l.Addr().String()))
+		e.restart.supervisor = *supervisor
+		local := runnerServer("", privateHandler(handler))
+		defer local.Close()
+		log.Printf("Mobile maintenance socket %s", l.Addr())
+		go func() {
+			if err := local.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("maintenance socket stopped: %v", err)
+			}
+		}()
+	}
+	server := runnerServer(*listen, handler)
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)

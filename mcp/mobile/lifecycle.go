@@ -27,10 +27,23 @@ func (e *engine) lifecycle(d Device) lifecycleProvider {
 func (e *engine) deviceTool(ctx context.Context, s Session, args map[string]any) (any, error) {
 	provider := e.lifecycle(s.Device)
 	action := str(args, "action")
+	maintenance := operator(ctx) && maintenanceID(s.ID)
+	if diagnostic("mobile_device", args) {
+		if !maintenance {
+			return nil, problem("forbidden", "private maintenance session required")
+		}
+		if action == "test_seed" && !boolean(args, "confirm") {
+			return nil, problem("invalid_argument", "test_seed requires confirm=true")
+		}
+	}
 	if action == "capabilities" {
 		actions := []string{}
 		if provider != nil {
-			actions = provider.actions()
+			for _, op := range provider.actions() {
+				if maintenance || (op != "test_seed" && op != "drill") {
+					actions = append(actions, op)
+				}
+			}
 		}
 		return map[string]any{"platform": s.Device.Platform, "actions": actions}, nil
 	}
@@ -70,7 +83,7 @@ func (e *engine) managementFor(s Session) (management, error) {
 }
 
 func longLifecycle(tool string, args map[string]any) bool {
-	return tool == "mobile_device" && slicesContains([]string{"reboot", "prepare", "clean"}, str(args, "action"))
+	return tool == "mobile_device" && slicesContains([]string{"reboot", "prepare", "clean", "test_seed"}, str(args, "action"))
 }
 
 const lifecycleTimeout = 4 * time.Minute

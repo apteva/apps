@@ -111,6 +111,7 @@ func runCommand(ctx context.Context, name string, args ...string) ([]byte, error
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 
 type drivers struct {
+	ignored      sync.Map
 	privateRoot  string
 	cfg          runnerConfig
 	command      commandFunc
@@ -124,7 +125,11 @@ type drivers struct {
 func newDrivers(cfg runnerConfig) *drivers {
 	return &drivers{cfg: cfg, command: runCommand, commandInput: runPrivateCommand, http: &http.Client{Timeout: 120 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
+func (d *drivers) disconnected(serial string) bool { _, ok := d.ignored.Load(serial); return ok }
 func (d *drivers) adb(ctx context.Context, serial string, args ...string) ([]byte, error) {
+	if d.disconnected(serial) {
+		return nil, problem("device_unavailable", "simulated disconnect")
+	}
 	return d.command(ctx, "adb", append([]string{"-s", serial}, args...)...)
 }
 func (d *drivers) shell(ctx context.Context, serial string, args ...string) ([]byte, error) {
@@ -186,6 +191,9 @@ func (d *drivers) devices(ctx context.Context) ([]Device, []string, error) {
 			f := strings.Fields(line)
 			if len(f) < 2 || f[0] == "List" || strings.HasPrefix(f[0], "*") {
 				continue
+			}
+			if d.disconnected(f[0]) {
+				f[1] = "offline"
 			}
 			if serials["android:"+f[0]] {
 				for i := range devices {
