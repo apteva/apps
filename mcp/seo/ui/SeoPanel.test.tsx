@@ -331,3 +331,44 @@ test("backlink settings are opt-in and separate from rank tracking", async () =>
   expect(container.textContent).toContain("Settings saved");
   expect(requests.some(r=>r.tool==="refresh")).toBe(false);
 });
+
+test("monitoring surfaces partial coverage and billing review without a paid request", async () => {
+  const market = { id: 21, location_name: "Ireland", language_code: "en" };
+  delayed = (tool) => {
+    if (tool === "domain_inventory_status") return Promise.resolve({
+      settings: { enabled: false, location_ids: [21], frequency: "monthly", refresh_day: 28, keyword_limit: 1000, monthly_budget_usd: 1 },
+      markets: [{ location: market, latest: { run_id: 7, status: "uncertain", keywords: 10, total: 40, message: "Check provider billing" } }],
+      aggregate: { unique_keywords: 8, estimated_traffic: 4, markets_reporting: 1, complete_markets: 0, markets: 1 },
+      estimated_cost_usd: 0.14412, spent_usd: 0.012, held_usd: 0.132,
+    });
+    if (tool === "domain_inventory_history" || tool === "domain_keyword_changes") return Promise.resolve({ items: [], comparable: false });
+    return undefined;
+  };
+  await mount();
+  await click("Domains");
+  await click("Monitoring");
+  expect(container.textContent).toContain("Automatic refresh off");
+  expect(container.textContent).toContain("Ireland");
+  expect(container.textContent).toContain("10 / 40 keywords");
+  expect(container.textContent).toContain("Check provider billing");
+  await click("Keyword changes");
+  expect(container.textContent).toContain("two complete snapshots");
+  expect(requests.find(r => r.tool === "domain_keyword_changes")?.args.location_id).toBe(21);
+  await click("Resume inventory");
+  expect(container.textContent).toContain("Confirm retry");
+  expect(requests.some(r => r.tool === "refresh" || r.tool === "resume")).toBe(false);
+});
+
+test("domain market selection scopes both cached rankings and metrics", async () => {
+  delayed = tool => tool === "locations" ? Promise.resolve({ locations: [
+    { id: 87, provider: "dataforseo", search_engine: "google", location_name: "Ireland", language_code: "en" },
+  ] }) : undefined;
+  await mount();
+  await click("Domains");
+  const select = container.querySelector("#seo-domain-market") as HTMLSelectElement;
+  await act(async () => { select.value = "87"; select.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event); });
+  for (const tool of ["domains_get", "rankings_for_domain"]) {
+    expect(requests.filter(r=>r.tool === tool).at(-1)?.args.location_id).toBe(87);
+  }
+  expect(requests.some(r=>r.tool==="refresh")).toBe(false);
+});

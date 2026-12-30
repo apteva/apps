@@ -3,6 +3,91 @@
 Generic SEO research workbench for Apteva. Track domains, keywords, rankings,
 and backlinks; pull metrics from any provider behind one pluggable role.
 
+## Domain keyword inventories in v0.11.0
+
+Open **Domains → select a site → Monitoring**. The same controls work for
+sites and competitors. Each project chooses its own Google markets and
+budget. Migration 016 adds tables without rewriting earlier rankings,
+trackers, backlinks or schedules. The first inventory establishes a baseline.
+Existing manual observations remain in the dashboard history.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| Automatic inventory refresh | Off | Enable separately for each tracked domain. |
+| Schedule | Monthly on day 28 | Daily, weekly (Monday = 1) or monthly (days 1–28) at 00:00 UTC. |
+| Markets | Domain's active DataForSEO Google default | Each location ID identifies a country or location and language. |
+| Keywords per market | 1,000 | Use 0 for all available results within budget. |
+| Monthly cap | $1 | Shared by manual and scheduled inventory calls for this project and host across markets. Use $0 to block purchases. |
+
+The native `domain_inventory_scheduler` worker checks each project every
+15 minutes in Apteva. It combines missed dates into one current refresh.
+It uses the bound DataForSEO integration and runs independently of the
+development machine. Rank tracking and backlinks keep their own budgets
+and schedules. Discovered terms enter the keyword list without enrolling
+in paid tracking. YepAPI keeps its existing manual refresh path.
+
+### Coverage and cost
+
+Each market uses a [domain overview](https://docs.dataforseo.com/v3/dataforseo_labs/google/domain_rank_overview/live/)
+and [ranked keywords](https://docs.dataforseo.com/v3/dataforseo_labs/google/ranked_keywords/live/)
+ordered by organic rank and keyword. The app requests up to 1,000 live
+rows at a time. At [standard Google Labs prices](https://dataforseo.com/pricing/dataforseo-labs/dataforseo-google-api),
+the reservation is $0.012 per task plus $0.00012 per requested row.
+One overview and 1,000 keywords cost up to $0.14412 at these rates.
+Review `inventoryTask` and `inventoryItem` if provider rates change.
+A binding with different pricing can report a different actual cost.
+
+The app reserves credit before dispatch and records reported charges,
+including zero. Unconfirmed charges remain reserved through the UTC month.
+It never tops up the provider balance. A request already in flight can
+finish after a settings change. A budget stop, provider failure or interrupted
+request preserves the last published dashboard. Use **Resume inventory**
+to continue after review. If the charge is uncertain, check provider billing
+before confirming a retry. The provider may already have processed the call.
+
+One job owns a host and market at a time. The app reuses published coverage
+for 24 hours, including across projects that track the same host. A higher
+limit can extend a recent capped snapshot. Limits bound purchases, so a
+larger cached inventory can be returned at no charge. Committed pages
+survive restarts. A confirmed retry starts fresh if a checkpoint is over
+24 hours old or superseded. The manual dashboard refresh accepts `force=true`
+to bypass the cache, subject to the budget and duplicate-request checks.
+
+### Editorial reads
+
+All five MCP tools use stored data. Start with `domains_list` and pass the
+current project's `domain_id`. Specify `location_id` when comparing rankings
+across time. List results accept `limit` (1–100) and `offset`.
+
+| Tool | Purpose |
+| --- | --- |
+| `domain_inventory_status` | Check settings, next due times, latest attempts, last successes, estimated cost, confirmed spend and holds. The aggregate deduplicates keywords and sums estimated traffic across configured markets. |
+| `domain_inventory_history` | Inspect execution history and coverage. Pass a published `run_id` to page through its keywords. |
+| `domain_keyword_changes` | Review movements, traffic changes and entries into the top 3, 10 and 20 between the last two distinct snapshots. |
+| `domain_page_changes` | Find URLs gaining or losing keywords and estimated traffic. Missing traffic observations remain unknown. |
+| `domain_keyword_opportunities` | Prioritize positions 4–20 by rank, volume, difficulty, traffic potential and upward momentum. Optional `competitor_domain_id` adds observed referring-domain gaps on pages ranking for the same keyword. |
+
+For a weekly review, check freshness and coverage first. Only two complete
+inventories for the same market support new and lost keyword classifications
+or page deltas. Limited results still show movement for keywords in both.
+An opportunity score is a sorting heuristic. Check `backlink_status` for both
+sites before drawing conclusions from missing links. The dashboard tools
+`domains_get` and `rankings_for_domain` also accept `location_id`.
+
+### Inventory HTTP routes
+
+Pass `project_id` on global installs. Save the full policy with
+`POST /domains/{id}/inventory/settings` using active Google location IDs.
+
+```json
+{"enabled":false,"frequency":"monthly","refresh_day":28,"location_ids":[42],"keyword_limit":1000,"monthly_budget_usd":1}
+```
+
+`POST /domains/{id}/inventory/refresh` accepts `{"location_id":42}`.
+`POST /domains/{id}/inventory/resume` requires an explicit confirmation
+such as `{"location_id":42,"run_id":7,"confirm_retry":true}`. Use the status
+tool to follow background work. Refresh and retry actions are HTTP-only.
+
 ## Backlink monitoring in v0.10.0
 
 Open **Domains → select a site → Backlinks**. Select DataForSEO in Settings
@@ -176,9 +261,9 @@ Keyword creation infers the engine from an explicit location. YepAPI YouTube
 SERP requests fall back to its video-filtered YouTube search endpoint on
 retryable provider failures while retaining the same stored result shape.
 Location sync uses each provider's catalog strategy and always creates explicit
-Google and YouTube country/language rows. Domain and keyword refreshes remain
-UI/HTTP-driven. Backlink imports also support opt-in schedules. `serp_search` and refreshed keyword ideas are
-explicit paid MCP actions.
+Google and YouTube country/language rows. Domain inventories and backlink
+imports support opt-in schedules alongside manual UI/HTTP refreshes.
+`serp_search` and refreshed keyword ideas are explicit paid MCP actions.
 
 The panel opens on a project overview and separates the primary workspaces into
 Domains, Keywords, and Explorer. Domains are searchable and distinguish owned

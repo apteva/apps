@@ -100,9 +100,9 @@ func callDfsRowsWithIntegrationInput(ctx *sdk.AppCtx, connID int64, tool string,
 		return nil, taskRaw, fmt.Errorf("dataforseo: ExecuteIntegrationTool(%s): %w", tool, err)
 	}
 	var env dfsEnvelope
-	// Backlinks need the original task to distinguish a reported zero
+	// Budgeted requests need the original task to distinguish a reported zero
 	// from a missing cost, even when the provider rejects the task.
-	if tool == "backlinks_list" {
+	if tool == "backlinks_list" || tool == "domain_rank_overview" || tool == "ranked_keywords" {
 		var raw struct {
 			Tasks []json.RawMessage `json:"tasks"`
 		}
@@ -166,10 +166,11 @@ func retryProviderCall(call func() ([]json.RawMessage, []byte, error)) ([]json.R
 // Only the columns we surface are typed; `raw_json` carries the rest.
 type dfsDomainRankResult struct {
 	Items []struct {
+		LanguageCode string `json:"language_code"`
 		SETopType    string `json:"se_type"`
 		LocationCode int    `json:"location_code"`
 		Metrics      struct {
-			Organic struct {
+			Organic *struct {
 				Count                int64   `json:"count"`
 				ETV                  float64 `json:"etv"`
 				EstimatedPaidTraffic float64 `json:"estimated_paid_traffic_cost"`
@@ -185,75 +186,14 @@ type dfsDomainRankResult struct {
 	} `json:"items"`
 }
 
-func refreshDomainViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain, loc *SEOLocation) (any, error) {
-	if loc == nil || loc.LocationCode == nil {
-		return nil, fmt.Errorf("dataforseo refresh requires a location with location_code")
-	}
-	rowRaw, taskRaw, err := callDfs(ctx, connID, "domain_rank_overview", domainRankOverviewInput(d, loc))
-	if err != nil {
-		return nil, err
-	}
-	if rowRaw == nil {
-		return nil, fmt.Errorf("dataforseo returned no rows for %s", d.Host)
-	}
-	var parsed dfsDomainRankResult
-	if err := json.Unmarshal(rowRaw, &parsed); err != nil {
-		return nil, fmt.Errorf("parse domain_rank_overview: %w", err)
-	}
-	if len(parsed.Items) == 0 {
-		return nil, fmt.Errorf("domain_rank_overview: zero items for %s", d.Host)
-	}
-	m := parsed.Items[0].Metrics
-	now := time.Now().Unix()
-	res, err := ctx.AppDB().Exec(
-		`INSERT INTO domain_metrics
-		    (host_id, location_id, provider, ts, country_iso, organic_traffic,
-		     organic_keywords, paid_traffic, paid_keywords, raw_json)
-		 VALUES (?, ?, 'dataforseo', ?, ?, ?, ?, ?, ?, ?)`,
-		d.HostID, loc.ID, now, loc.CountryISO,
-		int64(m.Organic.ETV), m.Organic.Count,
-		int64(m.Paid.ETV), m.Paid.Count,
-		string(taskRaw),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("insert domain_metrics: %w", err)
-	}
-	id, _ := res.LastInsertId()
-	rankingSummary, err := refreshRankedKeywordsViaDataForSEO(ctx, connID, d, loc)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"domain_id":     d.ID,
-		"location_id":   loc.ID,
-		"snapshot_id":   id,
-		"provider":      "dataforseo",
-		"fetched_at":    now,
-		"organic_kw":    m.Organic.Count,
-		"organic_etv":   int64(m.Organic.ETV),
-		"paid_kw":       m.Paid.Count,
-		"paid_etv":      int64(m.Paid.ETV),
-		"ranking_rows":  rankingSummary.RankingRows,
-		"keyword_rows":  rankingSummary.KeywordRows,
-		"page_rows":     rankingSummary.PageRows,
-		"rankings_note": rankingSummary.Note,
-	}, nil
-}
-
 func domainRankOverviewInput(d *Domain, loc *SEOLocation) map[string]any {
-	input := map[string]any{"target": d.Host}
-	if loc != nil && loc.LocationCode != nil {
-		input["location_code"] = *loc.LocationCode
-	}
-	return input
-}
-
-type dfsRankedKeywordsResult struct {
-	Items []dfsRankedKeywordItem `json:"items"`
+	return map[string]any{"target": d.Host, "limit": 1, "location_code": *loc.LocationCode, "language_code": strings.ToLower(loc.LanguageCode)}
 }
 
 type dfsRankedKeywordItem struct {
 	KeywordData struct {
+		LocationCode      int64    `json:"location_code"`
+		LanguageCode      string   `json:"language_code"`
 		Keyword           string   `json:"keyword"`
 		SearchVolume      *int64   `json:"search_volume"`
 		Competition       *float64 `json:"competition"`
@@ -277,10 +217,11 @@ type dfsRankedKeywordItem struct {
 		Position     *int64   `json:"position"`
 		ETV          *float64 `json:"etv"`
 		SerpItem     struct {
-			Type  string `json:"type"`
-			Rank  *int64 `json:"rank_group"`
-			URL   string `json:"url"`
-			Title string `json:"title"`
+			Type  string   `json:"type"`
+			Rank  *int64   `json:"rank_group"`
+			URL   string   `json:"url"`
+			Title string   `json:"title"`
+			ETV   *float64 `json:"etv"`
 		} `json:"serp_item"`
 	} `json:"ranked_serp_element"`
 }
@@ -290,98 +231,6 @@ type rankedKeywordRefreshSummary struct {
 	KeywordRows int    `json:"keyword_rows"`
 	PageRows    int    `json:"page_rows"`
 	Note        string `json:"note,omitempty"`
-}
-
-func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain, loc *SEOLocation) (rankedKeywordRefreshSummary, error) {
-	if loc == nil || loc.LocationCode == nil {
-		return rankedKeywordRefreshSummary{}, fmt.Errorf("dataforseo ranked keywords refresh requires a location with location_code")
-	}
-	rowRaw, _, err := callDfs(ctx, connID, "ranked_keywords", map[string]any{
-		"target":        d.Host,
-		"location_code": *loc.LocationCode,
-		"language_code": strings.ToLower(loc.LanguageCode),
-		"limit":         100,
-		"offset":        0,
-	})
-	if err != nil {
-		return rankedKeywordRefreshSummary{}, err
-	}
-	var parsed dfsRankedKeywordsResult
-	if rowRaw != nil {
-		if err := json.Unmarshal(rowRaw, &parsed); err != nil {
-			return rankedKeywordRefreshSummary{}, fmt.Errorf("parse ranked_keywords: %w", err)
-		}
-	}
-	if rowRaw == nil {
-		parsed.Items = nil
-	}
-	now := time.Now().Unix()
-	observedDate := time.Unix(now, 0).UTC().Format("2006-01-02")
-	tx, err := ctx.AppDB().Begin()
-	if err != nil {
-		return rankedKeywordRefreshSummary{}, err
-	}
-	defer tx.Rollback()
-
-	summary := rankedKeywordRefreshSummary{}
-	var termIDs []int64
-	if err := replaceRankingObservation(tx, d.HostID, loc.ID, "dataforseo", "desktop", observedDate, now); err != nil {
-		return rankedKeywordRefreshSummary{}, fmt.Errorf("replace current ranking observation: %w", err)
-	}
-	for _, item := range parsed.Items {
-		keywordText := normaliseKeyword(item.KeywordData.Keyword)
-		rankURL := strings.TrimSpace(item.RankedSERPElement.SerpItem.URL)
-		if keywordText == "" || rankURL == "" {
-			continue
-		}
-		termID, err := upsertRankedTerm(tx, "dataforseo", "google", keywordText, loc, d.privateScope,
-			firstInt64Ptr(item.KeywordData.KeywordInfo.SearchVolume, item.KeywordData.SearchVolume),
-			firstInt64Ptr(item.KeywordData.KeywordProperties.KeywordDifficulty, item.KeywordData.KeywordDifficulty),
-			firstFloat64Ptr(item.KeywordData.KeywordInfo.CPC, item.KeywordData.CPC), item)
-		if err != nil {
-			return rankedKeywordRefreshSummary{}, err
-		}
-		termIDs = append(termIDs, termID)
-		if createdPage, err := upsertPageForRankURL(tx, d.HostID, rankURL, item.RankedSERPElement.SerpItem.Title); err != nil {
-			return rankedKeywordRefreshSummary{}, err
-		} else if createdPage {
-			summary.PageRows++
-		}
-		rank := firstInt64Ptr(item.RankedSERPElement.RankGroup, item.RankedSERPElement.Position, item.RankedSERPElement.RankAbsolute, item.RankedSERPElement.SerpItem.Rank)
-		raw, _ := json.Marshal(item)
-		if _, err := tx.Exec(
-			`INSERT INTO rankings
-			   (host_id, term_id, location_id, provider, ts, observed_date, rank, rank_url, device, serp_features_json)
-			 VALUES (?, ?, ?, 'dataforseo', ?, ?, ?, ?, 'desktop', ?)
-			 ON CONFLICT(host_id, term_id, location_id, provider, rank_url, device, observed_date)
-			 DO UPDATE SET
-			    ts = excluded.ts,
-			    rank = excluded.rank,
-			    serp_features_json = excluded.serp_features_json`,
-			d.HostID, termID, loc.ID, now, observedDate, rank, rankURL, string(raw),
-		); err != nil {
-			return rankedKeywordRefreshSummary{}, fmt.Errorf("upsert ranking for %q: %w", keywordText, err)
-		}
-		summary.RankingRows++
-	}
-	if _, err := tx.Exec(
-		`UPDATE ranking_observations
-		    SET result_count = ?, ts = ?
-		  WHERE host_id = ? AND location_id = ? AND provider = 'dataforseo'
-		    AND device = 'desktop' AND observed_date = ?`,
-		summary.RankingRows, now, d.HostID, loc.ID, observedDate); err != nil {
-		return rankedKeywordRefreshSummary{}, fmt.Errorf("finalize ranking observation: %w", err)
-	}
-	if err := refreshTermLibraryMetrics(tx, termIDs...); err != nil {
-		return rankedKeywordRefreshSummary{}, err
-	}
-	if len(parsed.Items) == 0 {
-		summary.Note = "ranked_keywords returned zero items"
-	}
-	if err := tx.Commit(); err != nil {
-		return rankedKeywordRefreshSummary{}, err
-	}
-	return summary, nil
 }
 
 func replaceRankingObservation(tx *sql.Tx, hostID, locationID int64, provider, device, observedDate string, ts int64) error {

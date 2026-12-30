@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0
+
+- Add opt-in domain inventories in Domains → Monitoring. Choose DataForSEO
+  Google markets, schedule, keyword limit and a monthly cap per project and host.
+- Share recent results and in-flight work, checkpoint paid pages, record
+  provider charges and require review for ambiguous requests after restart.
+- Publish completed observations to the existing dashboard. Filter by market
+  and review historical keywords, ranking changes, article visibility and
+  optimization opportunities through five read-only MCP tools.
+- Preserve existing records with migration 016. Keep automatic inventories
+  disabled on upgrade and leave rank tracking and backlink schedules unchanged.
+
 ## 0.10.0
 
 - Import DataForSEO backlinks in the background with pagination, checkpoints,
