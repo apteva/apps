@@ -473,7 +473,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/vwap-calm-20261230
+    ref: 5b073277ac76ec4353726bf022d25aa95288c67a
     entry: mcp/trading
   port: 8080
   health_check: /health
