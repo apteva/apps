@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/vwap-staged-20261230
+    ref: cf075b57a2b2b9527a63cee329ac0ea545522038
     entry: mcp/strategies
   port: 8080
   health_check: /health
