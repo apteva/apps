@@ -112,6 +112,13 @@ func buildHeyGenAvatarArgs(args map[string]any) (map[string]any, error) {
 				out["engine"] = engine
 			}
 		}
+		tier, err := heygenServiceTier(opts, heygenEngineType(out["engine"]))
+		if err != nil {
+			return nil, err
+		}
+		if tier != "" {
+			out["service_tier"] = tier
+		}
 		applyHeyGenMotionOptions(out, opts)
 		if out["audio_url"] != nil || out["audio_asset_id"] != nil {
 			delete(out, "script")
@@ -268,6 +275,26 @@ func heygenMotionExpressiveness(level string) string {
 	return ""
 }
 
+// heygenServiceTier keeps preflight, billing and the create_video payload
+// aligned. An omitted tier uses HeyGen's standard billing.
+func heygenServiceTier(opts map[string]any, engine string) (string, error) {
+	v, set := opts["service_tier"]
+	if !set {
+		return "", nil
+	}
+	switch v {
+	case "default":
+		return "default", nil
+	case "fast":
+		if engine != "heygen-avatar-6" && engine != "heygen-avatar-6-turbo" {
+			return "", errors.New("options.service_tier fast requires heygen-avatar-6 or heygen-avatar-6-turbo")
+		}
+		return "fast", nil
+	default:
+		return "", errors.New("options.service_tier must be default or fast")
+	}
+}
+
 // validateHeyGenAvatarEngine rejects requests HeyGen would refuse for the
 // selected engine before any provider call: unsupported resolution, raw
 // image input on avatar-only engines, over-long motion prompts, and looks
@@ -278,6 +305,9 @@ func validateHeyGenAvatarEngine(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, ar
 		return nil
 	}
 	engineType := heygenEngineType(heygenEngineConfig(opts["engine"]))
+	if _, err := heygenServiceTier(opts, engineType); err != nil {
+		return err
+	}
 	if engineType == "" {
 		return nil
 	}

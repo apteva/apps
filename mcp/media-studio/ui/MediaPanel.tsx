@@ -41,6 +41,7 @@ import {
   voicesForProvider,
   estimateHeyGenAvatarCostUSD,
   heygenAvatarEngineOptions,
+  heygenSupportsFast,
   heygenEngineBlocked,
   heygenEngineChoices,
   heygenEngineLabel,
@@ -511,6 +512,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
   const [avatars, setAvatars] = useState<AvatarEntry[]>([]);
   const [selectedAvatar, setSelectedAvatar] = useState("");
   const [avatarEngine, setAvatarEngine] = useState("avatar_v");
+  const [avatarFast, setAvatarFast] = useState(false);
   const [avatarResolution, setAvatarResolution] = useState("1080p");
   const [avatarAspect, setAvatarAspect] = useState("16:9");
   const [avatarMotionPrompt, setAvatarMotionPrompt] = useState("");
@@ -1453,7 +1455,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
           aspect: avatarAspect,
           estimated_duration_seconds: estimateSpeechSeconds(prompt),
         };
-        Object.assign(options, heygenAvatarEngineOptions(avatarEngine, avatarMotionPrompt, avatarExpressiveness));
+        Object.assign(options, heygenAvatarEngineOptions(avatarEngine, avatarMotionPrompt, avatarExpressiveness, avatarFast));
         if (selected?.avatar_type) options.avatar_type = selected.avatar_type;
         body.options = options;
       }
@@ -1528,6 +1530,7 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
     voice,
     selectedAvatar,
     avatarEngine,
+    avatarFast,
     avatarResolution,
     avatarAspect,
     avatarMotionPrompt,
@@ -2688,7 +2691,12 @@ export default function MediaPanel({ projectId }: NativePanelProps) {
             createAvatar={createAvatar}
             avatarProvider={currentBinding?.slug || ""}
             avatarEngine={avatarEngine}
-            setAvatarEngine={setAvatarEngine}
+            setAvatarEngine={(engine) => {
+              setAvatarEngine(engine);
+              setAvatarFast(false);
+            }}
+            avatarFast={avatarFast}
+            setAvatarFast={setAvatarFast}
             avatarResolution={avatarResolution}
             setAvatarResolution={setAvatarResolution}
             avatarAspect={avatarAspect}
@@ -3062,6 +3070,8 @@ interface ComposerProps {
   avatarProvider: string;
   avatarEngine: string;
   setAvatarEngine: (v: string) => void;
+  avatarFast: boolean;
+  setAvatarFast: (v: boolean) => void;
   avatarResolution: string;
   setAvatarResolution: (v: string) => void;
   avatarAspect: string;
@@ -3442,6 +3452,8 @@ function Composer(p: ComposerProps) {
           selectedAvatar={selectedAvatar}
           engine={p.avatarEngine}
           setEngine={p.setAvatarEngine}
+          fast={p.avatarFast}
+          setFast={p.setAvatarFast}
           resolution={p.avatarResolution}
           setResolution={p.setAvatarResolution}
           aspect={p.avatarAspect}
@@ -4222,6 +4234,8 @@ function HeyGenAvatarOptions({
   selectedAvatar,
   engine,
   setEngine,
+  fast,
+  setFast,
   resolution,
   setResolution,
   aspect,
@@ -4235,6 +4249,8 @@ function HeyGenAvatarOptions({
   selectedAvatar?: AvatarEntry;
   engine: string;
   setEngine: (v: string) => void;
+  fast: boolean;
+  setFast: (v: boolean) => void;
   resolution: string;
   setResolution: (v: string) => void;
   aspect: string;
@@ -4268,6 +4284,7 @@ function HeyGenAvatarOptions({
     engine,
     selectedAvatar?.avatar_type,
     resolution,
+    fast,
   );
   const tooLong = !!motion.maxChars && motionPrompt.length > motion.maxChars;
   return (
@@ -4321,6 +4338,12 @@ function HeyGenAvatarOptions({
             ))}
           </select>
         </div>
+      )}
+      {heygenSupportsFast(engine) && (
+        <label className="text-text-muted text-xs flex items-center gap-2 pb-1">
+          <input type="checkbox" checked={fast} onChange={(e) => setFast(e.target.checked)} />
+          Fast (2× cost)
+        </label>
       )}
       <div className="text-text-dim text-xs pb-1">
         {blocked

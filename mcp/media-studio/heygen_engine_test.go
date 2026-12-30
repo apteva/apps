@@ -136,6 +136,10 @@ func TestValidateHeyGenAvatarEngine(t *testing.T) {
 		{name: "unknown engine advertised", avatar: "look-1",
 			opts: map[string]any{"engine": "heygen-avatar-7", "resolution": "8k"},
 			look: lookResult("heygen-avatar-7"), wantLook: true},
+		{name: "fast auto rejected before look", avatar: "look-1",
+			opts: map[string]any{"engine": "auto", "service_tier": "fast"}, wantErr: "service_tier"},
+		{name: "invalid tier rejected before look", avatar: "look-1",
+			opts: map[string]any{"engine": "heygen-avatar-6", "service_tier": "priority"}, wantErr: "service_tier"},
 		{name: "auto skips preflight", avatar: "look-1",
 			opts: map[string]any{"engine": "auto"}},
 	}
@@ -167,12 +171,32 @@ func TestHeyGenAvatarQuote_PerEngine(t *testing.T) {
 		return heygenAvatarQuote("heygen", map[string]any{"prompt": "hi", "options": opts})
 	}
 	near := func(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }
-	if got := quote(map[string]any{"engine": "heygen-avatar-6-turbo", "resolution": "1080p"}); !near(got, 0.5) {
-		t.Errorf("turbo 1080p = %v, want 0.5", got)
+	for _, tc := range []struct {
+		engine, resolution string
+		standard, fast     float64
+	}{
+		{"heygen-avatar-6", "1080p", 6, 12},
+		{"heygen-avatar-6-turbo", "1080p", 3, 6},
+		{"heygen-avatar-6", "2k", 8.70, 17.40},
+		{"heygen-avatar-6-turbo", "2k", 5.25, 10.50},
+	} {
+		opts := map[string]any{"engine": tc.engine, "resolution": tc.resolution, "avatar_type": "digital_twin"}
+		for _, tier := range []string{"", "default", "fast"} {
+			want := tc.standard / 6 // ten seconds
+			if tier != "" {
+				opts["service_tier"] = tier
+			}
+			if tier == "fast" {
+				want = tc.fast / 6
+			}
+			if got := quote(opts); !near(got, want) {
+				t.Errorf("%v quoted %v, want %v", opts, got, want)
+			}
+		}
 	}
 	for _, opts := range []map[string]any{
-		{"engine": "heygen-avatar-6-turbo", "resolution": "2k"},
-		{"engine": "heygen-avatar-6", "resolution": "1080p"},
+		{"engine": "heygen-avatar-6-turbo", "resolution": "4k"},
+		{"engine": "heygen-avatar-6", "resolution": "720p", "service_tier": "fast"},
 		{"engine": "heygen-avatar-7"},
 	} {
 		if got := quote(opts); got != 0 {
@@ -184,5 +208,81 @@ func TestHeyGenAvatarQuote_PerEngine(t *testing.T) {
 	}
 	if got := quote(map[string]any{}); !near(got, 0.5) {
 		t.Errorf("auto photo 1080p = %v, want 0.5", got)
+	}
+}
+
+func TestHeyGenServiceTier(t *testing.T) {
+	if _, ok := heygenArgs(t, map[string]any{"engine": "heygen-avatar-6"})["service_tier"]; ok {
+		t.Fatal("omitted tier should stay omitted")
+	}
+	if got := heygenArgs(t, map[string]any{"engine": "avatar_iv", "service_tier": "default"}); got["service_tier"] != "default" {
+		t.Fatalf("explicit default tier lost: %+v", got)
+	}
+	for _, opts := range []map[string]any{
+		{"service_tier": "fast"},
+		{"engine": "avatar_v", "service_tier": "fast"},
+		{"engine": "heygen-avatar-7", "service_tier": "fast"},
+		{"engine": "heygen-avatar-6", "service_tier": "priority"},
+		{"engine": "heygen-avatar-6", "service_tier": true},
+	} {
+		args := map[string]any{"avatar": "look-1", "prompt": "hello", "options": opts}
+		if _, err := buildHeyGenAvatarArgs(args); err == nil || !strings.Contains(err.Error(), "service_tier") {
+			t.Errorf("%v should reject tier, got %v", opts, err)
+		}
+		if cost := heygenAvatarQuote("heygen", args); cost != 0 {
+			t.Errorf("%v invalid request quoted %v", opts, cost)
+		}
+	}
+}
+
+func TestHeyGenFastEstimateMatchesQueuedJob(t *testing.T) {
+	for _, tc := range []struct {
+		engine string
+		want   float64
+	}{
+		{"heygen-avatar-6", 12},
+		{"heygen-avatar-6-turbo", 6},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			pf := newRecordingPlatform()
+			pf.appSlug = "heygen"
+			pf.identity.Bindings["avatar_provider"] = float64(56)
+			pf.perExecuteResults = map[string]*sdk.ExecuteResult{
+				"get_avatar_look": lookResult(tc.engine),
+				"create_video":    {Success: true, Status: 200, Data: json.RawMessage(`{"data":{"video_id":"hg-fast"}}`)},
+			}
+			ctx := newMediaStudioCtx(t, pf)
+			app := &App{}
+			args := map[string]any{
+				"kind": "avatar", "avatar": "look-1", "prompt": "hello", "voice": "vo-1",
+				"options": map[string]any{
+					"engine":       map[string]any{"type": tc.engine},
+					"service_tier": "fast", "estimated_duration_seconds": 60,
+				},
+			}
+			out, err := app.toolMediaEstimate(ctx, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			estimate := out.(map[string]any)["_meta"].(generationEstimate)
+			if !estimate.Available || estimate.CostUSD != tc.want || len(pf.executeCalls) != 0 {
+				t.Fatalf("unexpected estimate %+v, calls %+v", estimate, pf.executeCalls)
+			}
+			out, err = app.toolMediaGenerate(ctx, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, ok := out.(map[string]any)["_meta"].(map[string]any)
+			if !ok || meta["cost_usd"] != tc.want || meta["status"] != "queued" {
+				t.Fatalf("unexpected queue response %+v", out)
+			}
+			if len(pf.executeCalls) != 2 || pf.executeCalls[1].Tool != "create_video" || pf.executeCalls[1].Input["service_tier"] != "fast" {
+				t.Fatalf("expected Fast create_video, got %+v", pf.executeCalls)
+			}
+			var cost float64
+			if err := ctx.AppDB().QueryRow(`SELECT cost_usd FROM video_jobs WHERE queue_id='hg-fast'`).Scan(&cost); err != nil || cost != tc.want {
+				t.Fatalf("stored cost = %v, want %v, err = %v", cost, tc.want, err)
+			}
+		})
 	}
 }

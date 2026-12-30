@@ -59,10 +59,28 @@ describe("HeyGen engine options", () => {
     expect(heygenEngineMotion("heygen-avatar-6").maxChars).toBe(1200);
   });
 
-  test("cost: Turbo 1080p is $0.05/s, unpriced engines give no estimate", () => {
-    expect(estimateHeyGenAvatarCostUSD(10, "heygen-avatar-6-turbo", "photo_avatar", "1080p")).toBeCloseTo(0.5);
-    expect(estimateHeyGenAvatarCostUSD(10, "heygen-avatar-6-turbo", "photo_avatar", "2k")).toBe(0);
-    expect(estimateHeyGenAvatarCostUSD(10, "heygen-avatar-6", "photo_avatar", "1080p")).toBe(0);
+  test("Fast is opt-in and only sent for Avatar 6 engines", () => {
+    for (const engine of ["heygen-avatar-6", "heygen-avatar-6-turbo"]) {
+      expect(heygenAvatarEngineOptions(engine, "", "")).not.toHaveProperty("service_tier");
+      expect(heygenAvatarEngineOptions(engine, "", "", true)).toEqual({ engine: { type: engine }, service_tier: "fast" });
+    }
+    for (const engine of ["auto", "avatar_iv", "heygen-avatar-7"]) {
+      expect(heygenAvatarEngineOptions(engine, "", "", true)).not.toHaveProperty("service_tier");
+    }
+  });
+
+  test("Avatar 6 standard and Fast prices are prorated by duration", () => {
+    for (const [engine, resolution, rate] of [
+      ["heygen-avatar-6", "1080p", 6],
+      ["heygen-avatar-6-turbo", "1080p", 3],
+      ["heygen-avatar-6", "2k", 8.70],
+      ["heygen-avatar-6-turbo", "2k", 5.25],
+    ] as const) {
+      expect(estimateHeyGenAvatarCostUSD(30, engine, "photo_avatar", resolution)).toBeCloseTo(rate / 2);
+      expect(estimateHeyGenAvatarCostUSD(30, engine, "photo_avatar", resolution, true)).toBeCloseTo(rate);
+    }
+    expect(estimateHeyGenAvatarCostUSD(10, "heygen-avatar-6", "photo_avatar", "4k")).toBe(0);
+    expect(estimateHeyGenAvatarCostUSD(10, "heygen-avatar-7", "photo_avatar", "1080p")).toBe(0);
     expect(estimateHeyGenAvatarCostUSD(10, "avatar_iv", "digital_twin", "4k")).toBeCloseTo(0.833);
   });
 });
