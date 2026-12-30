@@ -2,8 +2,11 @@ schema: apteva-app/v1
 
 name: media-studio
 display_name: Media Studio
-version: 0.13.0
+version: 0.13.1
 description: |
+  v0.13.1 corrects HeyGen Avatar 6 and Turbo cost estimates at 1080p and
+  2K. Select Fast in the avatar panel or set options.service_tier to fast
+  for twice the standard rate. Standard billing remains the default.
   v0.13.0 brings Eleven Music v2.5 and legacy v1, Mureka V9.6, Lyria 4
   and Suno to the Music tab and shared media tools. Includes queued tracks,
   composition plans and Lyria edits. Requires updated music integrations
@@ -308,7 +311,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: media-studio/v0.13.0
+    ref: media-studio/v0.13.1
     entry: mcp/media-studio
   port: 8080
   health_check: /health
