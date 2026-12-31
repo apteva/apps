@@ -37,7 +37,16 @@ type pythonSpec struct {
 	Params  map[string]float64 `json:"params,omitempty"`
 }
 
+// An optional review calendar for static matched pairs. GrossTrigger is
+// combined notional divided by equity, checked at each four-hour close.
+type staticReview struct {
+	Days         int     `json:"days"`
+	GrossTrigger float64 `json:"gross_trigger"`
+}
+
 type hedgeSpec struct {
+	Review      *staticReview     `json:"static_review,omitempty"`
+	SpotFee     *float64          `json:"spot_fee_bps,omitempty"`
 	Python      *pythonSpec       `json:"python,omitempty"`
 	Allocation  *allocationConfig `json:"allocation,omitempty"`
 	Regime      *regimeConfig     `json:"regime,omitempty"`
@@ -75,6 +84,19 @@ func (s *hedgeSpec) validateExecution() error {
 	}
 	if s.Policy != "rank" && s.Policy != "static" && s.Policy != "funding" || s.Capital < 1 || s.Capital > 1e10 || s.Gross <= 0 || s.Gross > 1 || s.Top < 1 || s.Top > len(s.Groups) || s.Days < 1 || s.Days > 90 || s.Initial > 1 || s.Maintenance <= 0 || s.Maintenance >= s.Initial || s.Fee < 0 || s.Slip < 0 || s.Slip+s.Fee > 500 || s.Band < 0 || s.Band > 10000 || math.Abs(s.MinBps) > 10000 {
 		return errors.New("invalid policy, exposure, cost, ranking or margin settings")
+	}
+	if s.SpotFee != nil && (!finite(*s.SpotFee) || *s.SpotFee < 0 || *s.SpotFee+s.Slip > 500) {
+		return errors.New("invalid paper spot fee")
+	}
+	if r := s.Review; r != nil {
+		if s.Policy != "static" || s.Regime != nil || s.Top != len(s.Groups) || r.Days < 1 || r.Days > 365 || !finite(r.GrossTrigger) || r.GrossTrigger <= s.Gross || r.GrossTrigger > 2 {
+			return errors.New("static review requires a fixed basket, 1–365 days and gross trigger above target up to 2")
+		}
+		for _, g := range s.Groups {
+			if !g.Neutral || len(g.Legs) != 2 {
+				return errors.New("static review requires neutral pairs")
+			}
+		}
 	}
 	if (s.Policy == "rank") != (s.Cross != nil) || len(s.Groups) > 100 {
 		return errors.New("invalid execution universe")
@@ -254,7 +276,7 @@ func (b *hedgeBook) snapshot() {
 }
 func (b *hedgeBook) execute(target map[string]float64, e *hedgeEvent, force bool) {
 	var fills []hedgeFill
-	turnover := 0.
+	turnover, spotTurnover := 0., 0.
 	for _, g := range b.Spec.Groups {
 		for _, l := range g.Legs {
 			k := l.key()
@@ -264,10 +286,18 @@ func (b *hedgeBook) execute(target map[string]float64, e *hedgeEvent, force bool
 			}
 			v := math.Abs(diff) * b.Marks[k] * l.Multiplier
 			turnover += v
-			fills = append(fills, hedgeFill{k, diff, b.Marks[k], v * (b.Spec.Fee + b.Spec.Slip) / 10000})
+			feeBps := b.Spec.Fee
+			if l.Kind == "spot" && b.Spec.SpotFee != nil {
+				spotTurnover += v
+				feeBps = *b.Spec.SpotFee
+			}
+			fills = append(fills, hedgeFill{k, diff, b.Marks[k], v * (feeBps + b.Spec.Slip) / 10000})
 		}
 	}
 	fee, slip := turnover*b.Spec.Fee/10000, turnover*b.Spec.Slip/10000
+	if b.Spec.SpotFee != nil {
+		fee += spotTurnover * (*b.Spec.SpotFee - b.Spec.Fee) / 10000
+	}
 	spot, m, _, _, delta := b.risk(target)
 	if !force {
 		for _, v := range delta {

@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: strategies
 display_name: Strategies
-version: 0.18.1-paper.6
+version: 0.18.1-paper.7
 description: Rule-program strategies from single-instrument trade rules to 500-symbol long/short books, with one engine
   for event backtests, validation and live assignments, plus scheduling, research and performance attribution.
   Integrates with Trading for market data, authoritative portfolios and order execution.
@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: 5b073277ac76ec4353726bf022d25aa95288c67a
+    ref: codex/paper-static-review-20261231
     entry: mcp/strategies
   port: 8080
   health_check: /health

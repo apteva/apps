@@ -122,16 +122,24 @@ func (b *hedgeBook) evaluateWith(frames []hedgeFrame, first time.Time, plan *pap
 		} else if b.Spec.Cross != nil {
 			e, err = b.crossStep(history, end, func() []crossAsset { return b.Spec.features(history) })
 		} else {
-			var scores map[string]float64
-			if f.At.Hour() == 0 || b.Last.IsZero() {
-				scores = hedgeScores(b.Spec, history[len(history)-6*b.Spec.Days:])
-			}
+			review := f.At.Hour() == 0 || b.Last.IsZero()
 			e, err = b.step(f, end)
-			if err == nil && scores != nil && b.Status == "active" {
-				b.observeRegime(history, &e, nil)
-				b.Scores = scores
-				e.Scores = scores
-				b.Pending, err = b.plan(scores)
+			if err == nil && b.Status == "active" {
+				if r := b.Spec.Review; r != nil {
+					// Anchor to the first forward bar even after an early review or restart.
+					scheduled := f.At.Sub(b.Start)%(time.Duration(r.Days)*24*time.Hour) == 0
+					review = b.Pending == nil && (scheduled || b.Exposure > r.GrossTrigger*b.Equity)
+				}
+				if review {
+					scores := hedgeScores(b.Spec, history[len(history)-6*b.Spec.Days:])
+					b.observeRegime(history, &e, nil)
+					b.Scores = scores
+					e.Scores = scores
+					b.Pending, err = b.plan(scores)
+					if b.Spec.Review != nil {
+						b.Due = f.At.Add(hedgeInterval)
+					}
+				}
 			}
 		}
 		if err != nil {
