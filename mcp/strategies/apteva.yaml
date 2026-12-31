@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/price-gap-paper-20261231
+    ref: c2da25e13af1e762f280c78e3941498700121551
     entry: mcp/strategies
   port: 8080
   health_check: /health
