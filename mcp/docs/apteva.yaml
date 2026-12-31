@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: docs
 display_name: Documents
-version: 0.5.0
+version: 0.5.1
 description: |
   Generate client-facing documents from Markdown or authored HTML/CSS and
   store them in storage. Templates live in this app's DB; agents call
@@ -82,6 +82,7 @@ provides:
 
     - { name: docs_get_document,    description: "Read a document's text page by page — the way to answer what a contract or other PDF says; never open the PDF in a browser. Args - document_id, render_id OR file_id (Storage PDF), page?, include_content?." }
     - { name: docs_import_pdf,      description: "Register an existing Storage PDF Docs did not render (an uploaded agreement) as a readable document; extracts its text per page. Idempotent per file. Requires broad docs.write. Args - file_id, title?." }
+    - { name: docs_reindex_document, description: "Retry extraction from the original Storage PDF by document_id. Requires docs.read and docs.write." }
     - { name: docs_list_documents,  description: "List or full-text search documents (rendered + imported); returns the first matching page and a snippet. Args - q?, kind? (rendered|imported), limit?, offset?." }
 
   ui_panels:

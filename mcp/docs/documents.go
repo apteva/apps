@@ -97,7 +97,7 @@ func insertDocument(db *sql.DB, d *Document) (int64, error) {
 		text_status, text_error, fields_json, created_by)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		d.Kind, d.Title, d.RenderID, d.TemplateID, d.TemplateSlug, d.FileID, d.FileName, d.Folder,
-		d.SHA256, d.SourceFormat, d.Content, len(d.Pages), string(pages), d.TextStatus, d.TextError,
+		d.SHA256, d.SourceFormat, d.Content, d.PageCount, string(pages), d.TextStatus, d.TextError,
 		string(fields), d.CreatedBy)
 	if err != nil {
 		return 0, err
@@ -114,7 +114,7 @@ func nonNilPages(p []string) []string {
 
 // applyPDFText fills a document's page text from the PDF bytes.
 func applyPDFText(d *Document, body []byte) {
-	pages, err := extractPDFText(body)
+	pages, count, err := readPDFText(body)
 	switch {
 	case err != nil:
 		d.Pages, d.TextStatus, d.TextError = nil, "failed", err.Error()
@@ -122,9 +122,9 @@ func applyPDFText(d *Document, body []byte) {
 		d.Pages, d.TextStatus = pages, "empty"
 		d.TextError = "the PDF has no text layer (for example a scan)"
 	default:
-		d.Pages, d.TextStatus = pages, "ok"
+		d.Pages, d.TextStatus, d.TextError = pages, "ok", ""
 	}
-	d.PageCount = len(d.Pages)
+	d.PageCount = count
 }
 
 func sha256Hex(body []byte) string {

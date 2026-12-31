@@ -27,8 +27,8 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 		t.Error("db.migrations missing")
 	}
 	// 5 template tools + 2 render tools (render + preview) + 2 audit tools
-	// + 3 document tools (get, import, list) = 12.
-	if got, want := len(m.Provides.MCPTools), 12; got != want {
+	// + 4 document tools (get, import, list, reindex) = 13.
+	if got, want := len(m.Provides.MCPTools), 13; got != want {
 		t.Errorf("expected %d MCP tools, got %d", want, got)
 	}
 	// Template resource declared and referenced by every permission.
