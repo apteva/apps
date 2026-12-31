@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/paper-etf63-20261231
+    ref: af1729802abce84324fd7c406f0d73b0d6a5b57e
     entry: mcp/strategies
   port: 8080
   health_check: /health
