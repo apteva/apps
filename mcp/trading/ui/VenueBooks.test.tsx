@@ -72,3 +72,25 @@ test("a found opportunity explains itself and can start a paper test",async()=>{
  expect(posts[0].action).toBe("record");
  expect(posts[0].config.markets).toEqual([A,B,K,J,...wide.paper]);
 });
+
+test("the price-gap tab shows its own account and sends a scoped stop",async()=>{
+ const posts:string[]=[];
+ const gap={...auto,capital:3300,profit:7,closed:0,open:[],done:[],config:{...auto.config,max_open:0}};
+ const api=(async(method:string,path:string,params:any,body:any)=>{
+  if(method==="POST"){posts.push(body.action);return {...gap,enabled:false}}
+  return params.action==="gap_auto"?gap:reply(params.action)
+ }) as any;
+ const node=document.createElement("div");document.body.append(node);root=createRoot(node);
+ await act(async()=>{root.render(<VenueBooks api={api} research/>)});
+ const click=async(label:string)=>act(async()=>{
+  const btn=Array.from(node.querySelectorAll("button")).find(b=>b.textContent===label);
+  expect(btn).toBeDefined();btn!.click();
+ });
+ await click("Price gaps only");
+ expect(node.textContent).toContain("Price-gap paper account");
+ expect(node.textContent).toContain("$3,300");
+ await click("Close gaps and stop this account");
+ expect(posts).toEqual(["gap_auto_stop"]);
+ await click("Mixed account");
+ expect(node.textContent).toContain("Automatic paper trader");
+});

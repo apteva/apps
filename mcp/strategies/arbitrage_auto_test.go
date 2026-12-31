@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -231,17 +232,18 @@ func TestAutoTraderOpensClosesAndCounts(t *testing.T) {
 	}
 }
 
-func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
-	const token = "0x1111111111111111111111111111111111111111"
-	db := newTestCtx(t).AppDB()
+const gapTestToken = "0x1111111111111111111111111111111111111111"
+
+func newGapWorld(t *testing.T, db *sql.DB) (*autoWorld, func(float64)) {
+
 	w := &autoWorld{t: t, now: time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC), markets: []string{"binance:perp:BTC-USDT"}, books: map[string]*arb.VenueBook{}, price: map[string]float64{"dex-base": 1.03}}
 	leg := func(venue, kind, quote, symbol string, p, size float64) arb.WideCheck {
 		return arb.WideCheck{Market: arb.WideMarket{Venue: venue, Kind: kind, Coin: "ABC", Quote: quote, Symbol: symbol, Bid: p, Ask: p},
 			Snap:      &arb.VenueSnap{Bids: []arb.VenueLevel{{p, size}}, Asks: []arb.VenueLevel{{p * 1.0001, size}}, At: w.now},
-			QuoteCoin: arb.WideCoin{"base": {In: 1, Out: 1, Fee: 0.5}}, Coin: arb.WideCoin{"base": {Address: token, In: 1, Out: 1, Fee: 0.5}}}
+			QuoteCoin: arb.WideCoin{"base": {In: 1, Out: 1, Fee: 0.5}}, Coin: arb.WideCoin{"base": {Address: gapTestToken, In: 1, Out: 1, Fee: 0.5}}}
 	}
 	search := func(size float64) {
-		a, b := leg("gate", "spot", "USDC", "ABC_USDC", 1, size), leg("dex-base", "swap", "USDC", token, 1.03, size)
+		a, b := leg("gate", "spot", "USDC", "ABC_USDC", 1, size), leg("dex-base", "swap", "USDC", gapTestToken, 1.03, size)
 		p := arb.WidePair{Type: "gap", Coin: "ABC", A: a.Market.Key(), B: b.Market.Key()}
 		blob, err := rules.SealPacket(wideState{Sweep: w.now, Entries: map[string]wideEntry{p.Key(): {Pair: p, At: w.now, Since: w.now.Add(-time.Hour), Read: w.now, Good: true}},
 			Checks: map[string]arb.WideCheck{p.A: a, p.B: b}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}})
@@ -252,6 +254,11 @@ func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return w, search
+}
+func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
+	db := newTestCtx(t).AppDB()
+	w, search := newGapWorld(t, db)
 	tick := func() *autoState {
 		t.Helper()
 		if err := runAuto(db, "p", w.rpc, w.now); err != nil {
@@ -269,7 +276,7 @@ func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
 	}
 	search(1e5)
 	s := tick()
-	if len(s.Trades) != 1 || w.tokens["dex-base:swap:ABC-USDC"] != token {
+	if len(s.Trades) != 1 || w.tokens["dex-base:swap:ABC-USDC"] != gapTestToken {
 		t.Fatalf("%+v, tokens %v", s.Trades, w.tokens)
 	}
 	stages := map[string]bool{}
@@ -317,5 +324,79 @@ func TestUnverifiedRoundTrips(t *testing.T) {
 		if err != nil || s.Closed != 1 || s.Wins != 1 || s.Gaps != (autoTally{}) || s.profit() != 5 || len(s.Done) != 1 || len(s.Excluded) != 2 || s.Days[0].Profit != 2 || len(s.Trades) != 2 {
 			t.Fatalf("%+v %v", s, err)
 		}
+	}
+}
+
+func TestIndependentGapAccount(t *testing.T) {
+	db := newTestCtx(t).AppDB()
+	w, search := newGapWorld(t, db)
+	if _, err := autoSwitch(db, "p", true, nil, w.now); err != nil {
+		t.Fatal(err)
+	}
+	search(1e5)
+	if err := runAuto(db, "p", w.rpc, w.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := switchAutoAccount(db, "p", true, map[string]any{"max_open": 1}, w.now, true); err == nil {
+		t.Fatal("gap account accepted funding")
+	}
+	if _, err := switchAutoAccount(db, "p", true, nil, w.now, true); err != nil {
+		t.Fatal(err)
+	}
+	s, on, err := readAutoAccount(db, "p", true)
+	if err != nil || !on || s.Config.capital() != 3300 || s.profit() != 0 || len(s.Trades) != 0 {
+		t.Fatal(err, s)
+	}
+	if err := runAutoAccount(db, "p", w.rpc, w.now, true); err != nil {
+		t.Fatal(err)
+	}
+	x, _, _ := readAuto(db, "p")
+	y, _, _ := readAutoAccount(db, "p", true)
+	if len(w.books) != 2 || len(y.Trades) != 1 || len(x.Trades) != 1 || x.Trades[0].Book == y.Trades[0].Book || y.Trades[0].Reserved != 1100 || !y.Trades[0].VerifiedReturn {
+		t.Fatal(x, y)
+	}
+	if y.Diagnostics.Sweeps != 1 || y.Diagnostics.Qualified != 1 || y.Diagnostics.Attempts != 1 {
+		t.Fatal(y.Diagnostics)
+	}
+	// Advance the original first. It owns the subscriptions, which the
+	// gap-only controller still needs until it also observes its close.
+	for range 60 {
+		w.step(30 * time.Second)
+		search(1e5)
+		if err := runAuto(db, "p", w.rpc, w.now); err != nil {
+			t.Fatal(err)
+		}
+		x, _, _ = readAuto(db, "p")
+		if x.Closed == 1 && len(w.markets) != 3 {
+			t.Fatal("shared marks released early")
+		}
+		if err := runAutoAccount(db, "p", w.rpc, w.now, true); err != nil {
+			t.Fatal(err)
+		}
+		y, _, _ = readAutoAccount(db, "p", true)
+		if y.Closed == 1 {
+			break
+		}
+	}
+	if x.Closed != 1 || y.Closed != 1 || y.Wins != 1 || y.Banked <= 0 || x.Banked != y.Banked || len(y.Done) != 1 {
+		t.Fatal(x, y)
+	}
+	if _, err := switchAutoAccount(db, "p", false, nil, w.now, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAuto(db, "p", w.rpc, w.now); err != nil {
+		t.Fatal(err)
+	}
+	_, on, _ = readAuto(db, "p")
+	y, gapOn, _ := readAutoAccount(db, "p", true)
+	if gapOn || !on || len(w.markets) != 1 || y.Closed != 1 {
+		t.Fatal("bad stop or cleanup")
+	}
+	if other, _, _ := readAutoAccount(db, "other", true); other != nil {
+		t.Fatal("project leak")
+	}
+	y.Banked = -2300
+	if y.canFundGap(1000) || !y.canFundGap(500) {
+		t.Fatal("cash limit")
 	}
 }

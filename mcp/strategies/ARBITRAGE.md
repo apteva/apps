@@ -148,3 +148,9 @@ that are travelling are still sold on arrival.
 
 Do not read a result's `net_bps` as a forecast. It assumes funding stays as it
 is for the whole horizon, and it often does not.
+
+### Independent price-gap paper account
+
+Open **Arbitrage → Price gaps only** to view the separate simulated balance and trade history. Use the arbitrage actions `gap_auto` for status and `gap_auto_start` or `gap_auto_stop` to control entries. Funding slots must be zero. Stopping lets existing transfers finish. Starting again retains account history.
+
+The two paper accounts share a market recorder. Each uses its own books, capital, cooldowns and position limits. Both can simulate the same signal, so combining their gains would overstate independent opportunities. The diagnostics count route observations once per fresh scan. A persistent route can appear on multiple scans. The shorter wait and lower threshold counters do not trigger trades.

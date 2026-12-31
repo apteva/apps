@@ -4,6 +4,8 @@ import { VENUES } from "./WideScan";
 
 export type AutoTrade = { verified_return?: boolean; book: string; type: string; coin: string; a: string; b: string; expected_usd: number; started: string; opened?: string; ended?: string; profit: number; funding: number; costs: number; closing?: boolean; note?: string; stage?: string };
 export type Auto = {
+  equity?: number;
+  diagnostics?: {sweeps:number; checked:number; qualified:number; earlier:number; lower_floor:number; full:number; resting:number; occupied:number; attempts:number; unfilled:number};
   enabled: boolean; capital: number; config: { notional_usd: number; max_open: number; max_gaps: number; horizon_hours: number; min_net_bps: number; min_minutes: number };
   since?: string; at?: string; profit?: number; profit_per_day?: number; percent_per_day?: number; open?: AutoTrade[]; done?: AutoTrade[]; excluded?: AutoTrade[]; closed?: number; wins?: number; gaps?: { closed: number; wins: number; profit: number }; problem?: string;
 };
@@ -25,11 +27,27 @@ export function autoState(t: AutoTrade) {
   return t.opened ? "Open" : "Opening";
 }
 
-export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOpen: (book: string) => void }) {
+type AutoProps = { api: API; path: string; onOpen: (book: string) => void };
+
+export function AutoTrader(props: AutoProps) {
+  const [gapOnly, setGapOnly] = useState(false);
+  return <div className="space-y-2">
+    <div role="group" aria-label="Arbitrage paper account" className="flex flex-wrap gap-2">
+      {["Mixed account", "Price gaps only"].map((name, i) =>
+        <button key={name} type="button" aria-pressed={gapOnly === (i === 1)}
+          className={`text-xs px-3 py-1.5 rounded border ${gapOnly === (i === 1) ? "border-accent text-accent" : "border-border text-text-muted"}`}
+          onClick={() => setGapOnly(i === 1)}>{name}</button>)}
+    </div>
+    <Account key={String(gapOnly)} {...props} gapOnly={gapOnly} />
+  </div>;
+}
+
+function Account({ api, path, onOpen, gapOnly }: AutoProps & {gapOnly: boolean}) {
+  const action = gapOnly ? "gap_auto" : "auto";
   const [auto, setAuto] = useState<Auto | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const load = useCallback(async () => { try { setAuto(await api<Auto>("GET", path, { action: "auto" })); setError(""); } catch (e) { setError((e as Error).message); } }, [api, path]);
+  const load = useCallback(async () => { try { setAuto(await api<Auto>("GET", path, { action })); setError(""); } catch (e) { setError((e as Error).message); } }, [api, path, action]);
   useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t); }, [load]);
   const send = async (body: Record<string, unknown>) => {
     setBusy(true);
@@ -38,7 +56,7 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
   const start = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const d = new FormData(e.currentTarget), v = (k: string) => Number(d.get(k));
-    send({ action: "auto_start", config: { notional_usd: v("notional"), max_open: v("max"), max_gaps: v("gaps"), horizon_hours: v("days") * 24, min_net_bps: v("net") * 100, min_minutes: v("minutes") } });
+    send({ action: action + "_start", config: { notional_usd: v("notional"), max_open: gapOnly ? 0 : v("max"), max_gaps: v("gaps"), horizon_hours: v("days") * 24, min_net_bps: v("net") * 100, min_minutes: v("minutes") } });
   };
   if (!auto) return error ? <div role="alert" className="text-xs text-red border border-border rounded p-2">{error}</div> : null;
   const c = auto.config, open = auto.open || [], done = auto.done || [], begun = open.length + (auto.closed || 0) > 0;
@@ -48,10 +66,10 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
     <section className="border border-border rounded p-3 space-y-3">
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex-1">
-          <h3 className="text-sm font-semibold m-0">Automatic paper trader</h3>
-          <p className="text-xs text-text-muted m-0 mt-1">Takes the best results that pass every check, one per coin. Funding trades close when their funding turns. Price gaps are bought, moved to the other exchange and sold at the price on arrival.</p>
+          <h3 className="text-sm font-semibold m-0">{gapOnly ? "Price-gap paper account" : "Automatic paper trader"}</h3>
+          <p className="text-xs text-text-muted m-0 mt-1">{gapOnly ? "Simulates buying, transferring and selling across exchanges, including the cost of returning the proceeds. Capital and results are separate from the mixed account." : "Takes the best results that pass every check, one per coin. Funding trades close when their funding turns. Price gaps are bought, moved to the other exchange and sold at the price on arrival."}</p>
         </div>
-        {auto.enabled && <button className="px-3 py-1.5 text-xs rounded border border-border text-text hover:bg-bg-hover" disabled={busy} onClick={() => send({ action: "auto_stop" })}>Close all and stop</button>}
+        {auto.enabled && <button className="px-3 py-1.5 text-xs rounded border border-border text-text hover:bg-bg-hover" disabled={busy} onClick={() => send({ action: action + "_stop" })}>{gapOnly ? "Close gaps and stop this account" : "Close all and stop"}</button>}
       </div>
       {error && <div role="alert" className="text-xs text-red">{error}</div>}
       {auto.problem && <div className="text-xs text-text-muted">Last check: {auto.problem}</div>}
@@ -59,11 +77,11 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
         <form onSubmit={start} className="space-y-3">
           {open.length > 0 && <p className="text-xs text-text-muted m-0">Stopping. {open.length} still closing.</p>}
           <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
-            {([["Trade size ($)", "notional", c.notional_usd, 50, begun], ["Funding trades at once", "max", c.max_open, 0, begun], ["Price gaps at once", "gaps", c.max_gaps, 0, begun && c.max_gaps > 0], ["Expected days held", "days", c.horizon_hours / 24, 1, false], ["Minimum left over (%)", "net", c.min_net_bps / 100, 0, false], ["Lasting at least (min)", "minutes", c.min_minutes, 0, false]] as const).map(([label, name, value, min, fixed]) => (
+            {([["Trade size ($)", "notional", c.notional_usd, 50, begun], ["Funding trades at once", "max", c.max_open, 0, begun], ["Price gaps at once", "gaps", c.max_gaps, gapOnly ? 1 : 0, begun && c.max_gaps > 0], ["Expected days held", "days", c.horizon_hours / 24, 1, false], ["Minimum left over (%)", "net", c.min_net_bps / 100, 0, false], ["Lasting at least (min)", "minutes", c.min_minutes, 0, false]] as const).filter(([,name]) => !gapOnly || name !== "max").map(([label, name, value, min, fixed]) => (
               <label key={name} className="text-xs text-text-muted space-y-1 block"><span>{label}</span><input className={input} name={name} type="number" step="any" min={min} defaultValue={value} readOnly={fixed} /></label>
             ))}
           </div>
-          <div className="flex items-center gap-3"><button className="px-3 py-1.5 text-xs rounded bg-accent text-bg font-medium" disabled={busy}>Start paper trading</button><span className="text-xs text-text-muted">Paper money needed: {usd(auto.capital, 0)} at the current settings.</span></div>
+          <div className="flex items-center gap-3"><button className="px-3 py-1.5 text-xs rounded bg-accent text-bg font-medium" disabled={busy}>{gapOnly ? "Start gap account" : "Start paper trading"}</button><span className="text-xs text-text-muted">Paper money needed: {usd(auto.capital, 0)} at the current settings.</span></div>
         </form>
       )}
       {auto.since && (
@@ -73,6 +91,15 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
           ))}
         </div>
       )}
+      {gapOnly && auto.since && <div className="text-xs text-text-muted space-y-1">
+        <p>Paper equity {usd(auto.equity ?? auto.capital)} · {usd(c.notional_usd, 0)} per trade maximum · {(c.min_net_bps/100).toFixed(2)}% minimum · {c.min_minutes} min persistence</p>
+        {auto.diagnostics && <details>
+          <summary className="cursor-pointer">Entry checks over {auto.diagnostics.sweeps} scans</summary>
+          <p>{auto.diagnostics.qualified} of {auto.diagnostics.checked} route observations met the entry thresholds. {auto.diagnostics.occupied} had an open coin, {auto.diagnostics.resting} were cooling down and {auto.diagnostics.full} had no free slot.</p>
+          <p>Halving the wait alone would have admitted {auto.diagnostics.earlier} additional observations. Halving the minimum alone would have admitted {auto.diagnostics.lower_floor}. A route can appear on several scans.</p>
+          <p>{auto.diagnostics.attempts} attempts · {auto.diagnostics.unfilled} ended without a fill</p>
+        </details>}
+      </div>}
       {excluded.length > 0 && <div className="text-xs text-text-muted">
         Excluded from performance because the return route was unverified
         {excluded.map(t => <button key={t.book} className="ml-2 text-accent hover:underline" onClick={() => onOpen(t.book)}>{t.book}</button>)}
@@ -85,7 +112,7 @@ export function AutoTrader({ api, path, onOpen }: { api: API; path: string; onOp
           ))}</tbody>
         </table></div>
       )}
-      {auto.since && <p className="text-xs text-text-muted m-0">A new funding trade starts below zero because opening costs are paid at once and funding arrives over days. A price gap finishes in minutes, but the price can move while the coins travel.</p>}
+      {!gapOnly && auto.since && <p className="text-xs text-text-muted m-0">A new funding trade starts below zero because opening costs are paid at once and funding arrives over days. A price gap finishes in minutes, but the price can move while the coins travel.</p>}
     </section>
   );
 }
