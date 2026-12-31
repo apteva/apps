@@ -473,7 +473,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/paper-static-review-20261231
+    ref: 8e18c4323f9e82b08e2547e7ee73d53ef424ff04
     entry: mcp/trading
   port: 8080
   health_check: /health
