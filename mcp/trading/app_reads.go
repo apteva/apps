@@ -440,6 +440,32 @@ func (a *App) appReadTools() []sdk.Tool {
 	symbols := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	return []sdk.Tool{
 		{Name: "market_vwap_paper", Exposure: sdk.ToolExposureAppOnly, Description: "Delayed session replay for dedicated VWAP paper portfolios.", InputSchema: schemaObject(map[string]any{"portfolio_id": map[string]any{"type": "integer"}, "strategy_id": map[string]any{"type": "integer"}, "session": map[string]any{"type": "string"}, "variant": map[string]any{"type": "string", "enum": []string{"staged", "calm"}}}, nil), HandlerCtx: vwTool},
+		{Name: "market_etf_calm63", Exposure: sdk.ToolExposureAppOnly, Description: "Latest complete ETF momentum ranking from public daily bars.",
+			InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+				caller, _, err := appReadCaller(call, args)
+				if err != nil {
+					return nil, err
+				}
+				if caller.AppName != "strategies" {
+					return nil, errors.New("Strategies caller required")
+				}
+				end := blendClose(time.Now())
+				rank, err := etfLookup(end)
+				if err != nil {
+					return map[string]any{"problem": err.Error()}, nil
+				}
+				now := time.Now()
+				session := usEquitySessionAt(now)
+				if session.OpenDay && !now.Before(session.Close.Add(-20*time.Minute)) && now.Before(session.Close) {
+					if symbol := rank.Target; symbol != "" {
+						mark, issue := ensureExecutableMark(ctx, nil, symbol)
+						if issue != nil || !markFresh(mark, time.Now()) {
+							return map[string]any{"problem": "waiting for fresh Trading quote for " + symbol}, nil
+						}
+					}
+				}
+				return map[string]any{"rank": rank, "date": end.Format(time.DateOnly)}, nil
+			}},
 		{Name: "market_weekly_breakout", Exposure: sdk.ToolExposureAppOnly, Description: "Latest complete weekly IWV breakout ranking from public daily bars.",
 			InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 				caller, _, err := appReadCaller(call, args)

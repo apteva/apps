@@ -390,6 +390,9 @@ func resolveVenueProfile(db *sql.DB, pf *Portfolio, symbol, class string) VenueE
 		if _, ok := cfg["slippage_bps"]; ok {
 			p.SlippageBps = settings.SlippageBps
 		}
+		if slot, _ := cfg["etf63_slot"].(string); slot != "" && venue == "simulation" && pf.Mode == "paper" && !pf.LiveArmed && pf.BrokerSlug == "" {
+			etfPaperCosts(&p, symbol)
+		}
 	}
 	p.Runtime = ptrVenueRuntime(venueRuntimeSnapshot(venue))
 	return p

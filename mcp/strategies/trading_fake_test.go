@@ -79,6 +79,8 @@ func (p *fixtureTrading) CallAppResult(app, tool string, args map[string]any, ou
 			ids = []string{"sim-buy", "sim-sell"}
 		}
 		result = map[string]any{"Staged": args["variant"] == "staged" || args["variant"] == "calm", "Calm": args["variant"] == "calm", "Date": "2026-12-30", "Status": "ready", "Symbol": "AAPL", "Reason": "qualified", "OrderIDs": ids}
+	case "market_etf_calm63":
+		result = map[string]any{"date": "2026-12-31", "rank": etfRank{Members: 13, Eligible: 4, Leader: "SPY", Target: "SPY", Score: .1}}
 	case "market_weekly_breakout":
 		result = map[string]any{"date": "2026-12-31", "rank": weeklyRank{Members: 2569, Priced: 2563, Eligible: 2, Holdings: "2026-12-30", Leaders: []string{"AAPL", "MSFT"}, Scores: []float64{.4, .3}}}
 	case "market_sp500_blend":

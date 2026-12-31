@@ -264,7 +264,7 @@ func decorateStrategyAssignmentSchedule(assignment *StrategyAssignment, def *Str
 		}
 		assignment.EligibilityReason = "waiting_for_" + frequency + "_rotation"
 		for i := 0; i <= 40; i++ {
-			if session.OpenDay && session.Close.After(now) && rotationDue(def.Selector, blendClose(session.Open)) && strategyAssignmentCheckDue(assignment, session.Open.UTC()) {
+			if session.OpenDay && session.Close.After(now) && rotationDue(def.Selector, blendClose(session.Open)) && (!etfSelector(def.Selector) || etfDue(def.Selector, assignment.PortfolioName, blendClose(session.Open))) && strategyAssignmentCheckDue(assignment, session.Open.UTC()) {
 				start := session.Close.Add(-15 * time.Minute)
 				assignment.NextEligibleAt = start.UTC().Format(time.RFC3339)
 				if !now.Before(start) {
@@ -460,6 +460,9 @@ func (a *App) toolStrategyAssign(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	portfolio := state.Portfolio
+	if etfSelector(def.Selector) && (strategy.Version != 1 || !etfAccount(state, def.Selector)) {
+		return nil, errors.New("dedicated ETF simulation portfolio and matching schedule required")
+	}
 	if vwSelector(def.Selector) && (strategy.Version != 1 || !vwAccount(portfolio, def.Selector)) {
 		return nil, errors.New("dedicated VWAP simulation portfolio required")
 	}

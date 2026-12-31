@@ -116,6 +116,9 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 				if !rotationDue(def.Selector, end) {
 					continue
 				}
+				if etfSelector(def.Selector) && now.Before(usEquitySessionAt(now).Close.Add(-25*time.Minute)) {
+					continue
+				}
 				snapshot, err := paperRotation(app, a.ProjectID, def.Selector, end)
 				if now.Before(usEquitySessionAt(now).Close.Add(-15 * time.Minute)) {
 					continue
@@ -149,6 +152,9 @@ func evaluateLiveStrategyAssignments(e *engine, app *sdk.AppCtx, now time.Time) 
 		}
 		pf := state.Portfolio
 		if def.Selector != "" {
+			if etfSelector(def.Selector) && (!etfAccount(state, def.Selector) || (!hasPendingRebalance && !etfDue(def.Selector, pf.Name, blendClose(now)))) {
+				continue
+			}
 			if !blendPaper(pf) || validateStrategyUniverse(pf, runtimeDef, state.Violations) != nil || !stockStrategyExecutionReady(e, state, runtimeDef, now) {
 				continue
 			}
@@ -462,16 +468,26 @@ func planStrategyOrders(state *TradingState, eval *StrategyEvaluation) (plans []
 		}
 	}
 	settings := state.ExecutionSettings
+	// ETF profiles include a separate allowance for geared funds.
+	settingsFor := func(symbol string) PortfolioExecutionSettings {
+		if slot, _ := state.Config["etf63_slot"].(string); slot != "" && blendPaper(pf) {
+			p := state.Profile(symbol)
+			return PortfolioExecutionSettings{FeeBps: p.TakerFeeBps, SlippageBps: p.SlippageBps}
+		}
+		return settings
+	}
 	budget := pf.Cash
 	if pf.AvailableCash != nil && *pf.AvailableCash < budget {
 		budget = *pf.AvailableCash
 	}
 	for _, p := range sellPlans {
+		settings := settingsFor(p.symbol)
 		fillPrice := applySlippage(p.price, p.side, settings.SlippageBps)
 		budget += p.qty*fillPrice - fillFee(p.qty, fillPrice, settings.FeeBps)
 	}
 	var desiredBuyCost float64
 	for _, p := range buyPlans {
+		settings := settingsFor(p.symbol)
 		fillPrice := applySlippage(p.price, p.side, settings.SlippageBps)
 		desiredBuyCost += p.qty*fillPrice + fillFee(p.qty, fillPrice, settings.FeeBps)
 	}

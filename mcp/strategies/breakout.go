@@ -24,6 +24,10 @@ func rotationDue(selector string, end time.Time) bool {
 	if selector == blendID {
 		return blendMonthEnd(end)
 	}
+	if etfSelector(selector) {
+		phase, ok := etfPhase(end)
+		return ok && (selector == etfStagger || phase == 0)
+	}
 	if selector != breakoutID || end.IsZero() {
 		return false
 	}
@@ -40,6 +44,9 @@ func paperRotation(app *sdk.AppCtx, pid, selector string, end time.Time) (*liveR
 			return nil, err
 		}
 		return blendResult(rank, end), nil
+	}
+	if etfSelector(selector) {
+		return etfRotation(app, pid, selector, end)
 	}
 	if selector != breakoutID {
 		return nil, errors.New("unknown paper rotation")

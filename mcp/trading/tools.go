@@ -616,6 +616,10 @@ func (a *App) toolPortfolioCreate(ctx *sdk.AppCtx, args map[string]any) (any, er
 		return nil, err
 	}
 	configUpdates := map[string]any{}
+	switch slot := strArg(args, "etf63_slot"); slot {
+	case "monthly", "-2", "-1", "+0", "+1", "+2":
+		configUpdates["etf63_slot"] = slot
+	}
 	if strings.TrimSpace(strArg(args, "source_override")) == "backtest" {
 		configUpdates["source_override"] = "backtest"
 		configUpdates["pricing_mode"] = "backtest"
