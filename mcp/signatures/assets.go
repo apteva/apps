@@ -11,12 +11,13 @@ import (
 // (/sign/assets/<name>). The same vendor files double as the dashboard
 // panel's pdf.js, served from disk by the platform under /ui/vendor/.
 //
-//go:embed ui/vendor/pdf.min.mjs ui/vendor/pdf.worker.min.mjs ui/sign.js
+//go:embed ui/vendor/pdf.min.mjs ui/vendor/pdf.worker.min.mjs ui/sign.js fonts/MarckScript-Regular.ttf
 var signingAssets embed.FS
 
 var signingAssetPaths = map[string]string{
 	"pdf.min.mjs":        "ui/vendor/pdf.min.mjs",
 	"pdf.worker.min.mjs": "ui/vendor/pdf.worker.min.mjs",
+	"script.ttf":         "fonts/MarckScript-Regular.ttf",
 	"sign.js":            "ui/sign.js",
 }
 
@@ -31,7 +32,7 @@ func serveSigningAsset(w http.ResponseWriter, r *http.Request, name string) {
 		http.Error(w, "asset unavailable", http.StatusInternalServerError)
 		return
 	}
-	contentType := "application/octet-stream"
+	contentType := "font/ttf"
 	if strings.HasSuffix(name, ".mjs") || strings.HasSuffix(name, ".js") {
 		contentType = "text/javascript; charset=utf-8"
 	}

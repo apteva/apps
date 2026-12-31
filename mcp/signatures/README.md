@@ -3,7 +3,34 @@
 Electronic signatures for PDFs stored in Apteva Storage, with a digitally
 sealed completed PDF.
 
-## What v0.2 does
+## Review and completion in v0.7.0
+
+Choose **Review final PDF** to see a server-rendered copy before confirming.
+Use **Back to fields** to edit it. The review includes saved signatures and
+the current signer's entries. Later signatures, completion times and seal
+details remain pending. A review does not consume the link or upload files.
+
+Typed signatures use bundled Marck Script. The renderer fits the ink inside
+the field and falls back to Go Regular for characters missing from the script
+font. Drawings keep their aspect ratio and transparency. The fonts cover
+Latin, Greek and Cyrillic. See the licenses in `fonts/`.
+
+Two app settings initialize each new draft. The sender can override either
+in the dashboard or via the create and update tools until the envelope is sent.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `append_certificate` | false | Add certificate pages before sealing |
+| `separate_certificate` | true | Save a private PDF with the sealed agreement's SHA-256 |
+
+The original remains in Storage. The completed agreement is always sealed
+and the audit JSON is always private. The envelope exposes the signed file,
+certificate and audit IDs alongside its Documents ID. Retrieve them with
+`signatures_envelopes_list` filtered by `docs_document_id` or download them
+from the envelope. Documents is optional. Migration 006 keeps the previous
+append policy for requests already sent and never regenerates prior files.
+
+## Signing workflow
 
 - Creates one-document envelopes from a Storage PDF — picked or uploaded
   straight from the dashboard panel.
@@ -46,13 +73,12 @@ previous one.
 ## Local development
 
 ```bash
-env GOCACHE=/private/tmp/codex-go-build go test ./...
-env GOCACHE=/private/tmp/codex-go-build go build .
+GOWORK=off go test -p 1 ./...
+GOWORK=off go build -p 1 .
 ```
 
-The module is listed in the workspace-root `go.work`, so local builds use the
-checked-out `app-sdk`. Standalone installs resolve the pinned SDK version from
-`go.mod`.
+These commands use the pinned SDK in `go.mod`. Install Poppler to run the
+text extraction, pixel comparison and drawing transparency tests.
 
 ## Saved layouts (v0.5)
 
@@ -95,8 +121,8 @@ text. The panel shows the same text under **Document text**.
 
 ## Digital seal (v0.3)
 
-After the last recipient finishes, the stamped document and its completion
-page are sealed with one invisible **certification signature**
+After the last recipient finishes, the stamped document and any included certificate
+pages are sealed with one invisible **certification signature**
 (`adbe.pkcs7.detached`, SHA-256, DocMDP "no changes allowed") that covers every
 byte of the file. Acrobat shows it in the signature panel as "Certified by …";
 editing or re-saving the PDF in any tool invalidates it. Like DocuSign's

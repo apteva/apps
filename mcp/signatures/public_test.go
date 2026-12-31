@@ -29,8 +29,8 @@ func TestCompleteSigningAcceptsBrowserFormPost(t *testing.T) {
 	}
 
 	form := url.Values{
-		"consent":    {"on"},
-		"legal_name": {"Ada Lovelace"},
+		"consent":                             {"on"},
+		"legal_name":                          {"Ada Lovelace"},
 		fmt.Sprintf("field_%d", fields[0].ID): {"Ada Lovelace"},
 	}
 	req := httptest.NewRequest("POST", "/sign/"+token+"/complete", strings.NewReader(form.Encode()))
@@ -70,8 +70,8 @@ func TestCompleteSigningAcceptsDrawnSignature(t *testing.T) {
 	}
 
 	form := url.Values{
-		"consent":    {"on"},
-		"legal_name": {"Ada Lovelace"},
+		"consent":                             {"on"},
+		"legal_name":                          {"Ada Lovelace"},
 		fmt.Sprintf("field_%d", fields[0].ID): {drawnSignatureFixture(t)},
 	}
 	req := httptest.NewRequest("POST", "/sign/"+token+"/complete", strings.NewReader(form.Encode()))
@@ -123,7 +123,7 @@ func TestSigningPageEmbedsOverlayPayloadAndAssets(t *testing.T) {
 		t.Fatalf("page status %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`id="signing-data"`, `"doc_url"`, `./assets/sign.js`, `data-field-id`} {
+	for _, want := range []string{`id="signing-data"`, `"doc_url"`, `./assets/sign.js`, `data-field-id`, `id="review-dialog"`, `/preview?project_id=project-a`, `/assets/script.ttf`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("signing page missing %q", want)
 		}

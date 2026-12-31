@@ -29,13 +29,13 @@ func (a *App) MCPTools() []sdk.Tool {
 	}, "recipient_id", "field_type", "page", "x", "y", "width", "height")
 	return []sdk.Tool{
 		{Name: "signatures_envelopes_create", Description: "Create a draft envelope. Either from a PDF already in Storage (source_file_id; optional layout slug places a saved layout's recipients and fields, with recipients[i] naming layout role i), or from a Docs template (template slug + data): Signatures renders it through the Docs app and places every field from the template's data-sign-field markers, with recipients[i] as signer number i+1. Either way the envelope is linked to a readable Docs document when Docs is installed.", InputSchema: schemaObject(map[string]any{
-			"source_file_id": sInteger(), "title": sString(), "sender_name": sString(), "message": sString(), "expires_at": sString(),
+			"source_file_id": sInteger(), "title": sString(), "sender_name": sString(), "message": sString(), "expires_at": sString(), "append_certificate": sBool(), "separate_certificate": sBool(),
 			"layout": sString(), "template": sString(), "data": map[string]any{"type": "object"},
 			"output_folder": sString(), "output_name": sString(),
 			"recipients": map[string]any{"type": "array", "items": schemaObject(map[string]any{"name": sString(), "email": sString(), "signing_order": sInteger(), "role": map[string]any{"type": "string", "enum": []string{"signer", "approver"}}})},
 		}), Handler: a.toolEnvelopeCreate},
 		{Name: "signatures_envelopes_update", Description: "Update a draft envelope.", InputSchema: schemaObject(map[string]any{
-			"envelope_id": sInteger(), "title": sString(), "sender_name": sString(), "message": sString(), "expires_at": sString(),
+			"envelope_id": sInteger(), "title": sString(), "sender_name": sString(), "message": sString(), "expires_at": sString(), "append_certificate": sBool(), "separate_certificate": sBool(),
 		}, "envelope_id"), Handler: a.toolEnvelopeUpdate},
 		{Name: "signatures_envelopes_read", Description: "Read what an envelope's document says: its text, page by page. Use this to answer questions about an agreement's terms (dates, amounts, parties, clauses); never open the PDF in a browser. Args: envelope_id, page? (one page), copy? (original, default, or signed).", InputSchema: schemaObject(map[string]any{
 			"envelope_id": sInteger(), "page": sInteger(), "copy": map[string]any{"type": "string", "enum": []string{"original", "signed"}},
@@ -44,7 +44,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			"envelope_id": sInteger(), "document_id": sInteger(),
 		}, "envelope_id"), Handler: a.toolEnvelopeLinkDocument},
 		{Name: "signatures_envelopes_get", Description: "Get an envelope's details: status, recipients, fields and its docs_document_id. This does not include the document's text; use signatures_envelopes_read for that.", InputSchema: schemaObject(map[string]any{"envelope_id": sInteger()}, "envelope_id"), Handler: a.toolEnvelopeGet},
-		{Name: "signatures_envelopes_list", Description: "List envelopes.", InputSchema: schemaObject(map[string]any{"status": sString(), "limit": sInteger()}), Handler: a.toolEnvelopeList},
+		{Name: "signatures_envelopes_list", Description: "List envelopes, optionally by docs_document_id for linked completion and audit files.", InputSchema: schemaObject(map[string]any{"docs_document_id": sInteger(), "status": sString(), "limit": sInteger()}), Handler: a.toolEnvelopeList},
 		{Name: "signatures_recipients_set", Description: "Replace a draft envelope's recipients. Recipients sharing a signing_order sign at the same time; distinct orders run in sequence.", InputSchema: schemaObject(map[string]any{
 			"envelope_id": sInteger(), "recipients": map[string]any{"type": "array", "items": recipientItem},
 		}, "envelope_id", "recipients"), Handler: a.toolRecipientsSet},
@@ -90,6 +90,16 @@ func (a *App) MCPTools() []sdk.Tool {
 }
 
 func (a *App) toolEnvelopeCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	opts := CertificateOptions{AppendCertificate: ctx.Config().Get("append_certificate") == "true", SeparateCertificate: ctx.Config().Get("separate_certificate") != "false"}
+	for key, dst := range map[string]*bool{"append_certificate": &opts.AppendCertificate, "separate_certificate": &opts.SeparateCertificate} {
+		if v, exists := args[key]; exists {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%s must be boolean", key)
+			}
+			*dst = b
+		}
+	}
 	expiresAt := defaultExpiry(ctx)
 	if value := stringArg(args, "expires_at"); value != "" {
 		parsed, err := parseRFC3339(value)
@@ -105,7 +115,7 @@ func (a *App) toolEnvelopeCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 		if int64Arg(args, "source_file_id") != 0 || stringArg(args, "layout") != "" {
 			return nil, errors.New("pass either template (+ data) or source_file_id (+ layout), not both")
 		}
-		return a.envelopeFromTemplate(ctx, args, expiresAt)
+		return a.envelopeFromTemplate(ctx, args, expiresAt, opts)
 	}
 	fileID := int64Arg(args, "source_file_id")
 	if fileID == 0 {
@@ -133,7 +143,7 @@ func (a *App) toolEnvelopeCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 			return nil, fmt.Errorf("layout %q has %d roles but %d recipients were given", layout.Slug, len(layout.Recipients), len(people))
 		}
 	}
-	env, err := createEnvelope(ctx.AppDB(), ctx.CurrentProject(), file, bytesHash(body), stringArg(args, "title"), stringArg(args, "sender_name"), stringArg(args, "message"), expiresAt)
+	env, err := createEnvelope(ctx.AppDB(), ctx.CurrentProject(), file, bytesHash(body), stringArg(args, "title"), stringArg(args, "sender_name"), stringArg(args, "message"), expiresAt, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +169,7 @@ func (a *App) toolEnvelopeCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 // envelopeFromTemplate renders a Docs template, creates the envelope
 // from the resulting PDF and places a field for every data-sign-field
 // marker, with recipients[i] as signer number i+1.
-func (a *App) envelopeFromTemplate(ctx *sdk.AppCtx, args map[string]any, expiresAt time.Time) (any, error) {
+func (a *App) envelopeFromTemplate(ctx *sdk.AppCtx, args map[string]any, expiresAt time.Time, opts CertificateOptions) (any, error) {
 	slug := stringArg(args, "template")
 	people, err := mapSliceArg(args, "recipients")
 	if err != nil {
@@ -207,7 +217,7 @@ func (a *App) envelopeFromTemplate(ctx *sdk.AppCtx, args map[string]any, expires
 		}
 	}
 	db, project := ctx.AppDB(), ctx.CurrentProject()
-	env, err := createEnvelope(db, project, file, bytesHash(body), title, stringArg(args, "sender_name"), stringArg(args, "message"), expiresAt)
+	env, err := createEnvelope(db, project, file, bytesHash(body), title, stringArg(args, "sender_name"), stringArg(args, "message"), expiresAt, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +268,7 @@ func (a *App) toolEnvelopeGet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 }
 
 func (a *App) toolEnvelopeList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	envelopes, err := listEnvelopes(ctx.AppDB(), ctx.CurrentProject(), strings.ToLower(stringArg(args, "status")), intArg(args, "limit", 50))
+	envelopes, err := listEnvelopes(ctx.AppDB(), ctx.CurrentProject(), strings.ToLower(stringArg(args, "status")), intArg(args, "limit", 50), int64Arg(args, "docs_document_id"))
 	if err != nil {
 		return nil, err
 	}

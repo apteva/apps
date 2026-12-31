@@ -9,9 +9,13 @@ interface Envelope {
   id: number;
   public_id: string;
   source_file_id: number;
+  docs_document_id?: number;
   source_name: string;
   completed_file_id?: number;
   audit_file_id?: number;
+  certificate_file_id?: number;
+  append_certificate: boolean;
+  separate_certificate: boolean;
   title: string;
   sender_name: string;
   message: string;
@@ -406,7 +410,7 @@ export default function SignaturesPanel({ projectId }: NativePanelProps) {
             <div className="grid gap-4 max-w-5xl">
               <Card title={detail.title} right={<Status value={detail.status} />}>
                 <div className="grid md:grid-cols-3 gap-3 text-xs text-text-muted">
-                  <div><span className="block text-text-dim">Source</span>{detail.source_name} · file {detail.source_file_id}</div>
+                  <div><span className="block text-text-dim">Source</span>{detail.source_name} · file {detail.source_file_id}{detail.docs_document_id ? ` · Documents #${detail.docs_document_id}` : ""}</div>
                   <div><span className="block text-text-dim">Delivery</span>{detail.delivery_mode}</div>
                   <div><span className="block text-text-dim">Expires</span>{formatDate(detail.expires_at)}</div>
                 </div>
@@ -418,7 +422,23 @@ export default function SignaturesPanel({ projectId }: NativePanelProps) {
                   {(detail.status === "draft" || detail.status === "sent") && <Secondary onClick={voidEnvelope} disabled={busy}>Void</Secondary>}
                   {(detail.fields?.length || 0) > 0 && <Secondary onClick={saveAsLayout} disabled={busy}>Save as layout</Secondary>}
                   {detail.completed_file_id && <Secondary onClick={verifySeal} disabled={busy}>Verify seal</Secondary>}
-                  {detail.completed_file_id && <span className="text-xs text-text-muted self-center">Completed file {detail.completed_file_id} · audit file {detail.audit_file_id}</span>}
+                  {detail.status === "draft" && (["append_certificate", "separate_certificate"] as const).map(key => (
+                    <label className="flex items-center gap-2 text-sm" key={key}>
+                      <input type="checkbox" checked={detail[key]} disabled={busy} onChange={async event => {
+                        const checked = event.currentTarget.checked;
+                        setBusy(true);
+                        try {
+                          await request(`/envelopes/${detail.id}`, {method: "PATCH", body: JSON.stringify({[key]: checked})});
+                          setDetail(old => old?.id === detail.id ? {...old, [key]: checked} : old);
+                        } catch (error) { setMessage((error as Error).message); }
+                        finally { setBusy(false); }
+                      }} />
+                      {key === "append_certificate" ? "Append certificate to PDF" : "Save separate private certificate"}
+                    </label>
+                  ))}
+                  {([["Signed PDF", detail.completed_file_id], ["Completion certificate", detail.certificate_file_id], ["Audit trail", detail.audit_file_id]] as const).map(([label, id]) =>
+                    id ? <a className="text-sm underline self-center" key={label} href={`${STORAGE_API}/files/${id}/content?project_id=${encodeURIComponent(projectId)}`} download>{label}</a> : null
+                  )}
                 </div>
               </Card>
 

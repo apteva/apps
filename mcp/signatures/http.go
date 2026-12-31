@@ -17,7 +17,7 @@ func (a *App) handleEnvelopes(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		envelopes, err := listEnvelopes(ctx.AppDB(), ctx.CurrentProject(), strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))), queryInt(r, "limit", 50))
+		envelopes, err := listEnvelopes(ctx.AppDB(), ctx.CurrentProject(), strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))), queryInt(r, "limit", 50), int64(queryInt(r, "docs_document_id", 0)))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return

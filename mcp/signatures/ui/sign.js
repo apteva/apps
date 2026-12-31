@@ -46,6 +46,8 @@ async function boot(payload) {
   const boxes = new Map(); // field id -> box element
   const inputs = new Map(); // field id -> {input, type}
 
+  setupReview(pdfjs, inputs);
+
   // Wire the form first: the Type/Draw controls and live previews must
   // not wait on page rendering (a slow PDF should never block signing).
   for (const label of document.querySelectorAll("label[data-field-id]")) {
@@ -173,6 +175,13 @@ async function boot(payload) {
       span.className = entry.type === "signature" ? "sigtext" : "";
       span.textContent = entry.input.value;
       box.appendChild(span);
+      if (entry.type === "signature") {
+        document.fonts.load("24px Signature").then(() => {
+          if (!span.isConnected) return;
+          const factor = Math.min(box.clientWidth / span.scrollWidth, box.clientHeight / span.scrollHeight, 1);
+          span.style.transform = "scale(" + factor + ")";
+        });
+      }
       done = true;
     } else {
       box.textContent = f.label;
@@ -245,7 +254,6 @@ async function boot(payload) {
       e.preventDefault();
       pad.setPointerCapture(e.pointerId);
       drawing = true;
-      drew = true;
       const [x, y] = pos(e);
       ctx.beginPath();
       ctx.moveTo(x, y);
@@ -253,6 +261,7 @@ async function boot(payload) {
     pad.addEventListener("pointermove", (e) => {
       if (!drawing) return;
       const [x, y] = pos(e);
+      drew = true;
       ctx.lineTo(x, y);
       ctx.stroke();
     });
@@ -274,6 +283,7 @@ async function boot(payload) {
     });
 
     typeBtn.addEventListener("click", () => {
+      if (input.type === "text") return;
       typeBtn.className = "on";
       drawBtn.className = "";
       pad.style.display = "none";
@@ -283,6 +293,7 @@ async function boot(payload) {
       paint(id);
     });
     drawBtn.addEventListener("click", () => {
+      if (input.type === "hidden") return;
       drawBtn.className = "on";
       typeBtn.className = "";
       if (input.type !== "hidden") typedValue = input.value;
@@ -294,4 +305,94 @@ async function boot(payload) {
       paint(id);
     });
   }
+}
+
+// Render the server's actual PDF, one page at a time to bound memory on
+// long agreements. The user can return to the same inputs without losing ink.
+function setupReview(pdfjs, inputs) {
+  const byId = (id) => document.getElementById(id);
+  const form = byId("signform");
+  const dialog = byId("review-dialog");
+  const review = byId("review");
+  const confirm = byId("confirm");
+  const error = byId("review-error");
+  const canvas = dialog.querySelector("canvas");
+  const prev = byId("prev");
+  const next = byId("next");
+  const reviewId = document.createElement("input");
+  reviewId.type = "hidden";
+  reviewId.name = "review_id";
+  form.append(reviewId);
+  let pdf, current, generation = 0;
+  function failed(err) {
+    leaveReview();
+    error.textContent = err.message || "Preview failed. Please try again.";
+    review.disabled = false;
+  }
+  async function showPage(n) {
+    const run = generation;
+    prev.disabled = next.disabled = confirm.disabled = true;
+    byId("page-number").textContent = "Loading…";
+    try {
+      const page = await pdf.getPage(n);
+      if (run !== generation) return;
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(1700 / base.width, 2600 / base.height);
+      const viewport = page.getViewport({ scale });
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport, intent: "print" }).promise;
+      if (run !== generation) return;
+      current = n;
+      byId("page-number").textContent = n + " / " + pdf.numPages;
+      canvas.parentElement.scrollTop = 0;
+      prev.disabled = n === 1;
+      next.disabled = n === pdf.numPages;
+      confirm.disabled = false;
+    } catch (err) {
+      if (run === generation) failed(err);
+    }
+  }
+  prev.onclick = () => showPage(current - 1);
+  next.onclick = () => showPage(current + 1);
+  byId("edit").onclick = leaveReview;
+  dialog.oncancel = (e) => { e.preventDefault(); leaveReview(); };
+  function leaveReview() {
+    dialog.close();
+    review.disabled = false;
+    generation++;
+    pdf?.destroy();
+    pdf = null;
+    canvas.width = 0;
+  }
+  confirm.onclick = () => {
+    if (!form.reportValidity()) return leaveReview();
+    confirm.disabled = true;
+    form.submit();
+  };
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (review.disabled || !form.reportValidity()) return;
+    for (const { input, type } of inputs.values()) {
+      if (type === "signature" && input.type === "hidden" && !input.value) {
+        error.textContent = "Draw your signature or switch to Type.";
+        return;
+      }
+    }
+    review.disabled = true;
+    reviewId.value = "";
+    error.textContent = "Preparing review…";
+    try {
+      const response = await fetch(review.formAction, {
+        method: "POST", body: new FormData(form), credentials: "same-origin",
+      });
+      if (!response.ok) throw new Error((await response.text()).slice(0, 300));
+      reviewId.value = response.headers.get("X-Review-ID") || "";
+      if (!reviewId.value) throw new Error("Missing review ID. Reload and try again.");
+      pdf = await pdfjs.getDocument({ data: await response.arrayBuffer() }).promise;
+      error.textContent = "";
+      dialog.showModal();
+      await showPage(1);
+    } catch (err) { failed(err); }
+  });
 }
