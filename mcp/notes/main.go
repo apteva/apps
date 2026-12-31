@@ -710,14 +710,17 @@ func normalizeTags(v any) (string, error) {
 	default:
 		return "", errors.New("tags must be an array or comma-separated string")
 	}
+	// Tags are deduplicated case-insensitively: the first spelling given wins
+	// and the order of the remaining tags is preserved.
 	seen := map[string]bool{}
 	out := []string{}
 	for _, tag := range tags {
 		tag = strings.TrimSpace(tag)
-		if tag == "" || seen[tag] {
+		key := strings.ToLower(tag)
+		if tag == "" || seen[key] {
 			continue
 		}
-		seen[tag] = true
+		seen[key] = true
 		out = append(out, tag)
 	}
 	b, _ := json.Marshal(out)
