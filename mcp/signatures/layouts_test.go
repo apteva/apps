@@ -49,7 +49,7 @@ func TestLayoutSaveApplyAndRoundTrip(t *testing.T) {
 		t.Fatal("layout leaked across projects")
 	}
 
-	env, err := createEnvelope(db, "project-a", StorageFile{ID: 50, Name: "release.pdf", ContentType: "application/pdf"}, "h", "Release", "", "", time.Now().UTC().Add(24*time.Hour))
+	env, err := createEnvelope(db, "project-a", StorageFile{ID: 50, Name: "release.pdf", ContentType: "application/pdf"}, "h", "Release", "", "", time.Now().UTC().Add(24*time.Hour), CertificateOptions{SeparateCertificate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestApplyLayoutMapsRolesWhenOrderDiffersFromListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := createEnvelope(db, "project-a", StorageFile{ID: 51, Name: "x.pdf", ContentType: "application/pdf"}, "h", "X", "", "", time.Now().UTC().Add(24*time.Hour))
+	env, err := createEnvelope(db, "project-a", StorageFile{ID: 51, Name: "x.pdf", ContentType: "application/pdf"}, "h", "X", "", "", time.Now().UTC().Add(24*time.Hour), CertificateOptions{SeparateCertificate: true})
 	if err != nil {
 		t.Fatal(err)
 	}

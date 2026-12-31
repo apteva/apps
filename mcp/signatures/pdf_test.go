@@ -47,8 +47,8 @@ func TestRenderCompletedPDFStampsDrawnSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pages != 2 {
-		t.Fatalf("page count = %d, want 2", pages)
+	if pages != 1 {
+		t.Fatalf("page count = %d, want 1", pages)
 	}
 	if len(out) <= len(source.Bytes()) {
 		t.Fatal("completed PDF did not grow")
@@ -67,7 +67,7 @@ func TestValidateDrawnSignature(t *testing.T) {
 	}
 }
 
-func TestRenderCompletedPDFAddsFieldsAndCertificate(t *testing.T) {
+func TestRenderCompletedPDFAddsFieldsWithoutCertificate(t *testing.T) {
 	pdf := gofpdf.New("P", "mm", "A4", "")
 	pdf.AddPage()
 	pdf.SetFont("Helvetica", "", 14)
@@ -90,8 +90,8 @@ func TestRenderCompletedPDFAddsFieldsAndCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pages != 2 {
-		t.Fatalf("page count = %d, want 2", pages)
+	if pages != 1 {
+		t.Fatalf("page count = %d, want 1", pages)
 	}
 	if len(out) <= len(source.Bytes()) {
 		t.Fatal("completed PDF did not grow")

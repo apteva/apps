@@ -2,27 +2,34 @@ package main
 
 import "encoding/json"
 
+type CertificateOptions struct {
+	AppendCertificate   bool `json:"append_certificate"`
+	SeparateCertificate bool `json:"separate_certificate"`
+}
+
 type Envelope struct {
-	ID              int64  `json:"id"`
-	PublicID        string `json:"public_id"`
-	ProjectID       string `json:"project_id,omitempty"`
-	SourceFileID    int64  `json:"source_file_id"`
-	SourceName      string `json:"source_name"`
-	SourceSHA256    string `json:"source_sha256"`
-	CompletedFileID int64  `json:"completed_file_id,omitempty"`
-	CompletedSHA256 string `json:"completed_sha256,omitempty"`
-	AuditFileID     int64  `json:"audit_file_id,omitempty"`
-	Title           string `json:"title"`
-	SenderName      string `json:"sender_name"`
-	Message         string `json:"message"`
-	Status          string `json:"status"`
-	DeliveryMode    string `json:"delivery_mode"`
-	ExpiresAt       string `json:"expires_at"`
-	SentAt          string `json:"sent_at,omitempty"`
-	CompletedAt     string `json:"completed_at,omitempty"`
-	TerminalReason  string `json:"terminal_reason,omitempty"`
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	CertificateOptions
+	CertificateFileID int64  `json:"certificate_file_id,omitempty"`
+	ID                int64  `json:"id"`
+	PublicID          string `json:"public_id"`
+	ProjectID         string `json:"project_id,omitempty"`
+	SourceFileID      int64  `json:"source_file_id"`
+	SourceName        string `json:"source_name"`
+	SourceSHA256      string `json:"source_sha256"`
+	CompletedFileID   int64  `json:"completed_file_id,omitempty"`
+	CompletedSHA256   string `json:"completed_sha256,omitempty"`
+	AuditFileID       int64  `json:"audit_file_id,omitempty"`
+	Title             string `json:"title"`
+	SenderName        string `json:"sender_name"`
+	Message           string `json:"message"`
+	Status            string `json:"status"`
+	DeliveryMode      string `json:"delivery_mode"`
+	ExpiresAt         string `json:"expires_at"`
+	SentAt            string `json:"sent_at,omitempty"`
+	CompletedAt       string `json:"completed_at,omitempty"`
+	TerminalReason    string `json:"terminal_reason,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
 	// DocsDocumentID links the envelope to the Docs app's readable
 	// document for its source PDF; DocsRenderID is set when the PDF was
 	// rendered from a Docs template by signatures_envelopes_create.

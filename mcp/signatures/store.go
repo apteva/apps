@@ -16,7 +16,7 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-func createEnvelope(db *sql.DB, projectID string, source StorageFile, sourceHash, title, senderName, message string, expiresAt time.Time) (*Envelope, error) {
+func createEnvelope(db *sql.DB, projectID string, source StorageFile, sourceHash, title, senderName, message string, expiresAt time.Time, opts CertificateOptions) (*Envelope, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return nil, errors.New("title required")
@@ -32,10 +32,10 @@ func createEnvelope(db *sql.DB, projectID string, source StorageFile, sourceHash
 	res, err := db.Exec(`
 		INSERT INTO envelopes
 			(public_id, project_id, source_file_id, source_name, source_sha256,
-			 title, sender_name, message, status, delivery_mode, expires_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'manual', ?, ?, ?)`,
+			 title, sender_name, message, status, delivery_mode, expires_at, created_at, updated_at, append_certificate, separate_certificate)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'manual', ?, ?, ?, ?, ?)`,
 		publicID, projectID, source.ID, source.Name, sourceHash, title,
-		strings.TrimSpace(senderName), strings.TrimSpace(message), expiresAt.UTC().Format(time.RFC3339), now, now)
+		strings.TrimSpace(senderName), strings.TrimSpace(message), expiresAt.UTC().Format(time.RFC3339), now, now, opts.AppendCertificate, opts.SeparateCertificate)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +56,16 @@ func updateEnvelope(db *sql.DB, projectID string, id int64, args map[string]any)
 	}
 	sets := []string{}
 	values := []any{}
+	for _, key := range []string{"append_certificate", "separate_certificate"} {
+		if raw, exists := args[key]; exists {
+			b, ok := raw.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%s must be boolean", key)
+			}
+			sets = append(sets, key+" = ?")
+			values = append(values, b)
+		}
+	}
 	if raw, ok := args["title"]; ok {
 		title := strings.TrimSpace(fmt.Sprint(raw))
 		if title == "" {
@@ -103,7 +113,7 @@ func getEnvelope(db *sql.DB, projectID string, id int64) (*Envelope, error) {
 		       COALESCE(completed_file_id, 0), COALESCE(completed_sha256, ''), COALESCE(audit_file_id, 0),
 		       title, sender_name, message, status, delivery_mode, expires_at,
 		       COALESCE(sent_at, ''), COALESCE(completed_at, ''), terminal_reason, created_at, updated_at,
-		       docs_document_id, docs_render_id
+		       docs_document_id, docs_render_id, append_certificate, separate_certificate, certificate_file_id
 		FROM envelopes WHERE id = ? AND project_id = ?`, id, projectID)
 	env, err := scanEnvelope(row)
 	if err != nil || env == nil {
@@ -129,7 +139,7 @@ func scanEnvelope(s scanner) (*Envelope, error) {
 		&env.CompletedFileID, &env.CompletedSHA256, &env.AuditFileID, &env.Title, &env.SenderName,
 		&env.Message, &env.Status, &env.DeliveryMode, &env.ExpiresAt, &env.SentAt,
 		&env.CompletedAt, &env.TerminalReason, &env.CreatedAt, &env.UpdatedAt,
-		&env.DocsDocumentID, &env.DocsRenderID)
+		&env.DocsDocumentID, &env.DocsRenderID, &env.AppendCertificate, &env.SeparateCertificate, &env.CertificateFileID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -159,12 +169,16 @@ func expireIfNeeded(db *sql.DB, env *Envelope) (*Envelope, error) {
 	return env, nil
 }
 
-func listEnvelopes(db *sql.DB, projectID, status string, limit int) ([]Envelope, error) {
+func listEnvelopes(db *sql.DB, projectID, status string, limit int, documentID int64) ([]Envelope, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	where := "project_id = ?"
 	args := []any{projectID}
+	if documentID > 0 {
+		where += " AND docs_document_id = ?"
+		args = append(args, documentID)
+	}
 	if status != "" && status != "all" {
 		where += " AND status = ?"
 		args = append(args, status)
@@ -175,7 +189,7 @@ func listEnvelopes(db *sql.DB, projectID, status string, limit int) ([]Envelope,
 		       COALESCE(completed_file_id, 0), COALESCE(completed_sha256, ''), COALESCE(audit_file_id, 0),
 		       title, sender_name, message, status, delivery_mode, expires_at,
 		       COALESCE(sent_at, ''), COALESCE(completed_at, ''), terminal_reason, created_at, updated_at,
-		       docs_document_id, docs_render_id
+		       docs_document_id, docs_render_id, append_certificate, separate_certificate, certificate_file_id
 		FROM envelopes WHERE `+where+` ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
@@ -672,46 +686,11 @@ func completeRecipient(db *sql.DB, token, legalName string, values map[int64]str
 		}
 		return nil, nil, nil, false, err
 	}
+	prepared, err := prepareValues(session, legalName, values)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
 	legalName = strings.TrimSpace(legalName)
-	if session.Recipient.Role == "signer" && legalName == "" {
-		return nil, nil, nil, false, errors.New("legal name required")
-	}
-	prepared := make(map[int64]string, len(session.Fields))
-	for _, field := range session.Fields {
-		value := strings.TrimSpace(values[field.ID])
-		switch field.FieldType {
-		case "signature":
-			if value == "" {
-				value = legalName
-			}
-		case "initials":
-			if value == "" && legalName != "" {
-				parts := strings.Fields(legalName)
-				for _, part := range parts {
-					value += strings.ToUpper(string([]rune(part)[0]))
-				}
-			}
-		case "date_signed":
-			value = time.Now().UTC().Format("2006-01-02")
-		case "checkbox":
-			if value == "on" || value == "1" || strings.EqualFold(value, "true") || strings.EqualFold(value, "yes") {
-				value = "true"
-			} else {
-				value = ""
-			}
-		}
-		if field.Required && value == "" {
-			return nil, nil, nil, false, fmt.Errorf("field %d (%s) is required", field.ID, field.Label)
-		}
-		if field.FieldType == "signature" && strings.HasPrefix(value, drawnSignaturePrefix) {
-			if err := validateDrawnSignature(value); err != nil {
-				return nil, nil, nil, false, fmt.Errorf("field %d: %w", field.ID, err)
-			}
-		} else if len(value) > 2000 {
-			return nil, nil, nil, false, fmt.Errorf("field %d value is too long", field.ID)
-		}
-		prepared[field.ID] = value
-	}
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, nil, nil, false, err
@@ -932,11 +911,10 @@ func loadCompletionValues(db *sql.DB, projectID string, envelopeID int64) ([]com
 	return out, rows.Err()
 }
 
-func markEnvelopeCompleted(db *sql.DB, projectID string, envelopeID int64, completed, audit StorageUpload) (*Envelope, error) {
-	now := nowUTC()
+func markEnvelopeCompleted(db *sql.DB, projectID string, envelopeID int64, completed, audit, certificate StorageUpload, now string) (*Envelope, error) {
 	res, err := db.Exec(`
-		UPDATE envelopes SET status = 'completed', completed_file_id = ?, completed_sha256 = ?, audit_file_id = ?, completed_at = ?, updated_at = ?
-		WHERE id = ? AND project_id = ? AND status = 'sent'`, completed.ID, completed.SHA256, audit.ID, now, now, envelopeID, projectID)
+		UPDATE envelopes SET status = 'completed', completed_file_id = ?, completed_sha256 = ?, audit_file_id = ?, certificate_file_id = ?, completed_at = ?, updated_at = ?
+		WHERE id = ? AND project_id = ? AND status = 'sent'`, completed.ID, completed.SHA256, audit.ID, certificate.ID, now, now, envelopeID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -947,6 +925,50 @@ func markEnvelopeCompleted(db *sql.DB, projectID string, envelopeID int64, compl
 		}
 		return nil, errors.New("envelope is not ready for completion")
 	}
-	_ = addAudit(db, envelopeID, projectID, 0, "envelope.completed", map[string]any{"completed_file_id": completed.ID, "audit_file_id": audit.ID, "sha256": completed.SHA256})
+	_ = addAudit(db, envelopeID, projectID, 0, "envelope.completed", map[string]any{"completed_file_id": completed.ID, "audit_file_id": audit.ID, "certificate_file_id": certificate.ID, "sha256": completed.SHA256})
 	return getEnvelopeRequired(db, projectID, envelopeID)
+}
+
+func prepareValues(session *SigningSession, legalName string, values map[int64]string) (map[int64]string, error) {
+	legalName = strings.TrimSpace(legalName)
+	if session.Recipient.Role == "signer" && legalName == "" {
+		return nil, errors.New("legal name required")
+	}
+	prepared := make(map[int64]string, len(session.Fields))
+	for _, field := range session.Fields {
+		value := strings.TrimSpace(values[field.ID])
+		switch field.FieldType {
+		case "signature":
+			if value == "" {
+				value = legalName
+			}
+		case "initials":
+			if value == "" && legalName != "" {
+				parts := strings.Fields(legalName)
+				for _, part := range parts {
+					value += strings.ToUpper(string([]rune(part)[0]))
+				}
+			}
+		case "date_signed":
+			value = time.Now().UTC().Format("2006-01-02")
+		case "checkbox":
+			if value == "on" || value == "1" || strings.EqualFold(value, "true") || strings.EqualFold(value, "yes") {
+				value = "true"
+			} else {
+				value = ""
+			}
+		}
+		if field.Required && value == "" {
+			return nil, fmt.Errorf("field %d (%s) is required", field.ID, field.Label)
+		}
+		if field.FieldType == "signature" && strings.HasPrefix(value, drawnSignaturePrefix) {
+			if err := validateDrawnSignature(value); err != nil {
+				return nil, fmt.Errorf("field %d: %w", field.ID, err)
+			}
+		} else if len(value) > 2000 {
+			return nil, fmt.Errorf("field %d value is too long", field.ID)
+		}
+		prepared[field.ID] = value
+	}
+	return prepared, nil
 }

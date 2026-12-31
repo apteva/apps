@@ -67,7 +67,7 @@ func TestSealedPDFVerifiesAndDetectsTampering(t *testing.T) {
 	if !got.Sealed || !got.Intact || !got.CoversWholeFile || !got.MatchesThisSeal {
 		t.Fatalf("fresh seal not verified: %+v", got)
 	}
-	if pages, err := pdfPageCount(sealed); err != nil || pages != 2 {
+	if pages, err := pdfPageCount(sealed); err != nil || pages != 1 {
 		t.Fatalf("sealed page count = %d, %v", pages, err)
 	}
 

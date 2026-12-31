@@ -39,7 +39,7 @@ func testDB(t *testing.T) *sql.DB {
 
 func createPreparedEnvelope(t *testing.T, db *sql.DB) (*Envelope, []Recipient, []Field) {
 	t.Helper()
-	env, err := createEnvelope(db, "project-a", StorageFile{ID: 44, Name: "contract.pdf", ContentType: "application/pdf"}, "source-hash", "Service agreement", "Acme", "Please sign", time.Now().UTC().Add(24*time.Hour))
+	env, err := createEnvelope(db, "project-a", StorageFile{ID: 44, Name: "contract.pdf", ContentType: "application/pdf"}, "source-hash", "Service agreement", "Acme", "Please sign", time.Now().UTC().Add(24*time.Hour), CertificateOptions{SeparateCertificate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestValidationRequiresSignatureForEachSigner(t *testing.T) {
 
 func TestParallelSigningGroup(t *testing.T) {
 	db := testDB(t)
-	env, err := createEnvelope(db, "project-a", StorageFile{ID: 45, Name: "release.pdf", ContentType: "application/pdf"}, "source-hash", "Model release", "Studio", "", time.Now().UTC().Add(24*time.Hour))
+	env, err := createEnvelope(db, "project-a", StorageFile{ID: 45, Name: "release.pdf", ContentType: "application/pdf"}, "source-hash", "Model release", "Studio", "", time.Now().UTC().Add(24*time.Hour), CertificateOptions{SeparateCertificate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestParallelSigningGroup(t *testing.T) {
 
 func TestSigningOrderGroupsMustBeContiguous(t *testing.T) {
 	db := testDB(t)
-	env, err := createEnvelope(db, "project-a", StorageFile{ID: 46, Name: "x.pdf", ContentType: "application/pdf"}, "h", "X", "", "", time.Now().UTC().Add(24*time.Hour))
+	env, err := createEnvelope(db, "project-a", StorageFile{ID: 46, Name: "x.pdf", ContentType: "application/pdf"}, "h", "X", "", "", time.Now().UTC().Add(24*time.Hour), CertificateOptions{SeparateCertificate: true})
 	if err != nil {
 		t.Fatal(err)
 	}

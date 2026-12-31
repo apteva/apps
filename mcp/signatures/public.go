@@ -55,12 +55,12 @@ func (a *App) handleSigning(w http.ResponseWriter, r *http.Request) {
 		renderSigningPage(w, token, session)
 	case r.Method == http.MethodGet && action == "document":
 		a.serveSigningDocument(w, session)
-	case r.Method == http.MethodPost && action == "complete":
+	case r.Method == http.MethodPost && (action == "complete" || action == "preview"):
 		if !allowSignerPost(r) {
 			http.Error(w, "cross-site request rejected", http.StatusForbidden)
 			return
 		}
-		a.completeSigningHTTP(w, r, token)
+		a.completeSigningHTTP(w, r, token, session, action == "preview")
 	case r.Method == http.MethodPost && action == "decline":
 		if !allowSignerPost(r) {
 			http.Error(w, "cross-site request rejected", http.StatusForbidden)
@@ -89,7 +89,7 @@ func (a *App) serveSigningDocument(w http.ResponseWriter, session *SigningSessio
 	_, _ = w.Write(body)
 }
 
-func (a *App) completeSigningHTTP(w http.ResponseWriter, r *http.Request, token string) {
+func (a *App) completeSigningHTTP(w http.ResponseWriter, r *http.Request, token string, session *SigningSession, preview bool) {
 	// The signing page posts a plain urlencoded form; multipart is
 	// accepted too for future drawn-signature uploads. ParseMultipartForm
 	// alone rejected urlencoded bodies, so no browser submit ever worked.
@@ -107,7 +107,7 @@ func (a *App) completeSigningHTTP(w http.ResponseWriter, r *http.Request, token 
 		renderSigningMessage(w, http.StatusBadRequest, "The submitted form could not be read or is too large.")
 		return
 	}
-	if r.FormValue("consent") != "on" {
+	if !preview && r.FormValue("consent") != "on" {
 		renderSigningMessage(w, http.StatusBadRequest, "You must consent before completing this document.")
 		return
 	}
@@ -119,6 +119,21 @@ func (a *App) completeSigningHTTP(w http.ResponseWriter, r *http.Request, token 
 		id, _ := strconv.ParseInt(strings.TrimPrefix(key, "field_"), 10, 64)
 		if id != 0 {
 			values[id] = list[0]
+		}
+	}
+	if preview || r.FormValue("review_id") != "" {
+		fields, id, err := reviewValues(session, r.FormValue("legal_name"), values)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if preview {
+			previewSigning(w, session, fields, id)
+			return
+		}
+		if id != r.FormValue("review_id") {
+			renderSigningMessage(w, http.StatusConflict, "The document changed. Return to the signing page and review it again.")
+			return
 		}
 	}
 	env, recipient, next, finalize, err := completeRecipient(globalCtx.AppDB(), token, r.FormValue("legal_name"), values)
@@ -223,7 +238,7 @@ var appVersion = func() string {
 func renderSigningPage(w http.ResponseWriter, token string, session *SigningSession) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self' blob:; connect-src 'self'; img-src 'self' data: blob:; frame-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self' blob:; connect-src 'self'; img-src 'self' data: blob:; font-src 'self' blob: data:; frame-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
 	q := pageQuery(session)
 	payload := signingPayload{
 		DocURL:    "./" + token + "/document" + q,
@@ -271,12 +286,13 @@ func renderSigningPage(w http.ResponseWriter, token string, session *SigningSess
 		actionLabel = "Sign document"
 	}
 	fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>
-<style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f5f6f8;color:#172033}header{padding:18px 24px;background:#fff;border-bottom:1px solid #dde1e7}header h1{font-size:18px;margin:0 0 4px}header p{margin:0;color:#667085;font-size:13px}.layout{display:grid;grid-template-columns:minmax(0,1fr)360px;gap:16px;padding:16px;height:calc(100vh - 86px);box-sizing:border-box}iframe{width:100%%;height:100%%;border:1px solid #d0d5dd;border-radius:10px;background:#fff}.docwrap{overflow:auto;border:1px solid #d0d5dd;border-radius:10px;background:#e9edf2;padding:14px}.docwrap noscript iframe{height:75vh}.pdfpage{position:relative;margin:0 auto 14px;box-shadow:0 2px 10px #10182821;background:#fff}.pdfpage canvas{display:block;width:100%%;height:100%%}.fieldbox{position:absolute;border:2px solid #2457d6;background:#2457d61a;border-radius:4px;cursor:pointer;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:12px;color:#1d4ed8;font-weight:600;transition:box-shadow .15s}.fieldbox.done{border-color:#12805c;background:#12805c14;color:#0f6e4f}.fieldbox.focus{box-shadow:0 0 0 3px #2457d64d}.fieldbox img{max-width:100%%;max-height:100%%}.fieldbox .sigtext{font-family:"Snell Roundhand","Segoe Script",cursive;font-size:16px}.panel{background:#fff;border:1px solid #d0d5dd;border-radius:10px;padding:18px;overflow:auto}.panel h2{font-size:15px;margin:0 0 14px}label{display:block;font-size:12px;color:#475467;margin:0 0 12px;text-transform:capitalize}input[type=text]{box-sizing:border-box;width:100%%;margin-top:5px;padding:10px;border:1px solid #c8ced8;border-radius:7px;font-size:14px}.check{display:flex;align-items:flex-start;gap:8px;text-transform:none;line-height:1.4}.check input{margin-top:2px}.actions{display:grid;gap:8px;margin-top:16px}button{border:0;border-radius:7px;padding:11px;font-weight:600;cursor:pointer}.primary{background:#2457d6;color:#fff}.decline{background:#fff;color:#b42318;border:1px solid #f0b4ad}.message{padding:10px;background:#f8fafc;border-radius:7px;font-size:13px;color:#475467;margin-bottom:14px}.sigtabs{display:flex;gap:6px;margin:5px 0 6px}.sigtabs button{padding:5px 12px;font-size:12px;font-weight:600;border:1px solid #c8ced8;background:#fff;color:#475467;border-radius:6px}.sigtabs button.on{background:#2457d6;color:#fff;border-color:#2457d6}.sigpad{width:100%%;border:1px dashed #94a3b8;border-radius:7px;background:#fff;touch-action:none;display:block}.sigpadrow{display:flex;justify-content:space-between;align-items:center;margin-top:4px}.sigpadrow button{padding:4px 10px;font-size:11px;border:1px solid #c8ced8;background:#fff;color:#475467;border-radius:6px}.hint{font-size:11px;color:#94a3b8;margin-top:3px;text-transform:none}@media(max-width:850px){.layout{grid-template-columns:1fr;height:auto}.docwrap{max-height:65vh}}</style></head><body>
-<header><h1>%s</h1><p>From %s · For %s · Expires %s</p></header><main class="layout"><div class="docwrap" id="doc"><noscript><iframe src="./%s/document%s" title="Document"></iframe></noscript></div><section class="panel">%s<h2>Your fields</h2><form method="post" action="./%s/complete%s" id="signform">%s%s<label class="check"><input type="checkbox" name="consent" required> I consent to use an electronic signature and confirm that the information I submit is accurate.</label><div class="actions"><button class="primary" type="submit">%s</button></div></form><form method="post" action="./%s/decline%s"><label>Reason (optional)<input type="text" name="reason" maxlength="1000"></label><button class="decline" type="submit">Decline</button></form></section></main>
+<style>@font-face{font-family:Signature;src:url("./assets/script.ttf%s") format("truetype")}dialog{width:min(94vw,900px);max-height:92vh;padding:0;border:none;border-radius:12px;color:#172033}dialog::backdrop{background:#101828aa}.reviewbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px}.reviewpage{overflow:auto;max-height:64vh;background:#e9edf2;padding:10px}.reviewpage canvas{display:block;width:100%%;margin:auto;background:white}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f5f6f8;color:#172033}header{padding:18px 24px;background:#fff;border-bottom:1px solid #dde1e7}header h1{font-size:18px;margin:0 0 4px}header p{margin:0;color:#667085;font-size:13px}.layout{display:grid;grid-template-columns:minmax(0,1fr)360px;gap:16px;padding:16px;height:calc(100vh - 86px);box-sizing:border-box}iframe{width:100%%;height:100%%;border:1px solid #d0d5dd;border-radius:10px;background:#fff}.docwrap{overflow:auto;border:1px solid #d0d5dd;border-radius:10px;background:#e9edf2;padding:14px}.docwrap noscript iframe{height:75vh}.pdfpage{position:relative;margin:0 auto 14px;box-shadow:0 2px 10px #10182821;background:#fff}.pdfpage canvas{display:block;width:100%%;height:100%%}.fieldbox{box-sizing:border-box;position:absolute;border:2px solid #2457d6;background:#2457d61a;border-radius:4px;cursor:pointer;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:12px;color:#1d4ed8;font-weight:600;transition:box-shadow .15s}.fieldbox.done{border-color:#12805c;background:#12805c14;color:#0f6e4f}.fieldbox.focus{box-shadow:0 0 0 3px #2457d64d}.fieldbox img{width:100%%;height:100%%;object-fit:contain}.fieldbox .sigtext{font-family:Signature,sans-serif;font-weight:400;white-space:pre;font-size:24px;color:#172033}.panel{background:#fff;border:1px solid #d0d5dd;border-radius:10px;padding:18px;overflow:auto}.panel h2{font-size:15px;margin:0 0 14px}label{display:block;font-size:12px;color:#475467;margin:0 0 12px;text-transform:capitalize}input[type=text]{box-sizing:border-box;width:100%%;margin-top:5px;padding:10px;border:1px solid #c8ced8;border-radius:7px;font-size:14px}.check{display:flex;align-items:flex-start;gap:8px;text-transform:none;line-height:1.4}.check input{margin-top:2px}.actions{display:grid;gap:8px;margin-top:16px}button{border:0;border-radius:7px;padding:11px;font-weight:600;cursor:pointer}.primary{background:#2457d6;color:#fff}.decline{background:#fff;color:#b42318;border:1px solid #f0b4ad}.message{padding:10px;background:#f8fafc;border-radius:7px;font-size:13px;color:#475467;margin-bottom:14px}.sigtabs{display:flex;gap:6px;margin:5px 0 6px}.sigtabs button{padding:5px 12px;font-size:12px;font-weight:600;border:1px solid #c8ced8;background:#fff;color:#475467;border-radius:6px}.sigtabs button.on{background:#2457d6;color:#fff;border-color:#2457d6}.sigpad{width:100%%;border:1px dashed #94a3b8;border-radius:7px;background:#fff;touch-action:none;display:block}.sigpadrow{display:flex;justify-content:space-between;align-items:center;margin-top:4px}.sigpadrow button{padding:4px 10px;font-size:11px;border:1px solid #c8ced8;background:#fff;color:#475467;border-radius:6px}.hint{font-size:11px;color:#94a3b8;margin-top:3px;text-transform:none}@media(max-width:850px){.layout{grid-template-columns:1fr;height:auto}.docwrap{max-height:65vh}}</style></head><body>
+<header><h1>%s</h1><p>From %s · For %s · Expires %s</p></header><main class="layout"><div class="docwrap" id="doc"><noscript><iframe src="./%s/document%s" title="Document"></iframe></noscript></div><section class="panel">%s<h2>Your fields</h2><form method="post" action="./%s/complete%s" id="signform">%s%s<label class="check"><input type="checkbox" name="consent" required> I consent to use an electronic signature and confirm that the information I submit is accurate.</label><div class="actions"><button class="primary" type="submit" id="review" formaction="./%s/preview%s" formtarget="_blank" formnovalidate>Review final PDF</button><noscript><button type="submit">%s</button></noscript><span role="alert" id="review-error"></span></div></form><form method="post" action="./%s/decline%s"><label>Reason (optional)<input type="text" name="reason" maxlength="1000"></label><button class="decline" type="submit">Decline</button></form></section></main>
+<dialog id="review-dialog" aria-label="Review final PDF"><div class="reviewbar"><strong>Review final PDF</strong> Later signatures and final seal details are pending.</div><div class="reviewpage"><canvas></canvas></div><div class="reviewbar"><button id="prev">Previous</button><span id="page-number"></span><button id="next">Next</button><button id="edit">Back to fields</button><button id="confirm" class="primary">%s</button></div></dialog>
 <script type="application/json" id="signing-data">%s</script>
 <script type="module" src="./assets/sign.js%s"></script></body></html>`,
-		html.EscapeString(session.Envelope.Title), html.EscapeString(session.Envelope.Title), html.EscapeString(session.Envelope.SenderName), html.EscapeString(session.Recipient.Name), html.EscapeString(session.Envelope.ExpiresAt), token, q,
-		optionalMessage(session.Envelope.Message), token, q, legalName, fields.String(), actionLabel, token, q, payloadJSON, assetQuery(q))
+		html.EscapeString(session.Envelope.Title), assetQuery(q), html.EscapeString(session.Envelope.Title), html.EscapeString(session.Envelope.SenderName), html.EscapeString(session.Recipient.Name), html.EscapeString(session.Envelope.ExpiresAt), token, q,
+		optionalMessage(session.Envelope.Message), token, q, legalName, fields.String(), token, q, actionLabel, token, q, actionLabel, payloadJSON, assetQuery(q))
 }
 
 // assetQuery appends the version cache-buster to the page query for

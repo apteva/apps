@@ -61,7 +61,7 @@ func newDocsTestEnvelope(t *testing.T, stub *docsStub) (*sdk.AppCtx, *Envelope) 
 	t.Helper()
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-a"), testkit.WithPlatform(stub))
 	body := stub.files[11]
-	env, err := createEnvelope(ctx.AppDB(), "project-a", StorageFile{ID: 11, Name: "agreement.pdf"}, bytesHash(body), "Agreement", "Operator", "", time.Now().Add(24*time.Hour))
+	env, err := createEnvelope(ctx.AppDB(), "project-a", StorageFile{ID: 11, Name: "agreement.pdf"}, bytesHash(body), "Agreement", "Operator", "", time.Now().Add(24*time.Hour), CertificateOptions{SeparateCertificate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
