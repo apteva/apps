@@ -14,6 +14,10 @@ package main
 // Skipped by default; the build tag keeps tier-1 fast.
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -79,9 +83,19 @@ func TestSidecar_TemplatesCRUD(t *testing.T) {
 // real storage sidecar; on success docs_render returns the storage
 // file id + absolute URL we can poke around with.
 func TestSidecar_RenderRoundtrip(t *testing.T) {
+	// Storage checks its integration bindings at mount. Use its disk backend.
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/apps/callback/whoami" {
+			_, _ = w.Write([]byte(`{"app_name":"storage","install_id":1,"bindings":{}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(gateway.Close)
 	sc := tk.SpawnSidecar(t, ".",
 		tk.WithProjectID("test-proj"),
-		tk.WithDependency("storage", "../storage"),
+		tk.WithDependency("storage", "../storage", tk.DependencyEnv("APTEVA_GATEWAY_URL", gateway.URL)),
 	)
 
 	created := sc.MCP("docs_create_template", map[string]any{
@@ -105,9 +119,10 @@ func TestSidecar_RenderRoundtrip(t *testing.T) {
 	if !ok || fileID == nil {
 		t.Fatalf("docs_render missing file_id: %+v", rendered)
 	}
-	url, _ := rendered["url"].(string)
-	if !strings.HasSuffix(url, ".pdf") {
-		t.Errorf("URL doesn't end .pdf: %q", url)
+	rawURL, _ := rendered["url"].(string)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !strings.HasSuffix(parsed.Path, ".pdf") {
+		t.Errorf("expected a PDF URL path, got %q", rawURL)
 	}
 	renderID, _ := rendered["render_id"].(float64)
 	if renderID == 0 {
@@ -129,6 +144,16 @@ func TestSidecar_RenderRoundtrip(t *testing.T) {
 	if renderRow["template_revision"] == nil || renderRow["source_hash"] == "" {
 		t.Errorf("render audit is missing the immutable template revision: %+v", renderRow)
 	}
+	doc := sc.MCP("docs_get_document", map[string]any{"render_id": renderID})
+	metadata := doc["document"].(map[string]any)
+	reindexed := sc.MCP("docs_reindex_document", map[string]any{"document_id": metadata["id"]})
+	if reindexed["document"].(map[string]any)["text_status"] != "ok" || !reflect.DeepEqual(doc["pages"], reindexed["pages"]) {
+		t.Fatal("reindex did not preserve readable pages")
+	}
+	if !reflect.DeepEqual(audit, sc.MCP("docs_get_render", map[string]any{"render_id": renderID})) {
+		t.Fatal("reindex changed render audit")
+	}
+
 }
 
 // Preview returns base64 PDF bytes without persisting — for the

@@ -1,4 +1,4 @@
-// Docs v0.4 - generated client documents stored in storage.
+// Docs - generated client documents stored in storage.
 //
 // Templates live in this app's DB; agents call docs_render(template,
 // data) to produce a PDF that lands in storage as a real file. All
@@ -51,7 +51,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("docs requires a db block")
 	}
 	if strings.TrimSpace(ctx.CurrentProject()) == "" {
-		return errors.New("docs v0.4 requires a project-scoped install; reinstall global Docs installs per project")
+		return errors.New("docs requires a project-scoped install; reinstall global Docs installs per project")
 	}
 	globalCtx = ctx
 	version := a.Manifest().Version
@@ -66,6 +66,7 @@ func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
+		{Name: "retry-failed-documents", Schedule: "@every 1m", Run: retryFailedDocuments},
 		// Optional retention sweep: prune renders older than the
 		// install's prune_renders_older_than_days. The bytes in
 		// storage stay; only the audit row + data_snapshot expire.
@@ -210,6 +211,12 @@ func (a *App) MCPTools() []sdk.Tool {
 				"title":   map[string]any{"type": "string"},
 			}, []string{"file_id"}),
 			HandlerCtx: a.toolImportPDFCtx,
+		},
+		{
+			Name:        "docs_reindex_document",
+			Description: "Retry text extraction from the original Storage PDF without uploading or changing it. Requires docs.read and docs.write.",
+			InputSchema: schemaObject(map[string]any{"document_id": map[string]any{"type": "integer"}}, []string{"document_id"}),
+			HandlerCtx:  a.toolReindexDocumentCtx,
 		},
 		{
 			Name:        "docs_list_documents",

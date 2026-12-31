@@ -3,11 +3,12 @@ module github.com/apteva/apps/mcp/docs
 go 1.26.1
 
 require (
-	github.com/apteva/app-sdk v0.43.0
+	github.com/apteva/app-sdk v0.135.0
 	github.com/chromedp/cdproto v0.0.0-20260321001828-e3e3800016bc
 	github.com/chromedp/chromedp v0.15.1
-	github.com/digitorus/pdf v0.1.2
+	github.com/digitorus/pdf v0.3.0
 	github.com/johnfercher/maroto/v2 v2.4.0
+	github.com/pdfcpu/pdfcpu v0.11.1
 	github.com/yuin/goldmark v1.7.8
 	golang.org/x/net v0.51.0
 	modernc.org/sqlite v1.50.0
@@ -31,7 +32,6 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-runewidth v0.0.21 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
-	github.com/pdfcpu/pdfcpu v0.11.1 // indirect
 	github.com/phpdave11/gofpdf v1.4.3 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect

@@ -31,8 +31,24 @@ const maxExtractPages = 300
 //
 // Scanned PDFs (images only) return empty pages rather than an error.
 func extractPDFText(body []byte) (pages []string, err error) {
+	pages, _, err = readPDFText(body)
+	return
+}
+
+func readPDFText(body []byte) ([]string, int, error) {
+	pages, count, err := nativePDFText(body)
+	if count > maxExtractPages || !bytes.HasPrefix(body, []byte("%PDF-")) || (err == nil && strings.TrimSpace(strings.Join(pages, "")) != "") {
+		return pages, count, err
+	}
+	if backup, e := popplerText(body, count); e == nil && strings.TrimSpace(strings.Join(backup, "")) != "" {
+		return backup, len(backup), nil
+	}
+	return pages, count, err
+}
+
+func nativePDFText(body []byte) (pages []string, count int, err error) {
 	if len(body) < 5 || !bytes.HasPrefix(body, []byte("%PDF-")) {
-		return nil, errors.New("not a PDF")
+		return nil, 0, errors.New("not a PDF")
 	}
 	defer func() {
 		// The reader panics on some malformed streams instead of
@@ -44,11 +60,20 @@ func extractPDFText(body []byte) (pages []string, err error) {
 	}()
 	reader, err := pdf.NewReader(bytes.NewReader(body), int64(len(body)))
 	if err != nil {
-		return nil, fmt.Errorf("open PDF: %w", err)
+		return nil, 0, fmt.Errorf("open PDF: %w", err)
 	}
-	count := reader.NumPage()
+	count = reader.NumPage()
+	if count <= 0 {
+		return nil, 0, errors.New("missing PDF page count")
+	}
 	if count > maxExtractPages {
-		return nil, fmt.Errorf("PDF has %d pages; text extraction supports up to %d", count, maxExtractPages)
+		return nil, count, fmt.Errorf("PDF has %d pages; text extraction supports up to %d", count, maxExtractPages)
+	}
+	if prepared := prepareASCII85(body); prepared != nil {
+		reader, err = pdf.NewReader(bytes.NewReader(prepared), int64(len(prepared)))
+		if err != nil {
+			return nil, count, err
+		}
 	}
 	pages = make([]string, 0, count)
 	for i := 1; i <= count; i++ {
@@ -59,7 +84,7 @@ func extractPDFText(body []byte) (pages []string, err error) {
 		}
 		pages = append(pages, assembleGlyphs(pageGlyphs(page)))
 	}
-	return pages, nil
+	return pages, count, nil
 }
 
 // ─── content stream interpretation ───────────────────────────────────
