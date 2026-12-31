@@ -113,6 +113,7 @@ provides:
     - name: gigs_agreement_save
       description: Append a versioned compensation agreement; preserve unknown amounts.
     - name: gigs_compensation_approve
+      human_approval: true
       description: Approve compensation explicitly; optionally create an unapproved supplier bill.
     - name: gigs_financials_sync
       description: Retry or refresh optional Bills synchronization.
@@ -216,6 +217,7 @@ provides:
     - name: gigs_accept_result
       description: Accept a selected submission. Bumps that worker's accepted_count and logs to the contact's CRM timeline.
     - name: gigs_reject_result
+      human_approval: true
       description: Reject a selected submission with a reason. Re-opens the gig or keeps the same worker for a redo.
     # ─── Commercial catalog and marketplace ──────────────────────────
     - name: pay_grades_create

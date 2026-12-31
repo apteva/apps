@@ -89,17 +89,20 @@ provides:
     - name: bills_update
       description: Partial-patch a bill while it's still in 'received' state. Errors on approved+ bills.
     - name: bills_approve
+      human_approval: true
       description: |
         Transition received → approved. Records the approver in the audit log.
         Required before scheduling payment. v0.1.0 is single-step approval;
         v0.2 adds multi-step workflows.
     - name: bills_reject
+      human_approval: true
       description: |
         Transition received|approved → disputed. Records the rejection reason.
         Use when the bill is wrong (overcharge, duplicate, work not done) and
         you need the vendor to issue a corrected invoice. Differs from void
         (which is for "we entered this by mistake").
     - name: bills_schedule_payment
+      human_approval: true
       description: |
         Transition approved → scheduled. Sets scheduled_for + payment_method
         hint. Doesn't move money (v0.2's bank integrations will). The agent
