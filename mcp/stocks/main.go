@@ -9,8 +9,7 @@
 //
 // All data comes from Yahoo's public /chart endpoint (see yahoo.go); the
 // local DB is a thin TTL cache plus a seeded ticker universe (store.go,
-// migrations/). Stock data is universal, so nothing here is
-// project-scoped.
+// migrations/). Stock data is shared. Watchlists are project-scoped.
 
 package main
 
@@ -32,7 +31,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: stocks
 display_name: Stocks
-version: 0.7.4
+version: 1.0.0
 description: Explore + screen the S&P 1500 backed by Yahoo Finance — filter by yield/payout/P-E/dividend-growth, quote, price chart, dividend history. Read-only.
 author: Apteva
 icon: /ui/icon.svg
@@ -56,7 +55,7 @@ provides:
     - name: get
       description: "One stock's quote and fundamentals. Args: symbol, refresh?."
     - name: chart
-      description: "OHLCV price history. Args: symbol, range? (1mo|6mo|1y|5y|max), interval? (1d|1wk|1mo), refresh?."
+      description: "OHLCV price history. Args: symbol, range? (1d|5d|1mo|3mo|6mo|ytd|1y|5y|10y|max), interval? (5m|30m|1d|1wk|1mo), refresh?."
     - name: dividends
       description: "Dividend history + summary. Args: symbol, refresh?."
     - name: sync_status
@@ -213,7 +212,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"max_growth": map[string]any{"type": "number", "description": "Max 5yr dividend CAGR %"},
 				"min_mcap":   map[string]any{"type": "number", "description": "Min market cap (billions)"},
 				"max_mcap":   map[string]any{"type": "number", "description": "Max market cap (billions)"},
-				"sort":       map[string]any{"type": "string", "enum": []string{"name", "price", "change", "yield", "pe", "payout", "growth"}, "description": "Sort key (default name)"},
+				"sort":       map[string]any{"type": "string", "enum": sortOptions(), "description": "Sort key (default name)"},
 				"limit":      map[string]any{"type": "integer", "description": "Page size (default 100, maximum 200)"},
 				"offset":     map[string]any{"type": "integer", "description": "Zero-based page offset"},
 			}, nil),
@@ -233,8 +232,8 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "OHLCV price history for a stock.",
 			InputSchema: schemaObject(map[string]any{
 				"symbol":   map[string]any{"type": "string", "description": "Ticker, e.g. AAPL"},
-				"range":    map[string]any{"type": "string", "enum": []string{"1mo", "6mo", "1y", "5y", "max"}, "description": "History range (default 1y)"},
-				"interval": map[string]any{"type": "string", "enum": []string{"1d", "1wk", "1mo"}, "description": "Bar interval (default 1d)"},
+				"range":    map[string]any{"type": "string", "enum": []string{"1d", "5d", "1mo", "3mo", "6mo", "ytd", "1y", "5y", "10y", "max"}, "description": "History range (default 1y)"},
+				"interval": map[string]any{"type": "string", "enum": []string{"5m", "30m", "1d", "1wk", "1mo"}, "description": "Bar interval (default 5m for 1d, 30m for 5d, otherwise 1d)"},
 				"refresh":  map[string]any{"type": "boolean", "description": "Bypass the response cache"},
 			}, []string{"symbol"}),
 			Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) { return a.toolChart(args) },
@@ -293,7 +292,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Resolve a watchlist to its current member stocks (rules ∪ pins − excludes) with full snapshot data. Args: id, sort?.",
 			InputSchema: schemaObject(map[string]any{
 				"id":     map[string]any{"type": "integer"},
-				"sort":   map[string]any{"type": "string", "enum": []string{"name", "price", "change", "yield", "pe", "payout", "growth"}},
+				"sort":   map[string]any{"type": "string", "enum": sortOptions()},
 				"limit":  map[string]any{"type": "integer", "description": "Page size (default 100, maximum 200)"},
 				"offset": map[string]any{"type": "integer", "description": "Zero-based page offset"},
 			}, []string{"id"}),
@@ -375,7 +374,10 @@ func (a *App) handleWatchlistMember(w http.ResponseWriter, r *http.Request) {
 func readJSONBody(r *http.Request) map[string]any {
 	args := map[string]any{}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&args)
+		if err := json.NewDecoder(r.Body).Decode(&args); err != nil || args == nil {
+			return map[string]any{}
+		}
+		delete(args, "_project_id")
 	}
 	return args
 }

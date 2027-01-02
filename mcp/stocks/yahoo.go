@@ -226,6 +226,7 @@ type quoteMeta struct {
 
 // chartResult is one fully-parsed /chart response.
 type chartResult struct {
+	Partial   bool
 	Meta      quoteMeta
 	Bars      []Bar
 	Dividends []Dividend
@@ -241,7 +242,14 @@ func (y *yahooClient) fetchChart(symbol, rng, interval string, withDivs, bg bool
 
 func (y *yahooClient) fetchChartContext(ctx context.Context, symbol, rng, interval string, withDivs, bg bool) (*chartResult, error) {
 	q := url.Values{}
-	q.Set("range", rng)
+	// Yahoo range=max can silently omit decades of dividend events.
+	// Explicit bounds include pre-1970 listings and the latest session.
+	if rng == "max" {
+		q.Set("period1", "-2208988800") // 1900-01-01 UTC
+		q.Set("period2", fmt.Sprint(time.Now().Unix()))
+	} else {
+		q.Set("range", rng)
+	}
 	q.Set("interval", interval)
 	if withDivs {
 		q.Set("events", "div")
@@ -653,7 +661,7 @@ func (y *yahooClient) fetchSummaryContext(ctx context.Context, symbol, crumb str
 						Raw float64 `json:"raw"`
 					} `json:"trailingPE"`
 					PayoutRatio struct {
-						Raw float64 `json:"raw"`
+						Raw *float64 `json:"raw"`
 					} `json:"payoutRatio"`
 					MarketCap struct {
 						Raw float64 `json:"raw"`
@@ -674,8 +682,8 @@ func (y *yahooClient) fetchSummaryContext(ctx context.Context, symbol, crumb str
 		pe = &v
 	}
 	// payoutRatio is a fraction (0.45 = 45%); store as a percentage.
-	if sd.PayoutRatio.Raw > 0 {
-		v := sd.PayoutRatio.Raw * 100
+	if sd.PayoutRatio.Raw != nil && *sd.PayoutRatio.Raw >= 0 {
+		v := *sd.PayoutRatio.Raw * 100
 		payoutPct = &v
 	}
 	// marketCap is raw currency; store in billions for a single screener unit.

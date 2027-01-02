@@ -1,10 +1,7 @@
 package main
 
-// Tool implementations shared by the MCP handlers and the HTTP/REST
-// mirror the panel uses. Every tool is a read: it serves from the TTL
-// cache when fresh and otherwise fetches one /chart call from Yahoo,
-// persisting the dividend history and refreshing the universe snapshot
-// as a side effect.
+// The REST panel and MCP tools share the same quote cache, stored
+// dividends and project-scoped watchlists.
 
 import (
 	"context"
@@ -19,17 +16,13 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-// Warming worker pacing. Each symbol costs ~2 Yahoo calls (chart +
-// fundamentals); a 100-symbol batch every ~10m keeps total traffic
-// (~1200/hr) under Yahoo's unofficial ~2k/hr ceiling while cycling the
-// full S&P 1500 in a couple of hours. warmGuard stops a global install's
-// per-project worker dispatches from stacking batches.
+// Budget three requests per cold symbol and two on subsequent ticks.
 const (
-	warmBatchSize   = 80               // ~160 Yahoo calls/batch — drains within the 10m tick at the rate limit
+	warmBatchSize   = 60               // up to 180 Yahoo calls/batch — drains within the 10m tick at the rate limit
 	warmGuard       = 9 * time.Minute  // keep consecutive batches from overlapping
 	hotTTL          = 15 * time.Minute // recently-viewed symbols are re-warmed this often
 	hotWindow       = 24 * time.Hour   // "recently viewed" = opened within this window
-	minColdTTL      = 4 * time.Hour    // 1509 symbols need just over 3h at the configured Yahoo budget
+	minColdTTL      = 5 * time.Hour    // allow for initial history loads at the configured Yahoo budget
 	cacheRetention  = 30 * 24 * time.Hour
 	cacheMaxRows    = 20000
 	defaultListSize = 100
@@ -125,7 +118,7 @@ func (a *App) toolList(args map[string]any) (any, error) {
 	// Preserve the old search affordance in the paginated list endpoint: a
 	// ticker-shaped query that is not in the seed gets one Yahoo validation
 	// attempt, then participates in the same filters and pagination.
-	if total == 0 && looksLikeTicker(f.Query) {
+	if total == 0 && looksLikeTicker(f.Query) && !a.st.known(f.Query) {
 		if _, refreshErr := a.refresh(f.Query, false, false); refreshErr == nil {
 			total, err = a.st.countUniverse(f)
 			if err != nil {
@@ -165,11 +158,11 @@ func (a *App) toolGet(args map[string]any) (any, error) {
 		return cached, nil
 	}
 
-	res, err := a.refresh(sym, false, false)
+	res, err := a.refresh(sym, force, false)
 	if err != nil {
 		return nil, err
 	}
-	divs, _ := a.st.loadDividends(sym)
+	divs := res.Dividends
 	yld := trailingYield(res.Dividends, res.Meta.Price)
 	growth := dividendCAGR5(res.Dividends)
 	prevClose, changePct := dayChange(res)
@@ -184,6 +177,7 @@ func (a *App) toolGet(args map[string]any) (any, error) {
 
 	out := map[string]any{
 		"symbol":                 sym,
+		"refreshed_at":           time.Now().Unix(),
 		"name":                   res.Meta.Name,
 		"exchange":               res.Meta.Exchange,
 		"currency":               orStr(res.Meta.Currency, "USD"),
@@ -205,7 +199,19 @@ func (a *App) toolGet(args map[string]any) (any, error) {
 		"dividend_frequency":     dividendFrequency(res.Dividends),
 		"last_dividend":          lastDividend(divs),
 	}
-	_ = a.st.cacheSet("get:"+sym, out)
+	if prevClose <= 0 {
+		out["previous_close"] = nil
+		out["change"] = nil
+		out["change_pct"] = nil
+	}
+	if res.Partial {
+		out["partial"] = true
+		for _, key := range []string{"dividend_yield_pct", "dividend_growth_5y_pct", "dividend_frequency", "last_dividend"} {
+			out[key] = nil
+		}
+	} else {
+		_ = a.st.cacheSet("get:"+sym, out)
+	}
 	return out, nil
 }
 
@@ -218,6 +224,13 @@ func (a *App) toolChart(args map[string]any) (any, error) {
 	}
 	rng := normalizeRange(strArg(args, "range"))
 	interval := normalizeInterval(strArg(args, "interval"))
+	if strArg(args, "interval") == "" {
+		if rng == "1d" {
+			interval = "5m"
+		} else if rng == "5d" {
+			interval = "30m"
+		}
+	}
 	key := "chart:" + sym + ":" + rng + ":" + interval
 	force := boolArg(args, "refresh")
 	if cached, ok := a.st.cacheGet(key, a.ttl); ok && !force {
@@ -249,32 +262,31 @@ func (a *App) toolDividends(args map[string]any) (any, error) {
 	_ = a.st.touch(sym)
 
 	force := boolArg(args, "refresh")
+	partial := false
 	if _, fresh := a.st.cacheGet("div:"+sym, a.ttl); !fresh || force {
-		// Recent payments + an accurate price snapshot come from the 1y/1d
-		// path; the deep history comes from range=max. Run both so the
-		// summary is correct even when dividends is called in isolation
-		// (no preceding list/get warm). Tolerate a failure if we already
-		// have history on file.
-		_, _ = a.refresh(sym, false, false)
-		if _, err := a.refresh(sym, true, false); err != nil {
-			if existing, _ := a.st.loadDividends(sym); len(existing) == 0 {
-				return nil, err
-			}
+		res, err := a.refresh(sym, force, false)
+		if err != nil {
+			return nil, err
 		}
-		_ = a.st.cacheSet("div:"+sym, map[string]any{"ok": true})
+		partial = res.Partial
 	}
-
 	history, err := a.st.loadDividends(sym)
 	if err != nil {
 		return nil, err
 	}
+	if partial && len(history) == 0 {
+		return nil, errors.New("dividend history unavailable")
+	}
 	var price float64
-	for _, r := range a.snapshotPrice(sym) {
-		price = r
+	_ = a.st.db.QueryRow("SELECT last_price FROM instrument WHERE symbol=?", sym).Scan(&price)
+	summary := dividendSummary(history, price)
+	if partial {
+		summary = map[string]any{}
 	}
 	return map[string]any{
 		"symbol":  sym,
-		"summary": dividendSummary(history, price),
+		"summary": summary,
+		"partial": partial,
 		"history": history,
 	}, nil
 }
@@ -382,52 +394,43 @@ func resolveProject(ctx *sdk.AppCtx, args map[string]any) string {
 	return strArg(args, "project_id")
 }
 
-// resolveWatchlist computes a list's members: (rule matches ∪ includes) −
-// excludes. Include-pinned rows are flagged so the UI can tell pins from
-// rule matches.
-func (a *App) resolveWatchlist(w *watchlistRow, sort string) ([]instrumentRow, error) {
-	rules := parseRules(w.Rules)
-	set := map[string]struct{}{}
-	if rules.hasConstraints() {
-		f := rules.toFilter()
-		rows, err := a.st.listUniverse(f)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			set[r.Symbol] = struct{}{}
-		}
+// Use identical membership predicates for badge counts and pages.
+// The caller resolves the watchlist within its project before querying pins.
+func membership(w *watchlistRow) (string, []any) {
+	where, args := listWhere(parseRules(w.Rules).toFilter())
+	match := "0"
+	if len(where) > 0 {
+		match = strings.Join(where, " AND ")
+	}
+	clause := " FROM instrument WHERE ((" + match + ") OR symbol IN (SELECT symbol FROM watchlist_pin WHERE watchlist_id=? AND mode='include')) AND symbol NOT IN (SELECT symbol FROM watchlist_pin WHERE watchlist_id=? AND mode='exclude')"
+	return clause, append(args, w.ID, w.ID)
+}
+
+func (a *App) watchCount(w *watchlistRow) (int, error) {
+	clause, args := membership(w)
+	var count int
+	err := a.st.db.QueryRow("SELECT COUNT(*)"+clause, args...).Scan(&count)
+	return count, err
+}
+
+func (a *App) watchPage(w *watchlistRow, sort string, limit, offset int) ([]instrumentRow, []string, error) {
+	clause, args := membership(w)
+	if sort == "" {
+		sort = parseRules(w.Rules).Sort
+	}
+	rows, err := a.st.scanInstruments("SELECT "+instrumentCols+clause+orderClause(sort)+" LIMIT ? OFFSET ?", append(args, limit, offset)...)
+	if err != nil {
+		return nil, nil, err
 	}
 	inc, exc, err := a.st.loadPins(w.ID)
-	if err != nil {
-		return nil, err
-	}
-	incSet := map[string]struct{}{}
+	pins := map[string]bool{}
 	for _, sym := range inc {
-		set[sym] = struct{}{}
-		incSet[sym] = struct{}{}
-	}
-	for _, sym := range exc {
-		delete(set, sym)
-	}
-	syms := make([]string, 0, len(set))
-	for sym := range set {
-		syms = append(syms, sym)
-	}
-	srt := sort
-	if srt == "" {
-		srt = rules.Sort
-	}
-	rows, err := a.st.instrumentsBySymbols(syms, srt)
-	if err != nil {
-		return nil, err
+		pins[sym] = true
 	}
 	for i := range rows {
-		if _, ok := incSet[rows[i].Symbol]; ok {
-			rows[i].Pinned = true
-		}
+		rows[i].Pinned = pins[rows[i].Symbol]
 	}
-	return rows, nil
+	return rows, exc, err
 }
 
 func (a *App) toolWatchlistsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -441,12 +444,16 @@ func (a *App) toolWatchlistsList(ctx *sdk.AppCtx, args map[string]any) (any, err
 	}
 	out := make([]map[string]any, 0, len(lists))
 	for _, w := range lists {
+		count, err := a.watchCount(&w)
+		if err != nil {
+			return nil, err
+		}
 		kind := "manual"
 		if parseRules(w.Rules).hasConstraints() {
 			kind = "dynamic"
 		}
 		out = append(out, map[string]any{
-			"id": w.ID, "name": w.Name, "kind": kind,
+			"id": w.ID, "name": w.Name, "kind": kind, "count": count,
 			"rules": json.RawMessage(orStr(w.Rules, "{}")),
 		})
 	}
@@ -468,6 +475,10 @@ func (a *App) toolWatchlistSave(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		b, err := json.Marshal(r)
 		if err != nil {
 			return nil, err
+		}
+		var parsed watchlistRules
+		if err = json.Unmarshal(b, &parsed); err != nil {
+			return nil, errors.New("invalid watchlist rules")
 		}
 		rules = string(b)
 		rulesProvided = true
@@ -576,11 +587,10 @@ func (a *App) toolWatchlistGet(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if w == nil {
 		return nil, errors.New("watchlist not found")
 	}
-	rows, err := a.resolveWatchlist(w, strArg(args, "sort"))
+	total, err := a.watchCount(w)
 	if err != nil {
 		return nil, err
 	}
-	total := len(rows)
 	limit := intArg(args, "limit", defaultListSize)
 	if limit <= 0 || limit > maxListSize {
 		limit = defaultListSize
@@ -592,12 +602,16 @@ func (a *App) toolWatchlistGet(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if offset > total {
 		offset = total
 	}
-	end := offset + limit
-	if end > total {
-		end = total
+	page, excluded, err := a.watchPage(w, strArg(args, "sort"), limit, offset)
+	if err != nil {
+		return nil, err
 	}
-	page := rows[offset:end]
-	return map[string]any{
+	end := offset + len(page)
+	sectors, err := a.st.sectors()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"excluded": excluded, "sectors": sectors,
 		"watchlist": map[string]any{"id": w.ID, "name": w.Name, "rules": json.RawMessage(orStr(w.Rules, "{}"))},
 		"stocks":    page,
 		"count":     len(page),
@@ -610,31 +624,23 @@ func (a *App) toolWatchlistGet(ctx *sdk.AppCtx, args map[string]any) (any, error
 
 // ─── Warming / refresh ─────────────────────────────────────────────
 
-// refresh fetches one /chart for a symbol, persists its dividends, and
-// returns the parsed result. full=false pulls a 10y/1d window — the
-// authoritative source for the universe snapshot (price, day change,
-// trailing-12mo yield, and the 5-year dividend CAGR). 10y (not 5y) so the
-// CAGR's baseline window — dividends paid 5–6 years ago — actually falls
-// inside the fetched range. full=true pulls the deep dividend history
-// (range=max) for the detail history table only: that monthly series can
-// omit the most recent payments and isn't a reliable price source, so it
-// never touches the snapshot. saveDividends is an idempotent upsert, so
-// the DB ends up holding the union.
-func (a *App) refresh(symbol string, full, bg bool) (*chartResult, error) {
-	return a.refreshContext(context.Background(), symbol, full, bg)
+// Share concurrent detail and dividend reads. Manual refresh bypasses
+// both the snapshot and deep-history caches for this request only.
+func (a *App) refresh(symbol string, force, bg bool) (*chartResult, error) {
+	return a.refreshContext(context.Background(), symbol, force, bg)
 }
 
-func (a *App) refreshContext(ctx context.Context, symbol string, full, bg bool) (*chartResult, error) {
+func (a *App) refreshContext(ctx context.Context, symbol string, force, bg bool) (*chartResult, error) {
 	sym := strings.ToUpper(symbol)
 	key := sym + ":snapshot"
-	if full {
-		key = sym + ":history"
+	if force {
+		key += ":forced"
 	}
 	if bg {
 		key += ":background"
 	}
 	v, err, _ := a.refreshGroup.Do(key, func() (any, error) {
-		return a.refreshDirect(ctx, sym, full, bg)
+		return a.refreshDirect(ctx, sym, force, bg)
 	})
 	if err != nil {
 		return nil, err
@@ -642,28 +648,68 @@ func (a *App) refreshContext(ctx context.Context, symbol string, full, bg bool) 
 	return v.(*chartResult), nil
 }
 
-func (a *App) refreshDirect(ctx context.Context, sym string, full, bg bool) (*chartResult, error) {
-	rng, interval := "10y", "1d"
-	if full {
-		rng, interval = "max", "1mo"
-	}
-	res, err := a.y.fetchChartContext(ctx, sym, rng, interval, true, bg)
+func (a *App) refreshDirect(ctx context.Context, sym string, force, bg bool) (*chartResult, error) {
+	// Daily closes power both the day change and sparkline. Fetch deep
+	// monthly history separately, sharing it across successive quote updates.
+	res, err := a.y.fetchChartContext(ctx, sym, "1mo", "1d", true, bg)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.st.ensureInstrument(sym, res.Meta.Name, res.Meta.Exchange, res.Meta.Currency); err != nil {
+	if !plausiblePrice(res) {
+		return nil, errors.New("inconsistent quote, retry later")
+	}
+	if err = a.st.ensureInstrument(sym, res.Meta.Name, res.Meta.Exchange, res.Meta.Currency); err != nil {
 		return nil, err
 	}
-	if err := a.st.saveDividends(sym, res.Dividends); err != nil {
-		return nil, err
+	age := a.ttl
+	if bg {
+		age = 7 * 24 * time.Hour
 	}
-
-	if !full && plausiblePrice(res) {
-		_, changePct := dayChange(res)
-		if err := a.st.updateSnapshot(sym, res.Meta.Price, changePct,
-			trailingYield(res.Dividends, res.Meta.Price), dividendCAGR5(res.Dividends)); err != nil {
+	_, fresh := a.st.cacheGet("div:"+sym, age)
+	fetchHistory := force || !fresh
+	if fetchHistory {
+		history, e := a.y.fetchChartContext(ctx, sym, "max", "1mo", true, bg)
+		if e != nil || len(history.Bars) == 0 && len(history.Dividends) == 0 {
+			res.Partial = true
+		} else if err = a.st.saveDividends(sym, history.Dividends); err != nil {
 			return nil, err
 		}
+	}
+	if err = a.st.saveDividends(sym, res.Dividends); err != nil {
+		return nil, err
+	}
+	res.Dividends, err = a.st.loadDividends(sym)
+	if err != nil {
+		return nil, err
+	}
+	var yield, growth *float64
+	if !res.Partial {
+		yield = trailingYield(res.Dividends, res.Meta.Price)
+		growth = dividendCAGR5(res.Dividends)
+	}
+	prev, change := dayChange(res)
+	var pct *float64
+	if prev > 0 {
+		pct = &change
+	}
+	closes := make([]float64, 0, len(res.Bars))
+	for _, bar := range res.Bars {
+		closes = append(closes, bar.C)
+	}
+	spark, _ := json.Marshal(closes)
+	if err = a.st.writeQuote(sym, res.Meta.Price, pct, yield, growth, string(spark)); err != nil {
+		return nil, err
+	}
+	if fetchHistory && !res.Partial {
+		if err = a.st.cacheSet("div:"+sym, true); err != nil {
+			return nil, err
+		}
+	}
+	if res.Partial {
+		_, _ = a.st.db.Exec("DELETE FROM cache WHERE key=?", "div:"+sym)
+	}
+	if bg || force {
+		_, _ = a.st.db.Exec("DELETE FROM cache WHERE key=?", "get:"+sym)
 	}
 	return res, nil
 }
@@ -672,6 +718,9 @@ func (a *App) refreshDirect(ctx context.Context, sym string, full, bg bool) (*ch
 // P/E + payout fundamentals. Best-effort — partial failures are fine.
 func (a *App) warmOne(ctx context.Context, sym string) {
 	if _, err := a.refreshContext(ctx, sym, false, true); err != nil {
+		if ctx.Err() == nil {
+			a.st.deferRetry(sym)
+		}
 		return
 	}
 	if pe, payout, mcap, err := a.y.fundamentalsContext(ctx, sym, true); err == nil {
@@ -685,7 +734,7 @@ func (a *App) warmOne(ctx context.Context, sym string) {
 // multiply Yahoo traffic.
 func (a *App) warmBatch(ctx context.Context) {
 	a.warmMu.Lock()
-	if time.Since(a.lastWarm) < warmGuard {
+	if a.warmRunning || time.Since(a.lastWarm) < warmGuard {
 		a.warmMu.Unlock()
 		return
 	}
@@ -736,17 +785,6 @@ func (a *App) warmBatch(ctx context.Context) {
 	_ = a.st.cachePrune(cacheRetention, cacheMaxRows)
 }
 
-// snapshotPrice returns the last-warmed price for a symbol (0..1 element)
-// — a tiny helper so toolDividends can compute yield without another
-// fetch.
-func (a *App) snapshotPrice(sym string) []float64 {
-	rows, err := a.st.searchUniverse(sym, 1)
-	if err != nil || len(rows) == 0 || rows[0].Price == nil {
-		return nil
-	}
-	return []float64{*rows[0].Price}
-}
-
 // ─── Pure computation ──────────────────────────────────────────────
 
 func pctChange(price, prev float64) float64 {
@@ -763,10 +801,11 @@ func trailingYield(divs []Dividend, price float64) *float64 {
 	if price <= 0 {
 		return nil
 	}
-	cutoff := time.Now().AddDate(-1, 0, 0).Unix()
+	now := time.Now()
+	cutoff := now.AddDate(-1, 0, 0).Unix()
 	var ttm float64
 	for _, d := range divs {
-		if d.ExDate >= cutoff {
+		if d.ExDate >= cutoff && d.ExDate < now.Unix() {
 			ttm += d.Amount
 		}
 	}
@@ -786,7 +825,7 @@ func trailingYield(divs []Dividend, price float64) *float64 {
 
 // dayChange returns the prior-day close and the day-over-day % change.
 // Yahoo only populates meta.previousClose on intraday ranges, so on the
-// 1y/1d series it's 0 — fall back to the second-to-last daily bar, which
+// daily series it's 0 — fall back to the second-to-last daily bar, which
 // is the genuine prior close (NOT chartPreviousClose, which is ≈1y ago
 // and would turn this into a 1-year return).
 func dayChange(res *chartResult) (prevClose float64, changePct float64) {
@@ -811,7 +850,7 @@ func plausiblePrice(res *chartResult) bool {
 	}
 	n := len(res.Bars)
 	if n == 0 {
-		return true
+		return false
 	}
 	last := res.Bars[n-1].C
 	if last <= 0 {
@@ -848,10 +887,11 @@ func dividendCAGR5(divs []Dividend) *float64 {
 // dividendFrequency infers a cadence label from the count of payments in
 // the trailing 12 months.
 func dividendFrequency(divs []Dividend) string {
-	cutoff := time.Now().AddDate(-1, 0, 0).Unix()
+	now := time.Now()
+	cutoff := now.AddDate(-1, 0, 0).Unix()
 	n := 0
 	for _, d := range divs {
-		if d.ExDate >= cutoff {
+		if d.ExDate >= cutoff && d.ExDate < now.Unix() {
 			n++
 		}
 	}
@@ -903,8 +943,8 @@ func dividendSummary(historyNewestFirst []Dividend, price float64) map[string]an
 		"frequency":     dividendFrequency(historyNewestFirst),
 		"payments":      len(historyNewestFirst),
 	}
-	if price > 0 && ttm > 0 {
-		out["yield_pct"] = ttm / price * 100
+	if y := trailingYield(historyNewestFirst, price); y != nil {
+		out["yield_pct"] = *y
 	}
 	if prevTTM > 0 {
 		out["growth_pct"] = (ttm - prevTTM) / prevTTM * 100
@@ -925,8 +965,8 @@ func dividendSummary(historyNewestFirst []Dividend, price float64) map[string]an
 
 func normalizeRange(r string) string {
 	switch strings.ToLower(strings.TrimSpace(r)) {
-	case "1mo", "6mo", "1y", "5y", "max":
-		return strings.ToLower(r)
+	case "1d", "5d", "1mo", "3mo", "6mo", "ytd", "1y", "5y", "10y", "max":
+		return strings.ToLower(strings.TrimSpace(r))
 	default:
 		return "1y"
 	}
@@ -934,8 +974,8 @@ func normalizeRange(r string) string {
 
 func normalizeInterval(i string) string {
 	switch strings.ToLower(strings.TrimSpace(i)) {
-	case "1d", "1wk", "1mo":
-		return strings.ToLower(i)
+	case "5m", "30m", "1d", "1wk", "1mo":
+		return strings.ToLower(strings.TrimSpace(i))
 	default:
 		return "1d"
 	}
