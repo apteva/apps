@@ -17,11 +17,13 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -33,71 +35,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const manifestYAML = `schema: apteva-app/v1
-name: tapo
-display_name: Tapo Cameras
-version: 0.3.9
-description: Local-LAN control of TP-Link Tapo cameras.
-author: Apteva
-icon: /ui/icon.svg
-icon_style: monochrome
-scopes: [project, global]
-requires:
-  permissions: [db.write.app, net.egress, platform.apps.call]
-  integrations: []
-  apps:
-    - name: ffmpeg
-      version: ">=0.1.0"
-      reason: "snapshots and browser live view delegate to ffmpeg_grab_frame"
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - { name: cameras_add,           description: "Register a Tapo camera." }
-    - { name: cameras_list,          description: "List registered cameras." }
-    - { name: cameras_get,           description: "Read one camera." }
-    - { name: cameras_test,          description: "Re-probe a camera." }
-    - { name: cameras_rename,        description: "Rename / re-room a camera." }
-    - { name: cameras_pause,         description: "Pause a camera in Apteva." }
-    - { name: cameras_resume,        description: "Resume a paused camera." }
-    - { name: cameras_remove,        description: "Delete a camera." }
-    - { name: snapshot_capture,      description: "Grab a still frame." }
-    - { name: stream_get_url,        description: "Get an RTSP/HLS URL." }
-    - { name: ptz_move,              description: "Pan/tilt the camera." }
-    - { name: ptz_calibrate,         description: "Recenter to factory zero." }
-    - { name: ptz_preset_save,       description: "Save current pose as a preset." }
-    - { name: ptz_preset_recall,     description: "Move to a saved preset." }
-    - { name: ptz_preset_list,       description: "List on-camera presets." }
-    - { name: ptz_preset_delete,     description: "Delete a preset." }
-    - { name: privacy_set,           description: "Toggle privacy lens cover." }
-    - { name: led_set,               description: "Toggle status LED." }
-    - { name: night_mode_set,        description: "Set night vision mode." }
-    - { name: motion_detection_set,  description: "Toggle motion detection." }
-    - { name: motion_events_recent,  description: "List cached motion events." }
-    - { name: siren_trigger,         description: "Trigger the camera siren." }
-  ui_panels:
-    - slot: project.page
-      label: Cameras
-      icon: video
-      entry: /ui/CamerasPanel.mjs
-  ui_components:
-    - name: camera-tile
-      entry: /ui/CameraTile.mjs
-      slots: [chat.message_attachment]
-runtime:
-  kind: source
-  source:
-    repo: github.com/apteva/apps
-    ref: main
-    entry: mcp/tapo
-  port: 8080
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/tapo.db
-  migrations: migrations/
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML string
 
 const (
 	pollInterval     = 30 * time.Second
@@ -132,11 +71,17 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("tapo: requires a db block")
 	}
 	globalCtx = ctx
+	if _, err := ctx.AppDB().Exec("UPDATE motion_events SET capture_status='interrupted' WHERE capture_status='pending'"); err != nil {
+		return err
+	}
+	if err := migrateCredentials(ctx.AppDB()); err != nil {
+		return err
+	}
 	ctx.Logger().Info("tapo mounted")
 	return nil
 }
 
-func (a *App) OnUnmount(*sdk.AppCtx) error       { return nil }
+func (a *App) OnUnmount(*sdk.AppCtx) error       { stopFeeds(0); return nil }
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
@@ -173,16 +118,21 @@ func (a *App) Workers() []sdk.Worker {
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		{Pattern: "/credential-status", Handler: func(w http.ResponseWriter, r *http.Request) {
+			_, err := secretKey()
+			writeJSON(w, map[string]bool{"configured": err == nil})
+		}},
 		{Pattern: "/cameras", Handler: a.handleCameras},
 		{Pattern: "/cameras/", Handler: a.handleCameraItem},
 		{Pattern: "/snapshots/", Handler: a.handleSnapshot}, // GET /snapshots/{id}.jpg
-		{Pattern: "/streams/", Handler: a.handleStream},     // GET /streams/{id}.mjpg
+		{Pattern: "/streams/", Handler: a.handleStream},     // GET /streams/{ticket}.mjpg
+		{Pattern: "/event-images/", Handler: a.handleEventImage},
 		{Pattern: "/motion-events", Handler: a.handleEvents},
 	}
 }
 
 func (a *App) handleCameras(w http.ResponseWriter, r *http.Request) {
-	pid := projectScope()
+	pid := projectScope(globalCtx)
 	switch r.Method {
 	case http.MethodGet:
 		out, err := listCameras(globalCtx.AppDB(), pid)
@@ -211,7 +161,7 @@ func (a *App) handleCameras(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleCameraItem(w http.ResponseWriter, r *http.Request) {
-	pid := projectScope()
+	pid := projectScope(globalCtx)
 	rest := strings.TrimPrefix(r.URL.Path, "/cameras/")
 	parts := strings.SplitN(rest, "/", 2)
 	id, _ := strconv.ParseInt(parts[0], 10, 64)
@@ -230,7 +180,10 @@ func (a *App) handleCameraItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, c)
 	case action == "" && r.Method == http.MethodPut:
 		var body struct{ Name, Room *string }
-		json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && r.ContentLength != 0 {
+			http.Error(w, "invalid request", 400)
+			return
+		}
 		if err := renameCamera(globalCtx.AppDB(), pid, id, body.Name, body.Room); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -255,7 +208,10 @@ func (a *App) handleCameraItem(w http.ResponseWriter, r *http.Request) {
 			Privacy       bool `json:"privacy"`
 			DisableMotion bool `json:"disable_motion"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && r.ContentLength != 0 {
+			http.Error(w, "invalid request", 400)
+			return
+		}
 		out, err := pauseCamera(globalCtx, pid, id, body.Privacy, body.DisableMotion)
 		if err != nil {
 			http.Error(w, err.Error(), 502)
@@ -267,20 +223,29 @@ func (a *App) handleCameraItem(w http.ResponseWriter, r *http.Request) {
 			PrivacyOff    bool `json:"privacy_off"`
 			RestoreMotion bool `json:"restore_motion"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && r.ContentLength != 0 {
+			http.Error(w, "invalid request", 400)
+			return
+		}
 		out, err := resumeCamera(globalCtx, pid, id, body.PrivacyOff, body.RestoreMotion)
 		if err != nil {
 			http.Error(w, err.Error(), 502)
 			return
 		}
 		writeJSON(w, out)
+	case action == "control" && r.Method == http.MethodPost:
+		a.handleControl(w, r, id)
 	case action == "ptz" && r.Method == http.MethodPost:
 		var body struct {
-			Direction               string `json:"direction"`
-			DurationMs              int    `json:"duration_ms"`
-			PanDegrees, TiltDegrees *int
+			Direction   string `json:"direction"`
+			DurationMs  int    `json:"duration_ms"`
+			PanDegrees  *int   `json:"pan_degrees"`
+			TiltDegrees *int   `json:"tilt_degrees"`
 		}
-		json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && r.ContentLength != 0 {
+			http.Error(w, "invalid request", 400)
+			return
+		}
 		if err := doPTZ(pid, id, body.Direction, body.DurationMs, body.PanDegrees, body.TiltDegrees); err != nil {
 			http.Error(w, err.Error(), 502)
 			return
@@ -293,109 +258,12 @@ func (a *App) handleCameraItem(w http.ResponseWriter, r *http.Request) {
 
 // handleSnapshot serves a fresh JPEG bypassing base64 — the panel uses
 // this in <img src> tags so the browser can stream it. /snapshots/{id}.jpg
-func (a *App) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	id := pathInt(r.URL.Path, "/snapshots/")
-	cam, err := getCameraFull(globalCtx.AppDB(), projectScope(globalCtx), id)
-	if err != nil {
-		http.Error(w, err.Error(), 404)
-		return
-	}
-	if cam.Paused {
-		http.Error(w, "camera paused", http.StatusConflict)
-		return
-	}
-	cli, err := clientFor(cam)
-	if err != nil {
-		http.Error(w, err.Error(), 502)
-		return
-	}
-	jpg, err := snapshotViaFfmpegApp(globalCtx, cli)
-	if err != nil {
-		http.Error(w, err.Error(), 502)
-		return
-	}
-	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(jpg)
-}
-
-func (a *App) handleStream(w http.ResponseWriter, r *http.Request) {
-	id := pathInt(r.URL.Path, "/streams/")
-	cam, err := getCameraFull(globalCtx.AppDB(), projectScope(globalCtx), id)
-	if err != nil {
-		http.Error(w, err.Error(), 404)
-		return
-	}
-	if cam.Paused {
-		http.Error(w, "camera paused", http.StatusConflict)
-		return
-	}
-	cli, err := clientFor(cam)
-	if err != nil {
-		http.Error(w, err.Error(), 502)
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", 500)
-		return
-	}
-
-	const boundary = "apteva-tapo-frame"
-	interval := time.Second
-	if fps := intArg(map[string]any{"fps": r.URL.Query().Get("fps")}, "fps"); fps > 0 {
-		if fps > 2 {
-			fps = 2
-		}
-		interval = time.Second / time.Duration(fps)
-	}
-
-	wroteHeader := false
-	for {
-		jpg, err := snapshotViaFfmpegApp(globalCtx, cli)
-		if err != nil {
-			if !wroteHeader {
-				http.Error(w, err.Error(), 502)
-				return
-			}
-			globalCtx.Logger().Warn("stream frame", "camera", cam.Name, "err", err.Error())
-			select {
-			case <-r.Context().Done():
-				return
-			case <-time.After(interval):
-				continue
-			}
-		}
-		if !wroteHeader {
-			w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+boundary)
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("X-Accel-Buffering", "no")
-			wroteHeader = true
-		}
-		if _, err := fmt.Fprintf(w, "--%s\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", boundary, len(jpg)); err != nil {
-			return
-		}
-		if _, err := w.Write(jpg); err != nil {
-			return
-		}
-		if _, err := io.WriteString(w, "\r\n"); err != nil {
-			return
-		}
-		flusher.Flush()
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(interval):
-		}
-	}
-}
-
 func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 	pid := projectScope(globalCtx)
 	camID, _ := strconv.ParseInt(r.URL.Query().Get("camera_id"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	since := r.URL.Query().Get("since")
-	out, err := listEvents(globalCtx.AppDB(), pid, camID, since, limit)
+	out, err := listEvents(globalCtx.AppDB(), pid, camID, since, limit, r.URL.Query().Get("kind"), r.URL.Query().Get("until"))
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -419,7 +287,7 @@ func (a *App) MCPTools() []sdk.Tool {
 
 	return []sdk.Tool{
 		{Name: "cameras_add",
-			Description: "Register a Tapo camera. Probes capabilities and verifies the camera-account credentials. The username/password are the Camera Account set in the Tapo mobile app, NOT your TP-Link cloud login. Args: name, ip, username, password, room?.",
+			Description: "Register a Tapo camera. Probes capabilities and verifies the camera-account credentials. Enable Third-Party Compatibility and use dedicated local credentials, never your cloud login. Args: name, ip, username, password, room?.",
 			InputSchema: obj(map[string]any{
 				"name": str, "ip": str, "username": str, "password": str, "room": str,
 			}, []string{"name", "ip", "username", "password"}),
@@ -459,7 +327,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			}, []string{"id"}),
 			Handler: a.toolSnapshotCapture},
 		{Name: "stream_get_url",
-			Description: "Mint a streaming URL. quality: hd (default) | sd. protocol: rtsp (default) | hls. The URL embeds camera-account credentials — treat as a secret.",
+			Description: "Temporary authenticated Apteva MJPEG link. quality hd or sd, ttl_seconds 1–86400.",
 			InputSchema: obj(map[string]any{
 				"id": num, "quality": str, "protocol": str, "ttl_seconds": num,
 			}, []string{"id"}),
@@ -621,11 +489,7 @@ func (a *App) toolSnapshotCapture(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if cam.Paused {
 		return nil, errors.New("camera paused")
 	}
-	cli, err := clientFor(cam)
-	if err != nil {
-		return nil, err
-	}
-	jpg, err := snapshotViaFfmpegApp(ctx, cli)
+	jpg, err := capture(ctx, cam, "hd")
 	if err != nil {
 		return nil, err
 	}
@@ -652,49 +516,6 @@ func (a *App) toolSnapshotCapture(ctx *sdk.AppCtx, args map[string]any) (any, er
 		"jpeg_base64":  base64.StdEncoding.EncodeToString(jpg),
 		"bytes":        len(jpg),
 		"content_type": "image/jpeg",
-	}, nil
-}
-
-func (a *App) toolStreamGetURL(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	id := intArg(args, "id")
-	if id == 0 {
-		return nil, errors.New("id required")
-	}
-	cam, err := getCameraFull(ctx.AppDB(), projectScope(ctx), id)
-	if err != nil {
-		return nil, err
-	}
-	if cam.Paused {
-		return nil, errors.New("camera paused")
-	}
-	cli, err := clientFor(cam)
-	if err != nil {
-		return nil, err
-	}
-	quality := strArg(args, "quality")
-	if quality == "" {
-		quality = "hd"
-	}
-	proto := strArg(args, "protocol")
-	if proto == "" {
-		proto = "rtsp"
-	}
-	if proto != "rtsp" {
-		// HLS would require a transcoder sidecar — call out clearly
-		// rather than ship a half-working URL.
-		return nil, errors.New("protocol=hls requires a transcoder; v0.1 supports rtsp only")
-	}
-	url := cli.RTSPURL(quality)
-	ttl := intArg(args, "ttl_seconds")
-	if ttl == 0 {
-		ttl = 3600
-	}
-	return map[string]any{
-		"camera_id":  id,
-		"url":        url,
-		"protocol":   "rtsp",
-		"quality":    quality,
-		"expires_at": time.Now().UTC().Add(time.Duration(ttl) * time.Second).Format(time.RFC3339),
 	}, nil
 }
 
@@ -801,8 +622,15 @@ func (a *App) toolPrivacySet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	on, _ := args["enabled"].(bool)
-	return nil, cli.PrivacySet(on)
+	on, ok := args["enabled"].(bool)
+	if !ok {
+		return nil, errors.New("enabled must be boolean")
+	}
+	err = cli.PrivacySet(on)
+	if err == nil && on {
+		stopFeeds(id)
+	}
+	return nil, err
 }
 
 func (a *App) toolLEDSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -811,7 +639,10 @@ func (a *App) toolLEDSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	on, _ := args["enabled"].(bool)
+	on, ok := args["enabled"].(bool)
+	if !ok {
+		return nil, errors.New("enabled must be boolean")
+	}
 	return nil, cli.LEDSet(on)
 }
 
@@ -830,7 +661,10 @@ func (a *App) toolMotionDetectionSet(ctx *sdk.AppCtx, args map[string]any) (any,
 	if err != nil {
 		return nil, err
 	}
-	on, _ := args["enabled"].(bool)
+	on, ok := args["enabled"].(bool)
+	if !ok {
+		return nil, errors.New("enabled must be boolean")
+	}
 	return nil, cli.MotionDetectionSet(on, strArg(args, "sensitivity"))
 }
 
@@ -884,6 +718,13 @@ func projectScope(ctxs ...*sdk.AppCtx) string {
 }
 
 func addCamera(db *sql.DB, pid, name, room, ip, user, pass string) (*Camera, error) {
+	if net.ParseIP(ip).To4() == nil || strings.TrimSpace(name) == "" || user == "" || pass == "" {
+		return nil, errors.New("name, IPv4 address, username and password required")
+	}
+	encPass, err := encryptPassword(pass)
+	if err != nil {
+		return nil, err
+	}
 	// Probe before insert — half a row with no working creds is worse
 	// than a clean rejection. Login + capability probe in one go.
 	cli := NewClient(ip, user, pass)
@@ -897,10 +738,6 @@ func addCamera(db *sql.DB, pid, name, room, ip, user, pass string) (*Camera, err
 	}
 	capsJSON, _ := json.Marshal(caps)
 
-	encPass, err := encryptPassword(pass)
-	if err != nil {
-		return nil, err
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	res, err := db.Exec(
@@ -1030,13 +867,18 @@ func renameCamera(db *sql.DB, pid string, id int64, name, room *string) error {
 }
 
 func removeCamera(db *sql.DB, pid string, id int64) error {
-	_, err := db.Exec(`DELETE FROM cameras WHERE id = ? AND project_id = ?`, id, pid)
+	res, err := db.Exec(`DELETE FROM cameras WHERE id = ? AND project_id = ?`, id, pid)
 	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
 	}
 	clientCacheMu.Lock()
 	delete(clientCache, id)
 	clientCacheMu.Unlock()
+	stopONVIFWatcher(id)
+	stopFeeds(id)
 	return nil
 }
 
@@ -1052,6 +894,7 @@ func setCameraPaused(db *sql.DB, pid string, id int64, paused bool) error {
 		return fmt.Errorf("camera %d not found", id)
 	}
 	if paused {
+		stopFeeds(id)
 		stopONVIFWatcher(id)
 	}
 	return nil
@@ -1150,13 +993,17 @@ func testCamera(db *sql.DB, pid string, id int64) (*Camera, error) {
 	if err != nil {
 		online, lastErr = false, err.Error()
 	}
-	caps, _ := cli.ProbeCapabilities()
-	capsJSON := "{}"
-	if caps != nil {
-		b, _ := json.Marshal(caps)
-		capsJSON = string(b)
-	}
+	caps := &cam.Capabilities
 	now := time.Now().UTC().Format(time.RFC3339)
+	seen := cam.LastSeenAt
+	if online {
+		seen = now
+		if fresh, e := cli.ProbeCapabilities(); e == nil && fresh != nil {
+			caps = fresh
+		}
+	}
+	raw, _ := json.Marshal(caps)
+	capsJSON := string(raw)
 	model, fw := cam.Model, cam.Firmware
 	if info != nil {
 		model, fw = info.Model, info.Firmware
@@ -1166,7 +1013,7 @@ func testCamera(db *sql.DB, pid string, id int64) (*Camera, error) {
 		    SET model = ?, firmware = ?, capabilities_json = ?,
 		        online = ?, last_seen_at = ?, last_error = ?, updated_at = ?
 		  WHERE id = ? AND project_id = ?`,
-		model, fw, capsJSON, boolToInt(online), now, lastErr, now, id, pid,
+		model, fw, capsJSON, boolToInt(online), seen, lastErr, now, id, pid,
 	); err != nil {
 		return nil, err
 	}
@@ -1176,6 +1023,7 @@ func testCamera(db *sql.DB, pid string, id int64) (*Camera, error) {
 // ─── motion events ──────────────────────────────────────────────────
 
 type StoredEvent struct {
+	CaptureStatus  string `json:"capture_status"`
 	ID             int64  `json:"id"`
 	CameraID       int64  `json:"camera_id"`
 	OccurredAt     string `json:"occurred_at"`
@@ -1184,11 +1032,11 @@ type StoredEvent struct {
 	SnapshotFileID *int64 `json:"snapshot_file_id,omitempty"`
 }
 
-func listEvents(db *sql.DB, pid string, camID int64, since string, limit int) ([]StoredEvent, error) {
+func listEvents(db *sql.DB, pid string, camID int64, since string, limit int, filters ...string) ([]StoredEvent, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	q := `SELECT id, camera_id, occurred_at, kind, bbox_json, snapshot_file_id
+	q := `SELECT id, camera_id, occurred_at, kind, bbox_json, snapshot_file_id,capture_status
 	        FROM motion_events WHERE project_id = ?`
 	args := []any{pid}
 	if camID > 0 {
@@ -1199,7 +1047,15 @@ func listEvents(db *sql.DB, pid string, camID int64, since string, limit int) ([
 		q += ` AND occurred_at >= ?`
 		args = append(args, since)
 	}
-	q += ` ORDER BY occurred_at DESC LIMIT ?`
+	if len(filters) > 0 && filters[0] != "" {
+		q += " AND kind=?"
+		args = append(args, filters[0])
+	}
+	if len(filters) > 1 && filters[1] != "" {
+		q += " AND occurred_at<?"
+		args = append(args, filters[1])
+	}
+	q += ` ORDER BY occurred_at DESC,id DESC LIMIT ?`
 	args = append(args, limit)
 
 	rows, err := db.Query(q, args...)
@@ -1212,7 +1068,7 @@ func listEvents(db *sql.DB, pid string, camID int64, since string, limit int) ([
 		var e StoredEvent
 		var bbox sql.NullString
 		var fid sql.NullInt64
-		if err := rows.Scan(&e.ID, &e.CameraID, &e.OccurredAt, &e.Kind, &bbox, &fid); err != nil {
+		if err := rows.Scan(&e.ID, &e.CameraID, &e.OccurredAt, &e.Kind, &bbox, &fid, &e.CaptureStatus); err != nil {
 			return nil, err
 		}
 		e.BBoxJSON = bbox.String
@@ -1232,6 +1088,9 @@ func reconcileONVIFWatchers(parent context.Context, app *sdk.AppCtx) error {
 	}
 	seen := map[int64]bool{}
 	for _, cam := range cams {
+		if !cam.Paused && cam.password != "" {
+			checkHealth(app, cam)
+		}
 		if cam.Paused || !cam.Online || cam.Capabilities.OnvifPort == 0 || cam.password == "" {
 			continue
 		}
@@ -1258,15 +1117,17 @@ func reconcileONVIFWatchers(parent context.Context, app *sdk.AppCtx) error {
 func startONVIFWatcher(parent context.Context, app *sdk.AppCtx, cam Camera) {
 	ctx, cancel := context.WithCancel(parent)
 	onvifWatchersMu.Lock()
+	if isCameraPaused(app.AppDB(), cam.ProjectID, cam.ID) {
+		onvifWatchersMu.Unlock()
+		cancel()
+		return
+	}
 	onvifWatchers[cam.ID] = cancel
 	onvifWatchersMu.Unlock()
 
 	go func() {
 		app.Logger().Info("onvif watcher start", "camera", cam.Name, "ip", cam.IP)
 		defer func() {
-			onvifWatchersMu.Lock()
-			delete(onvifWatchers, cam.ID)
-			onvifWatchersMu.Unlock()
 			app.Logger().Info("onvif watcher stop", "camera", cam.Name)
 		}()
 		for {
@@ -1332,19 +1193,12 @@ func handleONVIFEvent(ctx *sdk.AppCtx, cam Camera, onvifEv ONVIFEvent) {
 	if !inserted {
 		return
 	}
-	if configFlag(ctx, "default_snapshot_on_motion", true) {
-		if cli, err := clientFor(&cam); err == nil {
-			if jpg, err := snapshotViaFfmpegApp(ctx, cli); err == nil {
-				if fid, err := pushToStorage(ctx, "/cameras/"+cam.Name, cam.Name, jpg); err == nil {
-					_, _ = ctx.AppDB().Exec(
-						`UPDATE motion_events SET snapshot_file_id = ? WHERE id = ?`,
-						fid, dbID,
-					)
-				}
-			}
-		}
+	auto := configFlag(ctx, "default_snapshot_on_motion", true)
+	if auto {
+		markCapture(ctx, dbID, "pending", 0)
 	}
 	payload := map[string]any{
+		"event_id":    dbID,
 		"camera_id":   cam.ID,
 		"camera_name": cam.Name,
 		"occurred_at": ev.OccurredAt.Format(time.RFC3339),
@@ -1358,6 +1212,9 @@ func handleONVIFEvent(ctx *sdk.AppCtx, cam Camera, onvifEv ONVIFEvent) {
 	ctx.Emit("tapo.motion", payload)
 	if ev.Kind != "motion" {
 		ctx.Emit("tapo."+ev.Kind, payload)
+	}
+	if auto {
+		queueCapture(ctx, cam, dbID)
 	}
 }
 
@@ -1387,6 +1244,9 @@ func insertEventIfNew(db *sql.DB, cam Camera, ev MotionEvent) (bool, int64, erro
 
 func pruneMotionEvents(ctx *sdk.AppCtx) {
 	days := configInt(ctx, "motion_event_retention_days", 7)
+	if days < 1 {
+		return
+	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
 	_, _ = ctx.AppDB().Exec(`DELETE FROM motion_events WHERE occurred_at < ?`, cutoff)
 }
@@ -1477,38 +1337,36 @@ func doPTZ(pid string, id int64, dir string, durationMs int, pan, tilt *int) err
 // tool. Returns the new file_id. Filenames are timestamped so a burst
 // of motion snapshots produces distinct rows.
 func pushToStorage(ctx *sdk.AppCtx, folder, camName string, jpg []byte) (int64, error) {
-	fname := fmt.Sprintf("%s-%s.jpg", camName, time.Now().UTC().Format("20060102-150405"))
+	if ctx.PlatformAPI() == nil {
+		return 0, errors.New("Storage unavailable")
+	}
+	fname := fmt.Sprintf("%s-%s.jpg", camName, time.Now().UTC().Format("20060102-150405.000000000"))
 	var out struct {
 		FileID int64 `json:"file_id"`
 		ID     int64 `json:"id"`
 	}
 	if err := ctx.PlatformAPI().CallAppResult("storage", "files_upload", map[string]any{
-		"filename":     fname,
-		"folder":       folder,
-		"content_type": "image/jpeg",
-		"bytes_base64": base64.StdEncoding.EncodeToString(jpg),
+		"name": fname, "visibility": "private",
+		"folder":         folder,
+		"content_type":   "image/jpeg",
+		"content_base64": base64.StdEncoding.EncodeToString(jpg),
 	}, &out); err != nil {
 		return 0, fmt.Errorf("storage upload: %w", err)
 	}
 	if out.FileID != 0 {
 		return out.FileID, nil
 	}
+	if out.ID <= 0 {
+		return 0, errors.New("storage returned no file id")
+	}
 	return out.ID, nil
 }
 
 // ─── credential encryption ──────────────────────────────────────────
-//
-// AES-GCM with a 32-byte key from APTEVA_SECRET (base64). Empty
-// secret → plaintext, with a warning at first use. This is a
-// deliberate v0.1 choice: the app DB is private to the install, so
-// plaintext is acceptable on a trusted host but every shared-infra
-// deployment should set the secret.
-
 var (
-	secretWarnedOnce sync.Once
-	secretKeyCache   []byte
-	secretKeyErr     error
-	secretKeyMu      sync.Mutex
+	secretKeyCache []byte
+	secretKeyErr   error
+	secretKeyMu    sync.Mutex
 )
 
 func secretKey() ([]byte, error) {
@@ -1541,12 +1399,7 @@ func secretKey() ([]byte, error) {
 func encryptPassword(pass string) (string, error) {
 	key, err := secretKey()
 	if err != nil {
-		secretWarnedOnce.Do(func() {
-			if globalCtx != nil {
-				globalCtx.Logger().Warn("tapo: storing camera passwords plaintext (set shared_secret to enable AES-GCM)")
-			}
-		})
-		return pass, nil
+		return "", errors.New("configure a valid base64 32-byte credential encryption secret before adding a camera")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
