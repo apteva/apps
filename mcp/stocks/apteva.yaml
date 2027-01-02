@@ -2,13 +2,14 @@ schema: apteva-app/v1
 
 name: stocks
 display_name: Stocks
-version: 0.7.4
+version: 1.0.0
 description: |
   Explore and screen stocks, backed by Yahoo Finance. Filter the S&P 1500
-  universe (every Dividend Aristocrat and King included) by dividend
+  seed list by market cap, dividend
   yield, payout ratio, P/E, and 5-year dividend growth; open one stock to
-  see its quote, price chart, dividend payout chart, and full payment
-  history. Read-only — research only, never places orders.
+  see its quote, interactive price chart, annual dividend growth, and
+  payment history. Save screens and manage project watchlists.
+  This research app never places orders.
 
   All data is Yahoo's free public endpoints (no API key): /chart for
   prices + dividends, and the cookie+crumb quoteSummary handshake for P/E
@@ -37,7 +38,7 @@ provides:
     - { name: search,    description: "Find stocks by symbol or name. Unknown-but-valid tickers are auto-added to the universe. Args: query, limit?." }
     - { name: list,      description: "Paginated stock screen by query, sector, yield, payout, P/E, growth, and market cap. Args: query?, filters?, sort?, limit? (max 200), offset?." }
     - { name: get,       description: "One stock's quote and fundamentals. Args: symbol, refresh?." }
-    - { name: chart,     description: "OHLCV price history. Args: symbol, range? (1mo|6mo|1y|5y|max), interval? (1d|1wk|1mo), refresh?." }
+    - { name: chart,     description: "OHLCV price history. Args: symbol, range? (1d|5d|1mo|3mo|6mo|ytd|1y|5y|10y|max), interval? (5m|30m|1d|1wk|1mo), refresh?." }
     - { name: dividends, description: "Dividend history + summary. Args: symbol, refresh?." }
     - { name: sync_status, description: "Background-warming progress (universe coverage of prices/yield/P-E) and fundamentals feed health." }
     - { name: watchlists_list, description: "List saved watchlists (dynamic = rule-driven, manual = pinned)." }

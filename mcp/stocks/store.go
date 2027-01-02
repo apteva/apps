@@ -20,24 +20,25 @@ type store struct{ db *sql.DB }
 // (list, search) can't drift from the scan.
 const instrumentCols = `symbol, name, exchange, sector, currency,
 	last_price, last_change_pct, last_yield_pct, last_pe, last_payout_pct,
-	last_growth_pct, last_mcap, refreshed_at`
+	last_growth_pct, last_mcap, refreshed_at, spark`
 
 // instrumentRow is one universe entry plus its last-warmed snapshot.
 // Pointer fields are nil until the symbol has been fetched at least once.
 type instrumentRow struct {
-	Symbol      string   `json:"symbol"`
-	Name        string   `json:"name"`
-	Exchange    string   `json:"exchange"`
-	Sector      string   `json:"sector"`
-	Currency    string   `json:"currency"`
-	Price       *float64 `json:"price,omitempty"`
-	ChangePct   *float64 `json:"change_pct,omitempty"`
-	YieldPct    *float64 `json:"yield_pct,omitempty"`
-	PE          *float64 `json:"pe,omitempty"`
-	PayoutPct   *float64 `json:"payout_pct,omitempty"`
-	GrowthPct   *float64 `json:"growth_pct,omitempty"`
-	Mcap        *float64 `json:"mcap,omitempty"` // market cap in billions
-	RefreshedAt *int64   `json:"refreshed_at,omitempty"`
+	Symbol      string          `json:"symbol"`
+	Name        string          `json:"name"`
+	Exchange    string          `json:"exchange"`
+	Sector      string          `json:"sector"`
+	Currency    string          `json:"currency"`
+	Price       *float64        `json:"price,omitempty"`
+	ChangePct   *float64        `json:"change_pct,omitempty"`
+	YieldPct    *float64        `json:"yield_pct,omitempty"`
+	PE          *float64        `json:"pe,omitempty"`
+	PayoutPct   *float64        `json:"payout_pct,omitempty"`
+	GrowthPct   *float64        `json:"growth_pct,omitempty"`
+	Mcap        *float64        `json:"mcap,omitempty"` // market cap in billions
+	RefreshedAt *int64          `json:"refreshed_at,omitempty"`
+	Spark       json.RawMessage `json:"spark,omitempty"`
 	// Pinned is set only when resolving a watchlist: true when the symbol
 	// is an explicit include pin (vs a rule match), so the panel knows
 	// whether un-starring should drop the pin or add an exclude.
@@ -85,12 +86,25 @@ func (s *store) ensureInstrument(symbol, name, exchange, currency string) error 
 // and growthPct may be nil (unknown). Fundamentals (P/E, payout) come
 // from a separate endpoint — see updateFundamentals.
 func (s *store) updateSnapshot(symbol string, price, changePct float64, yieldPct, growthPct *float64) error {
+	return s.writeQuote(symbol, price, &changePct, yieldPct, growthPct, "[]")
+}
+
+func (s *store) known(sym string) bool {
+	var n int
+	return s.db.QueryRow("SELECT 1 FROM instrument WHERE symbol=?", strings.ToUpper(sym)).Scan(&n) == nil
+}
+
+func (s *store) deferRetry(sym string) {
+	_, _ = s.db.Exec("UPDATE instrument SET retry_at=unixepoch()+(900 << min(6,failures)),failures=failures+1 WHERE symbol=?", sym)
+}
+
+func (s *store) writeQuote(symbol string, price float64, changePct, yieldPct, growthPct *float64, spark string) error {
 	_, err := s.db.Exec(
 		`UPDATE instrument
 		    SET last_price = ?, last_change_pct = ?, last_yield_pct = ?,
-		        last_growth_pct = ?, refreshed_at = ?
+		        last_growth_pct = ?, refreshed_at = ?, spark=?, failures=0, retry_at=0
 		  WHERE symbol = ?`,
-		nullF(price), changePct, yieldPct, growthPct, time.Now().Unix(), strings.ToUpper(symbol),
+		nullF(price), changePct, yieldPct, growthPct, time.Now().Unix(), spark, strings.ToUpper(symbol),
 	)
 	return err
 }
@@ -130,10 +144,10 @@ func (s *store) warmCandidates(limit int, coldTTL, hotTTL, hotWindow time.Durati
 	// refresh on hotTTL and sort ahead of the cold tail (pins first).
 	rows, err := s.db.Query(
 		`SELECT symbol FROM instrument
-		  WHERE refreshed_at IS NULL
+		  WHERE retry_at <= unixepoch() AND (refreshed_at IS NULL
 		     OR refreshed_at < ?
 		     OR ((viewed_at >= ? OR symbol IN (SELECT symbol FROM watchlist_pin WHERE mode='include'))
-		         AND (refreshed_at IS NULL OR refreshed_at < ?))
+		         AND (refreshed_at IS NULL OR refreshed_at < ?)))
 		  ORDER BY (symbol IN (SELECT symbol FROM watchlist_pin WHERE mode='include')) DESC,
 		           (viewed_at IS NOT NULL AND viewed_at >= ?) DESC,
 		           refreshed_at IS NOT NULL, refreshed_at ASC
@@ -236,42 +250,33 @@ func (s *store) sectors() ([]string, error) {
 	return out, rows.Err()
 }
 
-// orderClause maps a sort key to an ORDER BY. "<col> IS NULL" first pushes
-// un-warmed rows to the bottom (SQLite sorts false<true) so metric sorts
-// stay dense.
-func orderClause(sort string) string {
-	switch sort {
-	case "price":
-		return " ORDER BY last_price IS NULL, last_price DESC, symbol ASC"
-	case "change":
-		return " ORDER BY last_change_pct IS NULL, last_change_pct DESC, symbol ASC"
-	case "yield":
-		return " ORDER BY last_yield_pct IS NULL, last_yield_pct DESC, symbol ASC"
-	case "pe":
-		return " ORDER BY last_pe IS NULL OR last_pe <= 0, last_pe ASC, symbol ASC"
-	case "payout":
-		return " ORDER BY last_payout_pct IS NULL, last_payout_pct ASC, symbol ASC"
-	case "growth":
-		return " ORDER BY last_growth_pct IS NULL, last_growth_pct DESC, symbol ASC"
-	default:
-		return " ORDER BY LOWER(name) ASC, symbol ASC"
-	}
+// Only these expressions can be interpolated into ORDER BY.
+var sortColumns = map[string]string{
+	"name": "LOWER(name)", "symbol": "symbol", "sector": "sector", "price": "last_price", "mcap": "last_mcap",
+	"yield": "last_yield_pct", "change": "last_change_pct", "growth": "last_growth_pct",
+	"payout": "last_payout_pct", "pe": "CASE WHEN last_pe > 0 THEN last_pe END",
 }
 
-// instrumentsBySymbols returns the snapshot rows for an explicit symbol set
-// (used to resolve watchlist membership), sorted like the list.
-func (s *store) instrumentsBySymbols(syms []string, sort string) ([]instrumentRow, error) {
-	if len(syms) == 0 {
-		return []instrumentRow{}, nil
+func sortOptions() []string {
+	var options []string
+	for _, key := range []string{"name", "symbol", "sector", "price", "mcap", "yield", "change", "growth", "payout", "pe"} {
+		options = append(options, key, key+"_asc", key+"_desc")
 	}
-	ph := make([]string, len(syms))
-	args := make([]any, len(syms))
-	for i, sym := range syms {
-		ph[i] = "?"
-		args[i] = strings.ToUpper(sym)
+	return options
+}
+
+func orderClause(sort string) string {
+	key := strings.TrimSuffix(strings.TrimSuffix(sort, "_asc"), "_desc")
+	col, ok := sortColumns[key]
+	if !ok {
+		return " ORDER BY LOWER(name), symbol"
 	}
-	q := "SELECT " + instrumentCols + " FROM instrument WHERE symbol IN (" + strings.Join(ph, ",") + ")" + orderClause(sort)
-	return s.scanInstruments(q, args...)
+	asc := key == "name" || key == "sector" || key == "symbol" || key == "pe" || key == "payout"
+	dir := " DESC"
+	if strings.HasSuffix(sort, "_asc") || (asc && !strings.HasSuffix(sort, "_desc")) {
+		dir = " ASC"
+	}
+	return " ORDER BY " + col + dir + " NULLS LAST, symbol ASC"
 }
 
 // searchUniverse matches symbol prefix or name substring, case-insensitive.
@@ -300,9 +305,13 @@ func (s *store) scanInstruments(q string, args ...any) ([]instrumentRow, error) 
 		var r instrumentRow
 		var price, change, yield, pe, payout, growth, mcap sql.NullFloat64
 		var refreshed sql.NullInt64
+		var spark sql.NullString
 		if err := rows.Scan(&r.Symbol, &r.Name, &r.Exchange, &r.Sector, &r.Currency,
-			&price, &change, &yield, &pe, &payout, &growth, &mcap, &refreshed); err != nil {
+			&price, &change, &yield, &pe, &payout, &growth, &mcap, &refreshed, &spark); err != nil {
 			return nil, err
+		}
+		if spark.Valid {
+			r.Spark = json.RawMessage(spark.String)
 		}
 		if price.Valid {
 			r.Price = &price.Float64
@@ -363,7 +372,7 @@ func (s *store) saveDividends(symbol string, divs []Dividend) error {
 // loadDividends returns a symbol's payment history, newest first.
 func (s *store) loadDividends(symbol string) ([]Dividend, error) {
 	rows, err := s.db.Query(
-		`SELECT ex_date, amount FROM dividend WHERE symbol = ? ORDER BY ex_date DESC`,
+		`SELECT ex_date, amount FROM dividend WHERE symbol = ? AND ex_date <= unixepoch() ORDER BY ex_date DESC`,
 		strings.ToUpper(symbol))
 	if err != nil {
 		return nil, err

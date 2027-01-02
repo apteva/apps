@@ -144,8 +144,8 @@ func TestEmbeddedManifest(t *testing.T) {
 	if m.DB == nil || m.DB.Migrations != "migrations/" {
 		t.Fatalf("db block missing or wrong: %+v", m.DB)
 	}
-	if m.Version != "0.7.4" {
-		t.Fatalf("version = %q, want 0.7.3", m.Version)
+	if m.Version != "1.0.0" {
+		t.Fatalf("version = %q, want 1.0.0", m.Version)
 	}
 }
 
@@ -558,7 +558,7 @@ func TestWatchlistMembership(t *testing.T) {
 		t.Fatal(err)
 	}
 	w, _ := st.watchlistByID("proj1", id)
-	rows, err := a.resolveWatchlist(w, "")
+	rows, _, err := a.watchPage(w, "", 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +570,7 @@ func TestWatchlistMembership(t *testing.T) {
 	if err := st.setPin(id, "PEP", "include"); err != nil {
 		t.Fatal(err)
 	}
-	rows, _ = a.resolveWatchlist(w, "")
+	rows, _, _ = a.watchPage(w, "", 100, 0)
 	if !containsSym(rows, "PEP") {
 		t.Fatal("include pin should add PEP")
 	}
@@ -582,7 +582,7 @@ func TestWatchlistMembership(t *testing.T) {
 
 	// Exclude-pin KO → dropped despite matching the rule.
 	_ = st.setPin(id, "KO", "exclude")
-	rows, _ = a.resolveWatchlist(w, "")
+	rows, _, _ = a.watchPage(w, "", 100, 0)
 	if containsSym(rows, "KO") {
 		t.Fatal("exclude pin should drop KO")
 	}
