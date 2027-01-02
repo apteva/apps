@@ -188,7 +188,7 @@ func TestSidecar_FullBillLifecycle(t *testing.T) {
 
 	// REST round-trip — audit log should have at least 4 entries.
 	var rest map[string]any
-	resp := sc.GET("/bills/"+itoa(bid), &rest)
+	resp := sc.GET("/bills/"+integrationID(bid), &rest)
 	if resp.Status != 200 {
 		t.Fatalf("REST GET /bills/%d: %d body=%s", bid, resp.Status, string(resp.Body))
 	}
@@ -260,7 +260,7 @@ func TestSidecar_VoidPaidBillReturns400(t *testing.T) {
 	sc.MCP("bill_payments_record", map[string]any{
 		"bill_id": bid, "amount_cents": 100, "method": "wire",
 	})
-	resp := sc.POST("/bills/"+itoa(bid)+"/void", map[string]any{}, nil)
+	resp := sc.POST("/bills/"+integrationID(bid)+"/void", map[string]any{}, nil)
 	if resp.Status != 400 {
 		t.Fatalf("void on paid: status=%d body=%s, want 400", resp.Status, string(resp.Body))
 	}
@@ -282,7 +282,7 @@ func TestSidecar_PrintAndPDF(t *testing.T) {
 	bid := int64(r2["bill"].(map[string]any)["id"].(float64))
 	sc.MCP("bills_approve", map[string]any{"bill_id": bid})
 
-	resp := sc.GET("/bills/"+itoa(bid)+"/print", nil)
+	resp := sc.GET("/bills/"+integrationID(bid)+"/print", nil)
 	if resp.Status != 200 {
 		t.Fatalf("/print status=%d", resp.Status)
 	}
@@ -293,7 +293,7 @@ func TestSidecar_PrintAndPDF(t *testing.T) {
 		t.Error("print view should be marked VOUCHER")
 	}
 
-	resp2 := sc.GET("/bills/"+itoa(bid)+"/pdf", nil)
+	resp2 := sc.GET("/bills/"+integrationID(bid)+"/pdf", nil)
 	if resp2.Status != 200 {
 		t.Fatalf("/pdf status=%d", resp2.Status)
 	}
@@ -393,7 +393,7 @@ func TestSidecar_BillIncludesAttachedFileIDInResponse(t *testing.T) {
 	// REST should also surface it.
 	bid := int64(bill["id"].(float64))
 	var rest map[string]any
-	resp := sc.GET("/bills/"+itoa(bid), &rest)
+	resp := sc.GET("/bills/"+integrationID(bid), &rest)
 	if resp.Status != 200 {
 		t.Fatalf("/bills/%d: %d", bid, resp.Status)
 	}
@@ -403,4 +403,4 @@ func TestSidecar_BillIncludesAttachedFileIDInResponse(t *testing.T) {
 	}
 }
 
-func itoa(i int64) string { return strconv.FormatInt(i, 10) }
+func integrationID(i int64) string { return strconv.FormatInt(i, 10) }

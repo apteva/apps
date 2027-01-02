@@ -2,27 +2,13 @@ schema: apteva-app/v1
 
 name: bills
 display_name: Bills
-version: 0.5.0
+version: 0.6.0
 description: |
-  Vendors, bills, and bill payments for Apteva agents and human teams.
-  The accounts-payable mirror of the `billing` app — money OUT instead
-  of money in. Per-bill provider field (frozen at create) lets v0.2
-  layer in bank-rail integrations (Mercury / Wise / Bill.com) without
-  schema migration. v0.1.0 is local-only: agents log bills they receive,
-  approve them, schedule payment, and record when the money left the
-  account.
-  v0.3.0 adds a Spending dashboard widget for project and All projects
-  Home: spent this month and over the period, bills to pay and overdue,
-  spending per month, and top vendors.
-  v0.4.0 makes money events reliable for consumers such as Analytics:
-  payment, refund and reversal amounts on bill.payment_recorded and
-  bill.adjusted, events for bills created already paid, delivery through
-  a transactional outbox with stable event IDs, and an operator route to
-  republish past payments.
-  v0.5.0 offers event history for bill.payment_recorded and bill.adjusted,
-  so a reader can fetch past money events with the same IDs and payloads
-  as live ones, and publishes them with their event IDs. Money events go
-  through the app-sdk event outbox, and the republish route is removed.
+  Manage supplier bills, approvals, scheduled payments, credits and refunds.
+  Review original documents alongside extracted data and track balances
+  separately by currency. Bills records payments without moving money.
+  v0.6.0 adds an accounts payable dashboard, bulk approval and scheduling,
+  searchable activity, payment validation and faster event history.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bills
@@ -259,7 +245,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: bills/v0.5.0
+    ref: bills/v0.6.0
     entry: mcp/bills
   port: 8080
   health_check: /health
@@ -364,8 +350,8 @@ config_schema:
     default: "false"
     label: Block payments to vendors without W-9 on file
     description: |
-      US 1099 prerequisite. When true, bill_payments_record refuses to
-      log a payment to a vendor whose w9_received_at is NULL. Operator-set
-      per-install — defaults off so the tool stays unopinionated.
+      When enabled, a W-9 date is required to record payments, including
+      partial prepayments and bills marked paid during creation or upload.
+      This setting defaults to off for each installation.
 
 upgrade_policy: auto-patch

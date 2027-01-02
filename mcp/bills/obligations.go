@@ -122,7 +122,7 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, err
 	}
 	id := int64Arg(args, "bill_id")
-	amt := int64Arg(args, "amount_minor")
+	amt := minorArg(args, "amount_minor")
 	kind := strArg(args, "kind")
 	key := strArg(args, "request_key")
 	reason := strings.TrimSpace(strArg(args, "reason"))
