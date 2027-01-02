@@ -217,7 +217,7 @@ export function fmtDate(s?: string): string {
     if (!s)
         return "—";
     try {
-        return new Date(s).toLocaleDateString();
+        return new Date(s).toLocaleDateString(undefined, s.length === 10 ? {timeZone:"UTC"} : undefined);
     }
     catch {
         return s;
@@ -437,4 +437,67 @@ export interface Issuer {
     footer_text?: string;
     default_terms?: string;
     configured?: boolean;
+}
+
+// Currency amounts and tax percentages both have two decimal places.
+export function hundredths(raw: string): number {
+    const value = raw.trim();
+    if (!/^[+-]?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(value))
+        throw new Error("Enter a number with at most two decimal places.");
+    const [whole, fraction = ""] = value.replace(/^[+-]/, "").split(".");
+    const result = Number(whole + fraction.padEnd(2, "0"));
+    if (!Number.isSafeInteger(result)) throw new Error("Amount is too large.");
+    return value.startsWith("-") ? -result : result;
+}
+
+export function lineValues(item: LineDraft, defaultTax: number) {
+    const quantity = Number(item.quantity || "1");
+    const unit_price_cents = hundredths(item.unit_price || "0");
+    const tax_rate_bps = item.tax_rate.trim() ? hundredths(item.tax_rate) : defaultTax;
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("Enter a positive quantity.");
+    if (tax_rate_bps < 0 || tax_rate_bps > 100000) throw new Error("Tax must be between 0 and 1000%.");
+    return { quantity, unit_price_cents, tax_rate_bps };
+}
+
+export function previewTotals(items: LineDraft[], defaultTax: number) {
+    let subtotal = 0, taxTotal = 0;
+    for (const item of items) {
+        if (!item.description.trim()) continue;
+        try {
+            const line = lineValues(item, defaultTax);
+            const cents = roundMoney(line.quantity * line.unit_price_cents);
+            subtotal += cents;
+            const numerator = BigInt(Math.abs(cents)) * BigInt(line.tax_rate_bps);
+            taxTotal += Math.sign(cents) * Number((numerator + 5000n) / 10000n);
+        } catch { /* Partially typed lines are validated on submit. */ }
+    }
+    return { subtotal, taxTotal, total: subtotal + taxTotal };
+}
+
+export function overdue(invoice: Invoice, now = new Date()) {
+    const due = invoice.due_date;
+    if (!due || invoice.status !== "open" || invoice.amount_paid_cents >= invoice.total_cents) return false;
+    return due.length === 10 ? due < now.toISOString().slice(0, 10) : Date.parse(due) < now.getTime();
+}
+
+// Merge a successful write and its subsequent event into one refresh.
+export function useRefresh() {
+    const [revision, setRevision] = useState(0);
+    const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const refresh = useCallback(() => {
+        clearTimeout(timer.current);
+        timer.current = setTimeout(() => setRevision(n => n + 1), 250);
+    }, []);
+    useEffect(() => () => clearTimeout(timer.current), []);
+    return [revision, refresh] as const;
+}
+
+export function useSearch(value: string, resetPage: (page: number) => void) {
+    const [query, setQuery] = useState(value.trim());
+    useEffect(() => {
+        if (value.trim() === query) return;
+        const timer = setTimeout(() => { resetPage(0); setQuery(value.trim()); }, 250);
+        return () => clearTimeout(timer);
+    }, [value, query, resetPage]);
+    return query;
 }

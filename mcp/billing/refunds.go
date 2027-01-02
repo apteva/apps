@@ -41,7 +41,13 @@ func (a *App) toolInvoicesRefund(ctx *sdk.AppCtx, args map[string]any) (any, err
 	}
 	unlock := operationLock(fmt.Sprintf("refund-invoice:%s:%d", pid, iid))
 	defer unlock()
-	amount := int64Arg(args, "amount_cents")
+	amount, err := paymentAmount(args)
+	if err != nil {
+		return nil, err
+	}
+	if amount < 0 {
+		return nil, errors.New("refund amount must be positive")
+	}
 	reason := firstString(strArg(args, "reason"), "requested_by_customer")
 	if requestReason := strArg(args, "reason"); requestReason == "" {
 		if old, e := dbRefundByKey(ctx.AppDB(), pid, key); e == nil && old != nil {

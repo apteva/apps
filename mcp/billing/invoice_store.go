@@ -12,62 +12,50 @@ func dbInvoiceSearch(db *sql.DB, pid string, f invoiceFilters) ([]*Invoice, erro
 	if err := validateDateRange(f.since, f.until); err != nil {
 		return nil, err
 	}
-	where := []string{"project_id = ?", "deleted_at IS NULL"}
+	where := []string{"i.project_id = ?", "i.deleted_at IS NULL"}
 	args := []any{pid}
 	if f.customerID != 0 {
-		where = append(where, "customer_id = ?")
+		where = append(where, "i.customer_id = ?")
 		args = append(args, f.customerID)
 	}
 	if f.status != "" {
-		where = append(where, "status = ?")
+		where = append(where, "i.status = ?")
 		args = append(args, f.status)
 	}
 	if f.provider != "" {
-		where = append(where, "provider = ?")
+		where = append(where, "i.provider = ?")
 		args = append(args, f.provider)
 	}
 	if f.currency != "" {
-		where = append(where, "currency = ?")
+		where = append(where, "i.currency = ?")
 		args = append(args, strings.ToUpper(f.currency))
 	}
 	if f.since != "" {
-		where = append(where, "julianday(created_at) >= julianday(?)")
+		where = append(where, "julianday(i.created_at) >= julianday(?)")
 		args = append(args, f.since)
 	}
 	if f.until != "" {
-		where = append(where, "julianday(created_at) < julianday(?)")
+		where = append(where, "julianday(i.created_at) < julianday(?)")
 		args = append(args, f.until)
 	}
 	if f.minTotalCents != 0 {
-		where = append(where, "total_cents >= ?")
+		where = append(where, "i.total_cents >= ?")
 		args = append(args, f.minTotalCents)
 	}
 	if f.maxTotalCents != 0 {
-		where = append(where, "total_cents <= ?")
+		where = append(where, "i.total_cents <= ?")
 		args = append(args, f.maxTotalCents)
 	}
 	if f.q != "" {
-		where = append(where, "(number LIKE ? OR notes LIKE ? OR CAST(id AS TEXT)=?)")
+		where = append(where, "(i.number LIKE ? OR i.notes LIKE ? OR CAST(i.id AS TEXT)=? OR i.customer_id IN (SELECT id FROM customers WHERE project_id=? AND deleted_at IS NULL AND name LIKE ?))")
 		pat := "%" + f.q + "%"
-		args = append(args, pat, pat, f.q)
+		args = append(args, pat, pat, f.q, pid, pat)
 	}
 	limit := f.limit
 	if limit <= 0 {
 		limit = 50
 	}
 	args = append(args, min(limit, 1001), max(0, f.offset))
-	// Rewrite WHERE clause column refs to use the `i.` alias since we're
-	// joining now. Cheap string replace — column names here are
-	// hand-controlled above so no ambiguity.
-	for k, w := range where {
-		if strings.HasPrefix(w, "julianday(") {
-			where[k] = strings.ReplaceAll(w, "created_at", "i.created_at")
-		} else if strings.HasPrefix(w, "(") {
-			where[k] = strings.NewReplacer("number", "i.number", "notes", "i.notes", "CAST(id", "CAST(i.id").Replace(w)
-		} else {
-			where[k] = "i." + w
-		}
-	}
 	orderBy := "julianday(i.created_at) DESC,i.id DESC"
 	if strings.EqualFold(f.sort, "due_date") {
 		orderBy = "CASE WHEN i.due_date IS NULL OR i.due_date = '' THEN 1 ELSE 0 END, julianday(i.due_date) DESC, julianday(i.created_at) DESC, i.id DESC"
@@ -79,7 +67,7 @@ func dbInvoiceSearch(db *sql.DB, pid string, f invoiceFilters) ([]*Invoice, erro
 		        i.finalized_at, i.paid_at, i.voided_at, i.created_at, i.updated_at,
 		        COALESCE(c.name, ''), COALESCE(c.email, ''),i.tax_treatment,i.collection_hold
 		 FROM invoices i
-		 LEFT JOIN customers c ON c.id = i.customer_id AND c.deleted_at IS NULL
+		 LEFT JOIN customers c ON c.id = i.customer_id AND c.project_id = i.project_id AND c.deleted_at IS NULL
 		 WHERE `+strings.Join(where, " AND ")+`
 		 ORDER BY `+orderBy+`
 		 LIMIT ? OFFSET ?`, args...)
@@ -106,7 +94,7 @@ func dbInvoiceGetByID(db *sql.DB, pid string, id int64) (*Invoice, error) {
 		        i.finalized_at, i.paid_at, i.voided_at, i.created_at, i.updated_at,
 		        COALESCE(c.name, ''), COALESCE(c.email, ''),i.tax_treatment,i.collection_hold
 		 FROM invoices i
-		 LEFT JOIN customers c ON c.id = i.customer_id AND c.deleted_at IS NULL
+		 LEFT JOIN customers c ON c.id = i.customer_id AND c.project_id = i.project_id AND c.deleted_at IS NULL
 		 WHERE i.id = ? AND i.project_id = ? AND i.deleted_at IS NULL`, id, pid)
 	inv, err := scanInvoice(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -126,7 +114,7 @@ func dbInvoiceGetByNumber(db *sql.DB, pid, number string) (*Invoice, error) {
 		        i.finalized_at, i.paid_at, i.voided_at, i.created_at, i.updated_at,
 		        COALESCE(c.name, ''), COALESCE(c.email, ''),i.tax_treatment,i.collection_hold
 		 FROM invoices i
-		 LEFT JOIN customers c ON c.id = i.customer_id AND c.deleted_at IS NULL
+		 LEFT JOIN customers c ON c.id = i.customer_id AND c.project_id = i.project_id AND c.deleted_at IS NULL
 		 WHERE i.project_id = ? AND i.number = ? AND i.deleted_at IS NULL`, pid, number)
 	inv, err := scanInvoice(row)
 	if errors.Is(err, sql.ErrNoRows) {

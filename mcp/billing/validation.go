@@ -270,3 +270,16 @@ func validateDateRange(since, until string) error {
 	}
 	return nil
 }
+
+// An omitted refund amount means the remaining refundable balance.
+func paymentAmount(args map[string]any) (int64, error) {
+	raw, ok := args["amount_cents"]
+	if !ok {
+		return 0, nil
+	}
+	n, err := numeric(raw)
+	if err != nil || math.Trunc(n) != n || math.Abs(n) > float64(maxMoney) || n == 0 {
+		return 0, errors.New("amount_cents must be a non-zero whole number of cents within the supported range")
+	}
+	return int64(n), nil
+}

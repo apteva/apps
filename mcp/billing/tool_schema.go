@@ -174,11 +174,12 @@ func (a *App) MCPTools() []sdk.Tool {
 		// ── Payments ─────────────────────────────────────────────────
 		{
 			Name:        "payments_record",
-			Description: "Record a non-Stripe payment (wire / cash / check / other). Updates invoice.amount_paid_cents and transitions to 'paid' when fully covered. REJECTS method='stripe' — that path is owned by the v0.1.1 reconciler. Args: invoice_id, amount_cents (cents; negative = refund record), method, received_at (RFC3339, default now), notes.",
+			Description: "Record a payment in whole cents, or a negative amount for an already completed refund. Supply a unique external_id per transaction and reuse it for retries with the same method. Use the processor refund tool to move funds.",
 			InputSchema: schemaObject(map[string]any{
 				"invoice_id":   map[string]any{"type": "integer"},
 				"amount_cents": map[string]any{"type": "integer"},
 				"method":       map[string]any{"type": "string"},
+				"external_id":  map[string]any{"type": "string"},
 				"received_at":  map[string]any{"type": "string"},
 				"notes":        map[string]any{"type": "string"},
 			}, []string{"invoice_id", "amount_cents", "method"}),

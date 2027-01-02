@@ -1,6 +1,23 @@
-# Billing (v0.15.0)
+# Billing (v0.18.0)
 
 Customers, invoices, and payments for Apteva agents and human teams.
+
+## Billing panel
+
+The Invoices tab shows net receipts and the paid invoice count for the current
+UTC month, plus current outstanding and overdue balances. Choose a currency
+when more than one has activity. Filters affect the list only. Date-only
+deadlines include the whole UTC day. Timestamp deadlines retain their instant.
+
+A blank tax rate on a new invoice uses the configured default. Enter 0 for
+an explicit zero rate. Unit prices and percentages accept two decimal places.
+
+Record payment and Record refund enter completed transactions in the ledger.
+Neither action moves funds. Retry a failed submission in the same dialog to
+reuse its transaction ID. If you closed the dialog after losing the connection,
+check the ledger before starting another transaction. API and MCP clients
+should supply a unique `external_id` per transaction and reuse the same
+method and ID on retry. Requests without an ID remain independent entries.
 
 ## Current capabilities
 

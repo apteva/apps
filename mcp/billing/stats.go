@@ -206,15 +206,22 @@ func dbBillingStats(db *sql.DB, projectIDs []string, months int, currency, defau
 		out.LastMonthRevenue = out.Months[len(out.Months)-2].RevenueCents
 	}
 
-	// Outstanding and overdue balances on open invoices.
-	nowArg := now.UTC().Format(time.RFC3339)
+	// A calendar due date includes that entire UTC day. A timestamp has
+	// an explicit deadline and should be compared as an instant.
+	nowArg := now.UTC().Format(time.RFC3339Nano)
 	if err := db.QueryRow(
-		`SELECT COALESCE(sum(max(total_cents - amount_paid_cents, 0)),0),
-		        COALESCE(sum(total_cents > amount_paid_cents),0),
-		        COALESCE(sum(CASE WHEN due_date IS NOT NULL AND due_date <> '' AND julianday(due_date) < julianday(?) THEN max(total_cents - amount_paid_cents, 0) ELSE 0 END),0),
-		        COALESCE(sum(total_cents > amount_paid_cents AND due_date IS NOT NULL AND due_date <> '' AND julianday(due_date) < julianday(?)),0)
-		 FROM invoices
-		 WHERE project_id IN (`+in+`) AND deleted_at IS NULL AND status = 'open' AND upper(currency) = ?`,
+		`WITH balances AS (
+            SELECT total_cents - amount_paid_cents AS balance,
+                CASE WHEN length(due_date) = 10 THEN date(due_date) < date(?)
+                     ELSE julianday(due_date) < julianday(?) END AS overdue
+            FROM invoices
+            WHERE project_id IN (`+in+`) AND deleted_at IS NULL AND status = 'open'
+              AND upper(currency) = ? AND total_cents > amount_paid_cents
+        )
+        SELECT COALESCE(sum(balance),0), count(*),
+               COALESCE(sum(balance) FILTER (WHERE overdue),0),
+               count(*) FILTER (WHERE overdue)
+        FROM balances`,
 		append(append([]any{nowArg, nowArg}, pargs...), currency)...,
 	).Scan(&out.OutstandingCents, &out.OpenInvoices, &out.OverdueCents, &out.OverdueInvoices); err != nil {
 		return nil, err

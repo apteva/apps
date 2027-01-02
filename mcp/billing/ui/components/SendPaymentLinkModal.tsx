@@ -1,3 +1,4 @@
+import {Dialog} from "./Dialog";
 import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {type Invoice} from "../shared";
 import {type ApiCall} from "../shared";
@@ -72,7 +73,7 @@ function SendPaymentLinkModal({ invoice, apiCall, projectId, onClose, }: {
             // some browsers reject clipboard from non-secure contexts
         }
     };
-    return (<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6" onClick={onClose}>
+    return (<Dialog onClose={onClose}>
       <div className="bg-bg border border-border rounded-lg w-full" style={{ maxWidth: "520px" }} onClick={(e) => e.stopPropagation()}>
         <header className="p-4 border-b border-border flex items-center justify-between">
           <h2 className="text-text font-semibold">
@@ -119,5 +120,5 @@ function SendPaymentLinkModal({ invoice, apiCall, projectId, onClose, }: {
           </button>
         </footer>
       </div>
-    </div>);
+    </Dialog>);
 }
