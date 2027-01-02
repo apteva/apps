@@ -1,395 +1,720 @@
-// CamerasPanel — registry + live preview grid for Tapo cameras.
-//
-// Layout:
-//   ┌─ topbar ────────────────────────────────────────────┐
-//   │  [room filter ▾]    [+ Add camera]                 │
-//   ├─────────────────────────────────────────────────────┤
-//   │  ┌────────┐ ┌────────┐ ┌────────┐                  │
-//   │  │ tile   │ │ tile   │ │ tile   │   (snapshot grid)│
-//   │  └────────┘ └────────┘ └────────┘                  │
-//   └─────────────────────────────────────────────────────┘
-//
-// Click a tile → modal detail with PTZ joystick, toggles row, and
-// motion timeline. Tile snapshots refresh every 5s; we use the
-// /api/apps/tapo/snapshots/{id}.jpg passthrough so the browser does
-// the work, not the sidecar's JSON layer.
-
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
-const API = "/api/apps/tapo";
-const SNAP_REFRESH_MS = 5000;
-const EVENT_HIGHLIGHT_MS = 12_000;
-
-function apiPath(installId: number, path: string) {
-  const join = path.includes("?") ? "&" : "?";
-  return `${API}${path}${join}install_id=${encodeURIComponent(String(installId))}`;
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api as apiPath, Camera, Feed, request, useVisible } from "./Feed";
+type Props = { installId: number; projectId: string };
+const css = `
+.tc{font:14px/1.5 system-ui,sans-serif;--line:color-mix(in srgb,currentColor 16%,transparent);--muted:color-mix(in srgb,currentColor 73%,transparent);--soft:color-mix(in srgb,currentColor 5%,transparent);--green:#10795e;padding:clamp(10px,2vw,26px);max-width:1800px;margin:auto}
+.tc *{box-sizing:border-box}
+.tc button,.tc input:not([type=checkbox]),.tc select{border:1px solid var(--line);border-radius:9px;padding:8px 12px;color:inherit;background:var(--soft);min-height:40px;font:inherit;max-width:100%}
+.tc option{color:CanvasText;background:Canvas}
+.tc button{cursor:pointer;font-weight:550;touch-action:manipulation}
+.tc button:hover:not(:disabled),.tc button[aria-pressed=true]{background:#13826626;border-color:#32ac89}
+.tc button:disabled{opacity:.5;cursor:default}
+.tc button.primary{color:white;background:#10795e}
+.tc :focus-visible{outline:3px solid #35b894;outline-offset:2px}
+.tc h2,.tc h3,.tc p{margin:0}.tc h2{font-size:24px;letter-spacing:-.7px;font-weight:650}.tc h3{font-size:16px;font-weight:650}
+.tc small,.tc p{color:var(--muted);font-size:13px}
+.tc-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tc-stack{display:grid;gap:16px;align-content:start;min-width:0}
+.tc .tc-box{border:1px solid var(--line);border-radius:16px;overflow:hidden;min-width:0}
+.tc button.tc-thumb{display:block;width:100%;border:0;border-radius:0;padding:0;text-align:left}
+.tc .tc-box.hot{outline:3px solid #e99936}
+.tc [role=alert],.tc .text-error{background:#e783231c;border-left:3px solid #d7802e;padding:10px;overflow-wrap:anywhere}
+.tc dialog{background:var(--color-bg,Canvas);color:var(--color-text,CanvasText);padding:20px;max-height:94dvh;max-width:96vw;border-radius:18px;border:1px solid var(--line);margin:auto;box-shadow:0 20px 70px #0004;overflow:auto}
+.tc dialog::backdrop{background:#020914a8;backdrop-filter:blur(4px)}
+.tc .tc-feed{border-radius:12px;overflow:hidden}
+.tc .tc-feed:fullscreen{display:flex;flex-direction:column;justify-content:center;align-items:center}
+.tc .tc-feed:fullscreen>div:first-child{width:min(100vw,calc((100dvh - 92px)*1.7778))}
+.tc-detail{display:grid;gap:20px;grid-template-columns:minmax(0,1.8fr) minmax(280px,1fr)}
+.tc .tc-line{padding:10px 0;border-bottom:1px solid var(--line)}
+.tc .tc-row strong{margin-right:auto;overflow-wrap:anywhere}
+.tc .tc-pad{display:grid;gap:5px;grid-template-columns:repeat(3,52px);justify-content:center}
+.tc .tc-pad button{height:48px;font-size:21px;padding:0}
+.tc .tc-pad button:nth-child(3){font-size:13px}
+.tc .tc-pad button:first-child,.tc .tc-pad button:last-child{grid-column:2}
+.tc .tc-pad button:nth-child(2){grid-column:1}
+.tc .block{display:block}.tc .w-full{width:100%}.tc .space-y-3>*+*,.tc .space-y-2>*+*{margin-top:10px}
+.tc .tc-event{display:flex;align-items:center;text-align:left;gap:12px;width:100%;padding:8px;margin:6px 0}
+.tc .tc-event img{width:92px;height:54px;object-fit:cover;border-radius:6px}
+@media(max-width:850px){.tc-detail{grid-template-columns:1fr}.tc dialog{padding:12px}.tc button{min-height:44px}}
+`;
+function Modal({
+  title,
+  onClose,
+  children,
+  wide,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  wide?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = ref.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      aria-label={title}
+      style={{ width: wide ? 1160 : 460 }}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="tc-row" style={{ marginBottom: 16 }}>
+        <h2 style={{ flex: 1 }}>{title}</h2>
+        <button aria-label="Close" onClick={onClose}>
+          ✕
+        </button>
+      </div>
+      {children}
+    </dialog>
+  );
 }
-
-interface NativePanelProps {
-  appName: string;
-  installId: number;
-  projectId: string;
-}
-
-interface Capabilities {
-  ptz: boolean;
-  privacy_lens: boolean;
-  siren: boolean;
-  night_vision: boolean;
-  status_led: boolean;
-  motion_detect: boolean;
-  baby_cry: boolean;
-  onvif_port: number;
-}
-
-interface Camera {
-  id: number;
-  name: string;
-  room: string;
-  ip: string;
-  model: string;
-  firmware: string;
-  capabilities: Capabilities;
-  online: boolean;
-  paused: boolean;
-  last_seen_at?: string;
-  last_error?: string;
-}
-
-interface MotionEvent {
-  id: number;
-  camera_id: number;
-  occurred_at: string;
-  kind: string;
-  snapshot_file_id?: number;
-  source?: string;
-  onvif_topic?: string;
-}
-
-interface AppBusEnvelope {
-  topic: string;
-  data: {
-    camera_id?: number;
-    occurred_at?: string;
-    kind?: string;
-    source?: string;
-    onvif_topic?: string;
-  };
-}
-
-export default function CamerasPanel({ installId, projectId }: NativePanelProps) {
-  const [cameras, setCameras] = useState<Camera[]>([]);
-  const [room, setRoom] = useState<string>("");
-  const [showAdd, setShowAdd] = useState(false);
-  const [selected, setSelected] = useState<Camera | null>(null);
-  const [status, setStatus] = useState("");
-  const [latestEvents, setLatestEvents] = useState<Record<number, MotionEvent>>({});
-  const [highlighted, setHighlighted] = useState<Record<number, boolean>>({});
-
+function useList<T>(install: number, path: string, delay: number) {
+  const [items, set] = useState<T[]>([]),
+    [error, fail] = useState(""),
+    [loading, load] = useState(true);
+  const visible = useVisible(),
+    current = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
+    current.current?.abort();
+    const a = (current.current = new AbortController());
     try {
-      const r = await fetch(apiPath(installId, "/cameras"));
-      if (!r.ok) throw new Error(await r.text());
-      setCameras(await r.json());
+      const rows = await request(install, path, undefined, a.signal);
+      if (!a.signal.aborted) {
+        set(rows);
+        fail("");
+      }
     } catch (e: any) {
-      setStatus(`load: ${e.message}`);
+      if (!a.signal.aborted) fail(e.message);
+    } finally {
+      if (!a.signal.aborted) load(false);
     }
-  }, [installId]);
-
-  const handleCameraChanged = useCallback((updated?: Camera) => {
-    if (updated) {
-      setCameras((prev) => prev.map((camera) => camera.id === updated.id ? updated : camera));
-      setSelected((current) => current?.id === updated.id ? updated : current);
-      return;
+  }, [install, path]);
+  useEffect(() => {
+    if (!visible) return;
+    refresh();
+    const id = setInterval(refresh, delay);
+    return () => {
+      clearInterval(id);
+      current.current?.abort();
+    };
+  }, [refresh, delay, visible]);
+  return { items, set, error, loading, refresh };
+}
+export default function CamerasPanel(p: Props) {
+  return <Dashboard key={p.installId + "-" + p.projectId} {...p} />;
+}
+function Dashboard({ installId: id, projectId }: Props) {
+  const {
+    items: cams,
+    set,
+    error,
+    loading,
+    refresh,
+  } = useList<Camera>(id, "/cameras", 15000);
+  const [configured, configure] = useState(true);
+  useEffect(() => {
+    const a = new AbortController();
+    request(id, "/credential-status", undefined, a.signal)
+      .then((result) => configure(result.configured !== false))
+      .catch(() => {});
+    return () => a.abort();
+  }, [id]);
+  const [room, filter] = useState(""),
+    [large, size] = useState(false),
+    [selected, select] = useState(0),
+    [adding, add] = useState(false),
+    [history, show] = useState(false);
+  const [alerts, mark] = useState<Record<number, string>>({}),
+    [tick, update] = useState(0);
+  const key = "tapo-favs-" + projectId + "-" + id;
+  const [favorites, fav] = useState<number[]>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(key) || "[]");
+      return Array.isArray(stored) ? stored : [];
+    } catch {
+      return [];
     }
-    refresh();
-  }, [refresh]);
-
+  });
+  const cam = cams.find((c) => c.id === selected);
+  const rooms = Array.from(
+    new Set(cams.map((c) => c.room || "Unassigned")),
+  ).sort();
+  const visible = useVisible();
   useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, 30_000);
-    return () => clearInterval(t);
-  }, [refresh]);
-
-  // Subscribe to tapo.* events so the panel can react immediately
-  // without waiting for the next cameras/motion-events poll.
-  useEffect(() => {
-    if (!projectId) return;
+    if (!visible || !projectId || !window.EventSource) return;
     const timers = new Map<number, number>();
     const es = new EventSource(
-      `/api/app-events/tapo?project_id=${encodeURIComponent(projectId)}`,
+      "/api/app-events/tapo?project_id=" + encodeURIComponent(projectId),
       { withCredentials: true },
     );
     es.onmessage = (e) => {
       try {
-        const env = JSON.parse(e.data) as AppBusEnvelope;
-        if (!env.topic.startsWith("tapo.") || !env.data.camera_id) return;
-        const event = eventFromBus(env);
-        const camera = cameras.find((item) => item.id === event.camera_id);
-        if (camera?.paused) return;
-        setLatestEvents((prev) => ({ ...prev, [event.camera_id]: event }));
-        setHighlighted((prev) => ({ ...prev, [event.camera_id]: true }));
-        const prevTimer = timers.get(event.camera_id);
-        if (prevTimer) window.clearTimeout(prevTimer);
-        timers.set(event.camera_id, window.setTimeout(() => {
-          setHighlighted((prev) => {
-            const next = { ...prev };
-            delete next[event.camera_id];
-            return next;
-          });
-          timers.delete(event.camera_id);
-        }, EVENT_HIGHLIGHT_MS));
+        const { topic, data, source_install_id } = JSON.parse(e.data);
+        if (source_install_id && Number(source_install_id) !== id) return;
+        if (topic === "tapo.capture") {
+          update((n) => n + 1);
+          return;
+        }
+        if (topic !== "tapo.motion" || !data.camera_id) return;
+        const camera = Number(data.camera_id);
+        mark((a) => ({ ...a, [camera]: data.kind || "motion" }));
+        update((n) => n + 1);
+        clearTimeout(timers.get(camera));
+        timers.set(
+          camera,
+          window.setTimeout(() => {
+            mark((a) => ({ ...a, [camera]: "" }));
+            timers.delete(camera);
+          }, 12000),
+        );
       } catch {}
     };
     return () => {
       es.close();
-      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.forEach((t) => clearTimeout(t));
+      mark({});
     };
-  }, [cameras, projectId]);
-
-  const rooms = useMemo(
-    () => Array.from(new Set(cameras.map((c) => c.room).filter(Boolean))).sort(),
-    [cameras],
-  );
-  const filtered = useMemo(
-    () => (room ? cameras.filter((c) => c.room === room) : cameras),
-    [cameras, room],
-  );
-
+  }, [projectId, id, visible]);
+  function favorite(n: number) {
+    const next = favorites.includes(n)
+      ? favorites.filter((x) => x !== n)
+      : [...favorites, n];
+    fav(next);
+    try {
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch {}
+  }
+  const groups =
+    room === "*" ? ["Favorites"] : rooms.filter((x) => !room || room === x);
   return (
-    <div className="flex flex-col h-full">
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-border">
-        <select
-          className="bg-bg-elev border border-border rounded px-2 py-1 text-sm"
-          value={room}
-          onChange={(e) => setRoom(e.target.value)}
-        >
-          <option value="">All rooms</option>
-          {rooms.map((r) => (
-            <option key={r} value={r}>{r}</option>
-          ))}
-        </select>
-        <div className="flex-1" />
-        <button
-          className="bg-accent text-bg px-3 py-1 rounded text-sm"
-          onClick={() => setShowAdd(true)}
-        >
-          + Add camera
-        </button>
-      </div>
-
-      {status && (
-        <div className="px-4 py-2 text-sm text-error">{status}</div>
-      )}
-
-      <div className="flex-1 overflow-auto p-4 grid gap-4"
-           style={{
-             alignItems: "start",
-             gridAutoRows: "max-content",
-             gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
-           }}>
-        {filtered.map((c) => (
-          <CameraTile
-            key={c.id}
-            camera={c}
-          installId={installId}
-          latestEvent={latestEvents[c.id]}
-          highlighted={!c.paused && !!highlighted[c.id]}
-          onClick={() => setSelected(c)}
-          />
-        ))}
-        {filtered.length === 0 && (
-          <div className="col-span-full text-center text-text-dim py-12">
-            No cameras yet. Click <em>Add camera</em> to register one.
-          </div>
-        )}
-      </div>
-
-      {showAdd && (
-        <AddCameraModal
-          installId={installId}
-          onClose={() => setShowAdd(false)}
-          onAdded={() => { setShowAdd(false); refresh(); }}
-        />
-      )}
-      {selected && (
-        <CameraDetail
-          camera={selected}
-          installId={installId}
-          latestEvent={latestEvents[selected.id]}
-          onClose={() => setSelected(null)}
-          onChanged={handleCameraChanged}
-        />
-      )}
-    </div>
-  );
-}
-
-function eventFromBus(env: AppBusEnvelope): MotionEvent {
-  const cameraID = Number(env.data.camera_id);
-  return {
-    id: -Date.now(),
-    camera_id: cameraID,
-    occurred_at: env.data.occurred_at || new Date().toISOString(),
-    kind: env.data.kind || env.topic.replace(/^tapo\./, "") || "motion",
-    source: env.data.source,
-    onvif_topic: env.data.onvif_topic,
-  };
-}
-
-function formatEventAge(iso: string) {
-  const then = new Date(iso).getTime();
-  if (!Number.isFinite(then)) return "";
-  const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
-  if (seconds < 5) return "now";
-  if (seconds < 60) return `${seconds}s ago`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-// ─── tile ───────────────────────────────────────────────────────────
-
-function CameraImage({
-  camera,
-  installId,
-  refreshMs,
-  className,
-}: { camera: Camera; installId: number; refreshMs: number; className?: string }) {
-  const [frameURL, setFrameURL] = useState("");
-  const currentURL = useRef("");
-
-  useEffect(() => {
-    if (!camera.online || camera.paused) {
-      setFrameURL((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        currentURL.current = "";
-        return "";
-      });
-      return;
-    }
-    let stopped = false;
-    let timer: number | undefined;
-    const controller = new AbortController();
-
-    const load = async () => {
-      try {
-        const r = await fetch(apiPath(installId, `/snapshots/${camera.id}.jpg?t=${Date.now()}`), {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (!r.ok) throw new Error(await r.text());
-        const blob = await r.blob();
-        const url = URL.createObjectURL(blob);
-        await new Promise<void>((resolve, reject) => {
-          const img = new Image();
-          img.onload = () => resolve();
-          img.onerror = () => reject(new Error("image decode failed"));
-          img.src = url;
-        });
-        if (stopped) {
-          URL.revokeObjectURL(url);
-          return;
-        }
-        setFrameURL((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          currentURL.current = url;
-          return url;
-        });
-      } catch {
-        // Keep the last good frame visible. The next tick will retry.
-      } finally {
-        if (!stopped) timer = window.setTimeout(load, refreshMs);
-      }
-    };
-
-    load();
-    return () => {
-      stopped = true;
-      controller.abort();
-      if (timer !== undefined) window.clearTimeout(timer);
-      if (currentURL.current) {
-        URL.revokeObjectURL(currentURL.current);
-        currentURL.current = "";
-      }
-    };
-  }, [camera.id, camera.online, camera.paused, installId, refreshMs]);
-
-  if (camera.paused) {
-    return <span className="text-sm">paused</span>;
-  }
-  if (!camera.online) {
-    return <span className="text-sm">offline</span>;
-  }
-  if (!frameURL) {
-    return <span className="text-sm text-text-dim">loading…</span>;
-  }
-  return <img src={frameURL} alt={camera.name} className={className || "w-full h-full object-cover"} />;
-}
-
-function CameraTile({
-  camera,
-  installId,
-  latestEvent,
-  highlighted,
-  onClick,
-}: {
-  camera: Camera;
-  installId: number;
-  latestEvent?: MotionEvent;
-  highlighted: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <div
-      data-camera-tile={camera.id}
-      onClick={onClick}
-      className={`bg-bg-elev border rounded-lg overflow-hidden cursor-pointer transition ${
-        highlighted ? "border-accent ring-2 ring-accent/60" : "border-border hover:border-accent"
-      }`}
-    >
-      <div className="aspect-video bg-black flex items-center justify-center text-text-dim relative">
-        <CameraImage camera={camera} installId={installId} refreshMs={SNAP_REFRESH_MS} />
-        {camera.paused && (
-          <div className="absolute top-2 left-2 bg-bg border border-border text-text text-xs font-medium px-2 py-1 rounded">
-            Paused
-          </div>
-        )}
-        {highlighted && latestEvent && !camera.paused && (
-          <div className="absolute top-2 left-2 bg-accent text-bg text-xs font-medium px-2 py-1 rounded">
-            {latestEvent.kind || "motion"} detected
-          </div>
-        )}
-      </div>
-      <div className="px-3 py-2 flex items-center gap-2">
-        <span
-          className={`w-2 h-2 rounded-full ${camera.paused ? "bg-text-dim" : camera.online ? "bg-success" : "bg-error"}`}
-        />
-        <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium truncate">{camera.name}</div>
-          <div className="text-xs text-text-dim truncate">
-            {camera.room || "—"} · {camera.model || "Tapo"}
-          </div>
-          {camera.paused ? (
-            <div className="text-xs text-text-dim truncate">Paused</div>
-          ) : latestEvent ? (
-            <div className="text-xs text-accent truncate">
-              {latestEvent.kind || "motion"} {formatEventAge(latestEvent.occurred_at)}
-            </div>
-          ) : null}
+    <div className="tc tc-stack">
+      <style>{css}</style>
+      <header className="tc-row">
+        <div style={{ marginRight: "auto" }}>
+          <h2>Cameras</h2>
+          <p>
+            {cams.filter((c) => c.online && !c.paused).length} online ·{" "}
+            {cams.filter((c) => c.paused).length} paused ·{" "}
+            {cams.filter((c) => !c.online && !c.paused).length} offline
+          </p>
         </div>
+        <button onClick={() => show(!history)} aria-pressed={history}>
+          {history ? "Camera grid" : "Motion history"}
+        </button>
+        <button
+          className="primary"
+          disabled={!configured}
+          onClick={() => add(true)}
+        >
+          ＋ Add camera
+        </button>
+      </header>
+      {!configured && (
+        <div role="alert">
+          Set a valid 32-byte base64 credential encryption secret in Tapo
+          settings and restart the app before adding cameras. Legacy plaintext
+          credentials remain unencrypted until then. For existing encrypted
+          cameras, restore the original key.
+        </div>
+      )}
+      {error && (
+        <div role="alert">
+          {error} <button onClick={refresh}>Retry</button>
+        </div>
+      )}
+      {loading ? (
+        <p>Loading cameras…</p>
+      ) : history ? (
+        <Timeline install={id} cams={cams} tick={tick} />
+      ) : (
+        <>
+          <div className="tc-row">
+            <select
+              aria-label="Room"
+              value={room}
+              onChange={(e) => filter(e.target.value)}
+            >
+              <option value="">All rooms</option>
+              <option value="*">Favorites</option>
+              {rooms.map((r) => (
+                <option key={r}>{r}</option>
+              ))}
+            </select>
+            <button aria-pressed={large} onClick={() => size(!large)}>
+              {large ? "Compact tiles" : "Large tiles"}
+            </button>
+          </div>
+          {!cams.length && !error && (
+            <p>Add a camera to see the first preview.</p>
+          )}
+          {groups.map((g) => {
+            const list = cams
+              .filter((c) =>
+                room === "*"
+                  ? favorites.includes(c.id)
+                  : (c.room || "Unassigned") === g,
+              )
+              .sort(
+                (a, b) =>
+                  Number(favorites.includes(b.id)) -
+                  Number(favorites.includes(a.id)),
+              );
+            return (
+              <section className="tc-stack" key={g}>
+                <h3>
+                  {g} <small> · {list.length}</small>
+                </h3>
+                {!list.length && (
+                  <p>Use the star beside a camera to add it here.</p>
+                )}
+                <div
+                  style={{
+                    display: "grid",
+                    gap: 16,
+                    gridTemplateColumns:
+                      "repeat(auto-fill,minmax(min(100%," +
+                      (large ? 470 : 305) +
+                      "px),1fr))",
+                  }}
+                >
+                  {list.map((c) => (
+                    <article
+                      key={c.id}
+                      className={
+                        "tc-box " + (alerts[c.id] && !c.paused ? "hot" : "")
+                      }
+                    >
+                      <button
+                        className="tc-thumb"
+                        aria-label={"Open " + c.name}
+                        onClick={() => select(c.id)}
+                      >
+                        {!cam && !adding ? (
+                          <Feed camera={c} install={id} />
+                        ) : (
+                          <div
+                            style={{
+                              aspectRatio: "16/9",
+                              background: "#101923",
+                            }}
+                          />
+                        )}
+                      </button>
+                      <div className="tc-row" style={{ padding: 10 }}>
+                        <strong>
+                          {c.name}
+                          <br />
+                          <small>
+                            {!c.paused && alerts[c.id]
+                              ? alerts[c.id] + " detected"
+                              : c.model}
+                          </small>
+                        </strong>
+                        <button
+                          aria-label={"Favorite " + c.name}
+                          aria-pressed={favorites.includes(c.id)}
+                          onClick={() => favorite(c.id)}
+                        >
+                          {favorites.includes(c.id) ? "★" : "☆"}
+                        </button>
+                        {c.online && !c.paused && (
+                          <a
+                            style={{ color: "inherit", padding: 6 }}
+                            href={apiPath(id, "/snapshots/" + c.id + ".jpg")}
+                            download={c.name + ".jpg"}
+                            aria-label={"Save " + c.name + " snapshot"}
+                          >
+                            Snapshot
+                          </a>
+                        )}
+                        <button onClick={() => select(c.id)}>View</button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
+        </>
+      )}
+      {adding && (
+        <AddCameraModal
+          installId={id}
+          onClose={() => add(false)}
+          onAdded={() => {
+            add(false);
+            refresh();
+          }}
+        />
+      )}
+      {cam && (
+        <Modal wide title={cam.name} onClose={() => select(0)}>
+          <Detail
+            c={cam}
+            id={id}
+            tick={tick}
+            onChange={(next) => {
+              if (next)
+                set((prev) => prev.map((x) => (x.id === next.id ? next : x)));
+              refresh();
+            }}
+          />
+        </Modal>
+      )}
+    </div>
+  );
+}
+type EventRow = {
+  id: number;
+  camera_id: number;
+  kind: string;
+  occurred_at: string;
+  snapshot_file_id?: number;
+  capture_status: string;
+};
+function Timeline({
+  install,
+  cams,
+  tick,
+  fixed = false,
+}: {
+  install: number;
+  cams: Camera[];
+  tick: number;
+  fixed?: boolean;
+}) {
+  const [kind, choose] = useState(""),
+    [day, date] = useState(""),
+    [camera, select] = useState(fixed ? cams[0].id : 0),
+    [detail, view] = useState(0);
+  const params = new URLSearchParams({
+    camera_id: String(camera),
+    kind,
+    limit: "150",
+  });
+  if (day) {
+    const from = new Date(day + "T00:00:00");
+    params.set("since", from.toISOString().split(".")[0] + "Z");
+    from.setDate(from.getDate() + 1);
+    params.set("until", from.toISOString().split(".")[0] + "Z");
+  }
+  const { items, error, refresh, loading } = useList<EventRow>(
+    install,
+    "/motion-events?" + params,
+    12000,
+  );
+  useEffect(() => {
+    if (!tick) return;
+    const t = setTimeout(refresh, 220);
+    return () => clearTimeout(t);
+  }, [tick, refresh]);
+  const current = items.find((e) => e.id === detail);
+  const name = (e: EventRow) =>
+    cams.find((c) => c.id === e.camera_id)?.name || "Removed camera";
+  const src = (e: EventRow) =>
+    apiPath(install, "/event-images/" + e.id + ".jpg");
+  return (
+    <section>
+      <h3>Motion history</h3>
+      <div className="tc-row" style={{ margin: "12px 0" }}>
+        {!fixed && (
+          <select
+            aria-label="Camera"
+            value={camera}
+            onChange={(e) => select(Number(e.target.value))}
+          >
+            <option value={0}>All cameras</option>
+            {cams.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        )}
+        <select
+          aria-label="Event type"
+          value={kind}
+          onChange={(e) => choose(e.target.value)}
+        >
+          <option value="">All activity</option>
+          <option value="person">Person</option>
+          <option value="motion">Motion</option>
+        </select>
+        <input
+          aria-label="Date"
+          type="date"
+          value={day}
+          onChange={(e) => date(e.target.value)}
+        />
+        <button onClick={refresh}>Refresh</button>
+      </div>
+      {error ? (
+        <div role="alert">{error}</div>
+      ) : !items.length ? (
+        <p>{loading ? "Loading…" : "No events in this period."}</p>
+      ) : (
+        <small>Showing the latest {items.length} matching events</small>
+      )}
+      <div style={{ overflow: "auto", maxHeight: fixed ? 340 : "65vh" }}>
+        {items.map((e) => (
+          <button key={e.id} className="tc-event" onClick={() => view(e.id)}>
+            {e.snapshot_file_id && (
+              <img loading="lazy" src={src(e)} alt="Event preview" />
+            )}
+            <div>
+              {name(e)} · {e.kind}
+              <br />
+              <small>{new Date(e.occurred_at).toLocaleString()}</small>
+              {!e.snapshot_file_id && e.capture_status && (
+                <div>{e.capture_status}</div>
+              )}
+            </div>
+          </button>
+        ))}
+      </div>
+      {current && (
+        <Modal
+          wide
+          title={name(current) + " · " + current.kind}
+          onClose={() => view(0)}
+        >
+          <p>{new Date(current.occurred_at).toLocaleString()}</p>
+          {current.snapshot_file_id ? (
+            <a target="_blank" rel="noreferrer" href={src(current)}>
+              <img
+                alt="Open saved snapshot"
+                style={{ width: "100%" }}
+                src={src(current)}
+              />
+            </a>
+          ) : (
+            <p>{current.capture_status || "No image saved"}</p>
+          )}
+        </Modal>
+      )}
+    </section>
+  );
+}
+function Detail({
+  c,
+  id,
+  tick,
+  onChange,
+}: {
+  c: Camera;
+  id: number;
+  tick: number;
+  onChange: (next?: Camera) => void;
+}) {
+  const [busy, working] = useState(false),
+    [error, fail] = useState(""),
+    [notice, notify] = useState(""),
+    [presets, list] = useState<{ id: string; name: string }[]>([]),
+    [name, rename] = useState(""),
+    [sensitivity, tune] = useState("");
+  const caps = c.capabilities,
+    base = "/cameras/" + c.id + "/";
+  const control = (action: string, data = {}) =>
+    request(id, base + "control", { action, ...data });
+  async function run(fn: () => Promise<any>, message = "", stop = false) {
+    if (!stop) working(true);
+    fail("");
+    notify("");
+    try {
+      await fn();
+      notify(message);
+    } catch (e: any) {
+      fail(e.message);
+    } finally {
+      if (!stop) working(false);
+    }
+  }
+  async function load() {
+    list(await control("presets"));
+  }
+  function move(direction: string) {
+    run(
+      () => request(id, base + "ptz", { direction, duration_ms: 350 }),
+      "",
+      direction === "stop",
+    );
+  }
+  const toggles = [
+    ["privacy_lens", "privacy", "Privacy"],
+    ["status_led", "led", "Status LED"],
+    ["motion_detect", "motion", "Motion detection"],
+    ["night_vision", "night", "Night vision"],
+  ];
+  return (
+    <div className="tc-detail">
+      <div className="tc-stack">
+        <Feed camera={c} install={id} detail />
+        <div className="tc-row">
+          <strong>
+            {c.model} · {c.ip}
+          </strong>
+          <button
+            disabled={busy || c.paused}
+            onClick={() =>
+              run(async () => {
+                const result = await request(id, base + "test", {});
+                onChange(result);
+                if (!result.online) throw Error("Camera offline");
+              }, "Connected")
+            }
+          >
+            Test connection
+          </button>
+        </div>
+        {c.last_seen_at && (
+          <p>Last contact {new Date(c.last_seen_at).toLocaleString()}</p>
+        )}
+        <PauseControls camera={c} installId={id} onChanged={onChange} />
+        <Timeline fixed cams={[c]} install={id} tick={tick} />
+      </div>
+      <div className="tc-stack">
+        <h3>Camera controls</h3>
+        {error && <div role="alert">{error}</div>}
+        {notice && <p role="status">{notice}</p>}
+        {caps.ptz && (
+          <>
+            <div className="tc-pad">
+              {["up", "left", "stop", "right", "down"].map((dir, i) => (
+                <button
+                  key={dir}
+                  aria-label={dir}
+                  disabled={dir !== "stop" && (busy || !c.online || c.paused)}
+                  onClick={() => move(dir)}
+                >
+                  {["↑", "←", "Stop", "→", "↓"][i]}
+                </button>
+              ))}
+            </div>
+            <div className="tc-row">
+              <strong>Positions</strong>
+              <button
+                disabled={busy || c.paused}
+                onClick={() => run(load, "Loaded camera presets")}
+              >
+                Load presets
+              </button>
+            </div>
+            {presets.map((p) => (
+              <div key={p.id} className="tc-row">
+                <button
+                  disabled={busy || c.paused}
+                  onClick={() =>
+                    run(() => control("recall", { preset_id: p.id }))
+                  }
+                >
+                  {p.name || p.id}
+                </button>
+                <button
+                  disabled={busy || c.paused}
+                  onClick={() => {
+                    if (confirm("Delete this preset?"))
+                      run(async () => {
+                        await control("delete", { preset_id: p.id });
+                        await load();
+                      });
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            ))}
+            <div className="tc-row">
+              <input
+                style={{ flex: 1, minWidth: 100 }}
+                aria-label="Preset name"
+                placeholder="Position name"
+                value={name}
+                onChange={(e) => rename(e.target.value)}
+              />
+              <button
+                disabled={!name.trim() || busy || c.paused}
+                onClick={() =>
+                  run(async () => {
+                    await control("save", { name });
+                    rename("");
+                    await load();
+                  }, "Position saved")
+                }
+              >
+                Save
+              </button>
+            </div>
+          </>
+        )}
+        <div>
+          {toggles
+            .filter(([cap]) => caps[cap])
+            .map(([cap, action, label]) => (
+              <div key={cap} className="tc-row tc-line">
+                <strong>{label}</strong>
+                {(action === "night"
+                  ? ["auto", "on", "off"]
+                  : ["on", "off"]
+                ).map((mode) => (
+                  <button
+                    key={mode}
+                    aria-label={label + " " + mode}
+                    disabled={busy || !c.online}
+                    onClick={() =>
+                      run(
+                        () =>
+                          control(action, {
+                            mode,
+                            enabled: mode === "on",
+                            sensitivity,
+                          }),
+                        label + " set to " + mode,
+                      )
+                    }
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+            ))}
+          {caps.motion_detect && (
+            <label className="tc-row tc-line">
+              Sensitivity when enabling motion
+              <select
+                value={sensitivity}
+                onChange={(e) => tune(e.target.value)}
+              >
+                <option value="">Unchanged</option>
+                <option>low</option>
+                <option>medium</option>
+                <option>high</option>
+              </select>
+            </label>
+          )}
+        </div>
+        <p>
+          Pause stops Apteva previews and events. Use Privacy to close the
+          camera lens on supported models.
+        </p>
       </div>
     </div>
   );
 }
-
-// ─── add modal ──────────────────────────────────────────────────────
-
 function AddCameraModal({
   installId,
   onClose,
   onAdded,
-}: { installId: number; onClose: () => void; onAdded: () => void }) {
+}: {
+  installId: number;
+  onClose: () => void;
+  onAdded: () => void;
+}) {
   const [name, setName] = useState("");
   const [ip, setIp] = useState("");
   const [room, setRoom] = useState("");
@@ -405,7 +730,13 @@ function AddCameraModal({
       const r = await fetch(apiPath(installId, "/cameras"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, ip, room, username: user, password: pass }),
+        body: JSON.stringify({
+          name,
+          ip,
+          room,
+          username: user,
+          password: pass,
+        }),
       });
       if (!r.ok) throw new Error(await r.text());
       onAdded();
@@ -419,18 +750,45 @@ function AddCameraModal({
   return (
     <Modal title="Add camera" onClose={onClose}>
       <div className="space-y-3">
-        <Field label="Name"      value={name} onChange={setName}     placeholder="Front porch" />
-        <Field label="Room"      value={room} onChange={setRoom}     placeholder="Outside" />
-        <Field label="IP address"value={ip}   onChange={setIp}       placeholder="192.168.1.42" />
-        <Field label="Username"  value={user} onChange={setUser}     placeholder="Camera Account user" />
-        <Field label="Password"  value={pass} onChange={setPass}     type="password" />
+        <Field
+          label="Name"
+          value={name}
+          onChange={setName}
+          placeholder="Front porch"
+        />
+        <Field
+          label="Room"
+          value={room}
+          onChange={setRoom}
+          placeholder="Outside"
+        />
+        <Field
+          label="IP address"
+          value={ip}
+          onChange={setIp}
+          placeholder="192.168.1.42"
+        />
+        <Field
+          label="Username"
+          value={user}
+          onChange={setUser}
+          placeholder="Local camera username"
+        />
+        <Field
+          label="Password"
+          value={pass}
+          onChange={setPass}
+          type="password"
+        />
         <p className="text-xs text-text-dim">
-          Use the <strong>Camera Account</strong> credentials set in the Tapo mobile app
-          (<em>Settings → Advanced Settings → Camera Account</em>) — not your TP-Link cloud login.
+          Enable Third-Party Compatibility in Tapo. Enter the dedicated local
+          camera credentials here. Never use your cloud password.
         </p>
         {err && <div className="text-sm text-error">{err}</div>}
         <div className="flex gap-2 justify-end pt-2">
-          <button className="px-3 py-1 text-sm" onClick={onClose}>Cancel</button>
+          <button className="px-3 py-1 text-sm" onClick={onClose}>
+            Cancel
+          </button>
           <button
             className="bg-accent text-bg px-3 py-1 rounded text-sm disabled:opacity-50"
             onClick={submit}
@@ -444,167 +802,15 @@ function AddCameraModal({
   );
 }
 
-// ─── detail modal ───────────────────────────────────────────────────
-
-function CameraDetail({
-  camera,
-  installId,
-  latestEvent,
-  onClose,
-  onChanged,
-}: {
-  camera: Camera;
-  installId: number;
-  latestEvent?: MotionEvent;
-  onClose: () => void;
-  onChanged: (camera?: Camera) => void;
-}) {
-  const [events, setEvents] = useState<MotionEvent[]>([]);
-  const [busy, setBusy] = useState(false);
-  const caps = camera.capabilities;
-
-  useEffect(() => {
-    fetch(apiPath(installId, `/motion-events?camera_id=${camera.id}&limit=20`))
-      .then((r) => r.json())
-      .then(setEvents)
-      .catch(() => {});
-  }, [camera.id, installId]);
-
-  useEffect(() => {
-    if (!latestEvent || latestEvent.camera_id !== camera.id) return;
-    setEvents((prev) => {
-      const exists = prev.some((event) =>
-        event.id === latestEvent.id ||
-        (event.occurred_at === latestEvent.occurred_at && event.kind === latestEvent.kind),
-      );
-      if (exists) return prev;
-      return [latestEvent, ...prev].slice(0, 20);
-    });
-  }, [camera.id, latestEvent]);
-
-  const ptz = async (direction: string) => {
-    setBusy(true);
-    try {
-      await fetch(apiPath(installId, `/cameras/${camera.id}/ptz`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ direction, duration_ms: 400 }),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal title={camera.name} onClose={onClose} wide>
-      <div className="grid gap-4 lg:grid-cols-[minmax(320px,1.2fr)_minmax(260px,0.8fr)]">
-        <div>
-          <div className="aspect-video bg-black rounded overflow-hidden">
-            {camera.paused ? (
-              <div className="flex items-center justify-center h-full text-text-dim">paused</div>
-            ) : camera.online ? (
-              <div className="w-full h-full flex items-center justify-center text-text-dim">
-                <CameraImage camera={camera} installId={installId} refreshMs={250} />
-              </div>
-            ) : (
-              <div className="flex items-center justify-center h-full text-text-dim">offline</div>
-            )}
-          </div>
-          {caps.ptz && (
-            <div className="grid grid-cols-3 gap-1 mt-3 max-w-[180px] mx-auto select-none">
-              <span />
-              <PTZBtn label="↑" onClick={() => ptz("up")}    busy={busy} />
-              <span />
-              <PTZBtn label="←" onClick={() => ptz("left")}  busy={busy} />
-              <PTZBtn label="·" onClick={() => ptz("stop")}  busy={busy} />
-              <PTZBtn label="→" onClick={() => ptz("right")} busy={busy} />
-              <span />
-              <PTZBtn label="↓" onClick={() => ptz("down")}  busy={busy} />
-              <span />
-            </div>
-          )}
-        </div>
-
-        <div className="space-y-3 text-sm">
-          <div className="flex items-start gap-2">
-            <div className="text-text-dim flex-1 min-w-0">
-              {camera.model} · fw {camera.firmware} · {camera.ip}
-            </div>
-            {camera.paused && (
-              <span className="text-xs border border-border rounded px-2 py-0.5">Paused</span>
-            )}
-          </div>
-          <PauseControls camera={camera} installId={installId} onChanged={onChanged} />
-          <Toggles camera={camera} installId={installId} onChanged={onChanged} />
-          <div>
-            <div className="text-xs text-text-dim mb-1">Recent motion</div>
-            <div className="border border-border rounded max-h-64 overflow-auto">
-              {events.length === 0 && (
-                <div className="text-text-dim text-xs p-3">No events in the cache.</div>
-              )}
-              {events.map((e) => (
-                <div key={e.id} className="px-3 py-2 border-b border-border last:border-b-0 flex items-center gap-2">
-                  <span className="text-xs text-text-dim w-32">
-                    {new Date(e.occurred_at).toLocaleString()}
-                  </span>
-                  <span className="text-xs">{e.kind}</span>
-                  {e.source && (
-                    <span className="text-[11px] text-text-dim">{e.source}</span>
-                  )}
-                  {e.snapshot_file_id && (
-                    <a
-                      className="text-xs text-accent ml-auto"
-                      href={`/api/apps/storage/files/${e.snapshot_file_id}/raw`}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      view
-                    </a>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-function Toggles({
-  camera,
-  installId,
-  onChanged,
-}: { camera: Camera; installId: number; onChanged: (camera?: Camera) => void }) {
-  const post = async (path: string, body: any) => {
-    await fetch(apiPath(installId, `/cameras/${camera.id}/${path}`), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    onChanged();
-  };
-  // The simple toggles (privacy / led / motion) are surfaced through
-  // the MCP tools; the panel doesn't replicate every server route. A
-  // future iteration will add a /toggles endpoint and wire it here.
-  return (
-    <div className="text-xs text-text-dim space-y-1">
-      <div>privacy lens: {camera.capabilities.privacy_lens ? "supported" : "—"}</div>
-      <div>siren: {camera.capabilities.siren ? "supported" : "—"}</div>
-      <div>night vision: {camera.capabilities.night_vision ? "supported" : "—"}</div>
-      <div>motion detect: {camera.capabilities.motion_detect ? "supported" : "—"}</div>
-      <div className="pt-1 italic">
-        Trigger toggles via the agent (privacy_set, led_set, motion_detection_set).
-      </div>
-    </div>
-  );
-}
-
 function PauseControls({
   camera,
   installId,
   onChanged,
-}: { camera: Camera; installId: number; onChanged: (camera?: Camera) => void }) {
+}: {
+  camera: Camera;
+  installId: number;
+  onChanged: (camera?: Camera) => void;
+}) {
   const [privacy, setPrivacy] = useState(false);
   const [disableMotion, setDisableMotion] = useState(false);
   const [privacyOff, setPrivacyOff] = useState(false);
@@ -620,13 +826,21 @@ function PauseControls({
       const body = camera.paused
         ? { privacy_off: privacyOff, restore_motion: restoreMotion }
         : { privacy, disable_motion: disableMotion };
-      const r = await fetch(apiPath(installId, `/cameras/${camera.id}/${path}`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(
+        apiPath(installId, `/cameras/${camera.id}/${path}`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
       if (!r.ok) throw new Error(await r.text());
       const out = await r.json();
+      setErr(
+        (out.warnings || []).length
+          ? "Apteva updated. Device changes failed: " + out.warnings.join(" · ")
+          : "",
+      );
       onChanged(out.camera);
     } catch (e: any) {
       setErr(e.message);
@@ -636,10 +850,12 @@ function PauseControls({
   };
 
   return (
-    <div className="border border-border rounded p-3 space-y-2">
-      <div className="flex items-center gap-2">
+    <div className="tc-box space-y-2" style={{ padding: 14 }}>
+      <div className="tc-row">
         <div className="flex-1 text-xs text-text-dim">
-          {camera.paused ? "Apteva is not fetching images or watching events." : "Pause Apteva image and event activity for this camera."}
+          {camera.paused
+            ? "Apteva is not fetching images or watching events."
+            : "Pause Apteva image and event activity for this camera."}
         </div>
         <button
           className="bg-accent text-bg px-3 py-1 rounded text-sm disabled:opacity-50"
@@ -650,17 +866,33 @@ function PauseControls({
         </button>
       </div>
       {camera.paused ? (
-        <div className="grid gap-1 text-xs text-text-dim sm:grid-cols-2">
-          <Check label="Turn privacy off" checked={privacyOff} onChange={setPrivacyOff} />
-          <Check label="Restore motion detection" checked={restoreMotion} onChange={setRestoreMotion} />
+        <div className="tc-row">
+          <Check
+            label="Turn privacy off"
+            checked={privacyOff}
+            onChange={setPrivacyOff}
+          />
+          <Check
+            label="Restore motion detection"
+            checked={restoreMotion}
+            onChange={setRestoreMotion}
+          />
         </div>
       ) : (
-        <div className="grid gap-1 text-xs text-text-dim sm:grid-cols-2">
-          <Check label="Turn privacy on" checked={privacy} onChange={setPrivacy} />
-          <Check label="Disable motion detection" checked={disableMotion} onChange={setDisableMotion} />
+        <div className="tc-row">
+          <Check
+            label="Turn privacy on"
+            checked={privacy}
+            onChange={setPrivacy}
+          />
+          <Check
+            label="Disable motion detection"
+            checked={disableMotion}
+            onChange={setDisableMotion}
+          />
         </div>
       )}
-      {err && <div className="text-xs text-error">{err}</div>}
+      {err && <div role="alert">{err}</div>}
     </div>
   );
 }
@@ -669,9 +901,13 @@ function Check({
   label,
   checked,
   onChange,
-}: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
   return (
-    <label className="flex items-center gap-2">
+    <label className="tc-row">
       <input
         type="checkbox"
         checked={checked}
@@ -681,24 +917,19 @@ function Check({
     </label>
   );
 }
-
-// ─── small primitives ──────────────────────────────────────────────
-
-function PTZBtn({ label, onClick, busy }: { label: string; onClick: () => void; busy: boolean }) {
-  return (
-    <button
-      className="bg-bg-elev border border-border rounded h-10 hover:border-accent disabled:opacity-50"
-      onClick={onClick}
-      disabled={busy}
-    >
-      {label}
-    </button>
-  );
-}
-
 function Field({
-  label, value, onChange, placeholder, type = "text",
-}: { label: string; value: string; onChange: (s: string) => void; placeholder?: string; type?: string }) {
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "text",
+}: {
+  label: string;
+  value: string;
+  onChange: (s: string) => void;
+  placeholder?: string;
+  type?: string;
+}) {
   return (
     <label className="block">
       <div className="text-xs text-text-dim mb-1">{label}</div>
@@ -710,28 +941,5 @@ function Field({
         onChange={(e) => onChange(e.target.value)}
       />
     </label>
-  );
-}
-
-function Modal({
-  title, onClose, children, wide,
-}: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
-  return (
-    <div
-      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
-      onClick={onClose}
-    >
-      <div
-        className="bg-bg border border-border rounded-lg p-4 max-h-[90vh] overflow-auto"
-        style={{ width: wide ? "min(960px, calc(100vw - 32px))" : "min(420px, calc(100vw - 32px))" }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center mb-3">
-          <h3 className="text-base font-medium flex-1">{title}</h3>
-          <button className="text-text-dim hover:text-text" onClick={onClose}>×</button>
-        </div>
-        {children}
-      </div>
-    </div>
   );
 }

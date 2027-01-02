@@ -1,16 +1,4 @@
-// snapshot.go — frame grab via the `ffmpeg` sibling app.
-//
-// TP-Link's secure_passthrough firmware closed the legacy
-// /onvif/snapshot path (silent EOF), so the only reliable way to
-// take a still on a current C-series Tapo is "open the RTSP stream
-// and decode one frame". Rather than bundle ffmpeg into this app
-// (which would balloon the binary and complicate cross-platform
-// installs), we delegate to the `ffmpeg` app's `ffmpeg_grab_frame`
-// MCP tool. tapo declares ffmpeg as an optional dep so installs
-// without it still get the rest of the camera surface (PTZ, LED,
-// privacy, motion polling) — only snapshot fails with a clear
-// "install the ffmpeg app" error.
-
+// Single-frame fallback for installs with a separate FFmpeg app.
 package main
 
 import (
@@ -27,11 +15,11 @@ import (
 // Returns a clear, actionable error when ffmpeg isn't installed —
 // the platform's CallApp surface conveys "no such app" via an error
 // string so we can rewrite it for the operator.
-func snapshotViaFfmpegApp(ctx *sdk.AppCtx, cli *Client) ([]byte, error) {
+func snapshotViaFfmpegApp(ctx *sdk.AppCtx, cli *Client, quality string) ([]byte, error) {
 	if ctx == nil || ctx.PlatformAPI() == nil {
 		return nil, errors.New("snapshot: platform unavailable")
 	}
-	rtspURL := cli.RTSPURL("hd")
+	rtspURL := cli.RTSPURL(quality)
 	var out struct {
 		BytesBase64 string `json:"bytes_base64"`
 		SizeBytes   int    `json:"size_bytes"`
@@ -46,10 +34,9 @@ func snapshotViaFfmpegApp(ctx *sdk.AppCtx, cli *Client) ([]byte, error) {
 		if strings.Contains(msg, "not installed") ||
 			strings.Contains(msg, "not found") ||
 			strings.Contains(msg, "no such app") {
-			return nil, errors.New("snapshot requires the ffmpeg app — install it from the marketplace " +
-				"(or set keep_working_copy on the camera and grab frames externally with ffplay/VLC)")
+			return nil, errors.New("install FFmpeg locally or bind the FFmpeg app")
 		}
-		return nil, fmt.Errorf("snapshot: %w", err)
+		return nil, errors.New("frame capture failed, check camera and RTSP settings")
 	}
 	if out.BytesBase64 == "" {
 		return nil, errors.New("snapshot: ffmpeg returned empty payload")

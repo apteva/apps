@@ -10,41 +10,41 @@
 //
 // Wire shape (secure_passthrough — current):
 //
-//   1. POST https://{ip}/  with cnonce  → -40413 envelope carrying
-//      RSA pubkey + server nonce + device_confirm proof
+//  1. POST https://{ip}/  with cnonce  → -40413 envelope carrying
+//     RSA pubkey + server nonce + device_confirm proof
 //
-//      device_confirm = sha256(cnonce + hashedPwd + nonce).hex.upper +
-//                       nonce + cnonce
+//     device_confirm = sha256(cnonce + hashedPwd + nonce).hex.upper +
+//     nonce + cnonce
 //
-//      Try hashedPwd = sha256(password) first, fall back to md5 — the
-//      camera advertises which by which proof it returns.
+//     Try hashedPwd = sha256(password) first, fall back to md5 — the
+//     camera advertises which by which proof it returns.
 //
-//   2. POST https://{ip}/  with digest_passwd =
-//        sha256(hashedPwd + cnonce + nonce).hex.upper + cnonce + nonce
-//      → { "result":{ "stok":<token>, "start_seq":<int>, ... }, "error_code":0 }
+//  2. POST https://{ip}/  with digest_passwd =
+//     sha256(hashedPwd + cnonce + nonce).hex.upper + cnonce + nonce
+//     → { "result":{ "stok":<token>, "start_seq":<int>, ... }, "error_code":0 }
 //
-//   3. Derive AES-128 key + IV:
-//        hashedKey = sha256(cnonce + hashedPwd + nonce).hex.upper
-//        lsk = sha256("lsk" + cnonce + nonce + hashedKey)[:16]
-//        ivb = sha256("ivb" + cnonce + nonce + hashedKey)[:16]
+//  3. Derive AES-128 key + IV:
+//     hashedKey = sha256(cnonce + hashedPwd + nonce).hex.upper
+//     lsk = sha256("lsk" + cnonce + nonce + hashedKey)[:16]
+//     ivb = sha256("ivb" + cnonce + nonce + hashedKey)[:16]
 //
-//   4. Per request to /stok={stok}/ds, wrap the inner JSON in:
-//        ciphertext = AES-128-CBC(lsk, ivb, pkcs7-pad(json))
-//        envelope   = {"method":"securePassthrough",
-//                      "params":{"request": base64(ciphertext)}}
-//        Headers:
-//          Seq:      <seq>            (incremented per request)
-//          Tapo_tag: sha256(sha256(hashedPwd + cnonce).hex.upper +
-//                           json(envelope) + str(seq)).hex.upper
-//      Decrypt the response.params.response field with the same
-//      lsk/ivb to recover the inner JSON.
+//  4. Per request to /stok={stok}/ds, wrap the inner JSON in:
+//     ciphertext = AES-128-CBC(lsk, ivb, pkcs7-pad(json))
+//     envelope   = {"method":"securePassthrough",
+//     "params":{"request": base64(ciphertext)}}
+//     Headers:
+//     Seq:      <seq>            (incremented per request)
+//     Tapo_tag: sha256(sha256(hashedPwd + cnonce).hex.upper +
+//     json(envelope) + str(seq)).hex.upper
+//     Decrypt the response.params.response field with the same
+//     lsk/ivb to recover the inner JSON.
 //
 // Notes:
-//   * TLS verification disabled — self-signed internal CN. LAN-only.
-//   * AES-CBC reuses (key, iv) per request, by protocol design. The
+//   - TLS verification disabled — self-signed internal CN. LAN-only.
+//   - AES-CBC reuses (key, iv) per request, by protocol design. The
 //     Tapo_tag (HMAC-flavoured proof) is what makes per-request
 //     auth work despite the static IV.
-//   * Method names below are the camera-facing strings — keep them.
+//   - Method names below are the camera-facing strings — keep them.
 package main
 
 import (
@@ -62,9 +62,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -74,13 +76,13 @@ import (
 // e.g. ptz_move asserts caps.PTZ.
 type Capabilities struct {
 	PTZ          bool `json:"ptz"`
-	PrivacyLens  bool `json:"privacy_lens"`  // physical motorised cover
+	PrivacyLens  bool `json:"privacy_lens"` // physical motorised cover
 	Siren        bool `json:"siren"`
 	NightVision  bool `json:"night_vision"`
 	StatusLED    bool `json:"status_led"`
 	MotionDetect bool `json:"motion_detect"`
-	BabyCry      bool `json:"baby_cry"`      // person+sound classifier on C2xx
-	OnvifPort    int  `json:"onvif_port"`    // 0 if not detected
+	BabyCry      bool `json:"baby_cry"`   // person+sound classifier on C2xx
+	OnvifPort    int  `json:"onvif_port"` // 0 if not detected
 }
 
 // Client is one camera's session. Holds the stok + AES key/IV +
@@ -90,6 +92,7 @@ type Client struct {
 	Username string
 	Password string
 
+	move      atomic.Uint64
 	mu        sync.Mutex
 	stok      string
 	expiry    time.Time
@@ -532,15 +535,16 @@ func (c *Client) ProbeCapabilities() (*Capabilities, error) {
 // degrees, as a string — the camera rotates toward that compass
 // heading by one step.
 //
-//   right (clockwise)         = 0
-//   up    (vertical up)       = 90
-//   left  (counter-clockwise) = 180
-//   down  (vertical down)     = 270
+//	right (clockwise)         = 0
+//	up    (vertical up)       = 90
+//	left  (counter-clockwise) = 180
+//	down  (vertical down)     = 270
 //
 // durationMs is honoured by issuing additional steps until elapsed,
 // then a `stop`. Each step is small (~10° on C200/C210) so a 500ms
 // pulse usually means 1–2 calls.
 func (c *Client) PTZMoveDirection(dir string, durationMs int) error {
+	generation := c.move.Add(1)
 	if strings.EqualFold(dir, "stop") {
 		_, err := c.call(map[string]any{
 			"method": "do",
@@ -564,7 +568,7 @@ func (c *Client) PTZMoveDirection(dir string, durationMs int) error {
 		durationMs = 5000
 	}
 	deadline := time.Now().Add(time.Duration(durationMs) * time.Millisecond)
-	for {
+	for c.move.Load() == generation {
 		if _, err := c.call(map[string]any{
 			"method": "do",
 			"motor": map[string]any{
@@ -745,9 +749,9 @@ func (c *Client) SirenTrigger(seconds int) error {
 		"method": "do",
 		"msg_alarm": map[string]any{
 			"manual_msg_alarm": map[string]any{
-				"action":      "start",
-				"alarm_type":  "siren",
-				"alarm_mode":  []string{"sound", "light"},
+				"action":     "start",
+				"alarm_type": "siren",
+				"alarm_mode": []string{"sound", "light"},
 			},
 		},
 	})
@@ -788,7 +792,7 @@ func (c *Client) ListMotionEvents(since time.Time) ([]MotionEvent, error) {
 		params["start_time"] = strconv.FormatInt(since.Unix(), 10)
 	}
 	resp, err := c.call(map[string]any{
-		"method":  "get",
+		"method":   "get",
 		"playback": params,
 	})
 	if err != nil {
@@ -821,53 +825,6 @@ func (c *Client) ListMotionEvents(since time.Time) ([]MotionEvent, error) {
 	return out, nil
 }
 
-// SnapshotURL returns a direct ONVIF-style snapshot URL for the
-// camera. Tapos expose this on port 2020 by default with HTTP basic
-// auth using the camera-account credentials. Falls back to the legacy
-// `https://{ip}/cgi-bin/snapshot.cgi` route if the ONVIF port isn't
-// listening — but we don't probe for that here; the caller handles
-// the fallback if the GET 404s.
-func (c *Client) SnapshotURL() string {
-	return fmt.Sprintf(
-		"http://%s:%s@%s:2020/onvif/snapshot",
-		c.Username, c.Password, c.IP,
-	)
-}
-
-// FetchSnapshot grabs a JPEG from the snapshot URL and returns the raw
-// bytes. 5s timeout — if the camera is overloaded, fail fast and let
-// the caller retry.
-func (c *Client) FetchSnapshot() ([]byte, error) {
-	httpc := &http.Client{Timeout: 5 * time.Second}
-	resp, err := httpc.Get(c.SnapshotURL())
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		// Try the alternate CGI endpoint with stok auth.
-		c.mu.Lock()
-		if err := c.ensureSession(); err != nil {
-			c.mu.Unlock()
-			return nil, err
-		}
-		stok := c.stok
-		c.mu.Unlock()
-		alt := fmt.Sprintf("https://%s/stok=%s/ds/snapshot.jpg", c.IP, stok)
-		req, _ := http.NewRequest("GET", alt, nil)
-		resp2, err := c.httpc.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp2.Body.Close()
-		if resp2.StatusCode != 200 {
-			return nil, fmt.Errorf("snapshot: %d (camera may not expose ONVIF on :2020)", resp.StatusCode)
-		}
-		return io.ReadAll(resp2.Body)
-	}
-	return io.ReadAll(resp.Body)
-}
-
 // RTSPURL returns the camera's RTSP stream URL. quality must be
 // "hd" (stream1) or "sd" (stream2). Credentials are embedded — caller
 // is responsible for not leaking these.
@@ -876,10 +833,7 @@ func (c *Client) RTSPURL(quality string) string {
 	if strings.ToLower(quality) == "sd" {
 		stream = "stream2"
 	}
-	return fmt.Sprintf(
-		"rtsp://%s:%s@%s:554/%s",
-		c.Username, c.Password, c.IP, stream,
-	)
+	return (&url.URL{Scheme: "rtsp", User: url.UserPassword(c.Username, c.Password), Host: c.IP + ":554", Path: "/" + stream}).String()
 }
 
 // ─── KLAP scaffold ──────────────────────────────────────────────────

@@ -2,10 +2,10 @@ schema: apteva-app/v1
 
 name: tapo
 display_name: Tapo Cameras
-version: 0.3.9
+version: 0.6.0
 description: |
   Local-LAN control of TP-Link Tapo cameras. Pan/tilt/zoom, snapshots,
-  RTSP streams, app-level pause, motion events, privacy + LED + night-mode toggles,
+  Shared live video, app-level pause, motion events, privacy + LED + night-mode toggles,
   presets. Talks the camera's HTTPS JSON-RPC protocol directly — no
   cloud round-trips.
 
@@ -35,9 +35,13 @@ requires:
     - platform.apps.call
   integrations: []
   apps:
+    - name: storage
+      optional: true
+      reason: Save private motion images and read event thumbnails.
     - name: ffmpeg
+      optional: true
       version: ">=0.1.0"
-      reason: "Snapshots and the browser live view ask the ffmpeg app to grab frames from the camera's RTSP stream."
+      reason: "Fallback frame capture when no local ffmpeg executable is available."
 
 provides:
   http_routes:
@@ -52,7 +56,7 @@ provides:
     - { name: cameras_resume,         description: "Resume a paused camera. Args: id, privacy_off?, restore_motion?." }
     - { name: cameras_remove,         description: "Delete a camera registration. Args: id." }
     - { name: snapshot_capture,       description: "Grab a still frame from the camera. Args: id, save_to_storage? (default false). When save_to_storage=true, returns the storage app file_id; otherwise base64 JPEG." }
-    - { name: stream_get_url,         description: "Mint a streaming URL the agent can hand out. Args: id, quality? (hd|sd, default hd), protocol? (rtsp|hls, default rtsp)." }
+    - { name: stream_get_url,         description: "Create a temporary authenticated MJPEG link. Args: id, quality? (hd|sd), ttl_seconds? (1–86400)." }
     - { name: ptz_move,               description: "Pan/tilt the camera. Args: id, direction (up|down|left|right|stop) and duration_ms?, OR pan_degrees + tilt_degrees for absolute moves." }
     - { name: ptz_calibrate,          description: "Recenter the camera (factory zero). Args: id." }
     - { name: ptz_preset_save,        description: "Save the current pose as a named preset. Args: id, name." }
@@ -73,9 +77,9 @@ provides:
   ui_components:
     # Inline live-snapshot tile the agent can attach to chat messages
     # via respond(components=[{app:"tapo", name:"camera-tile", props:{camera_id:N}}]).
-    # Auto-refreshes every 5s, click opens the detail view.
+    # Refreshes visible previews and expands into a live viewer.
     - name: camera-tile
-      entry: /ui/CameraTile.mjs
+      entry: /ui/CameraCard.mjs
       slots:
         - chat.message_attachment
       props_schema:
@@ -91,10 +95,23 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: tapo/v0.6.0
     entry: mcp/tapo
   port: 8080
   health_check: /health
+  artifacts:
+    linux-amd64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-linux-amd64.tar.gz
+      sha256: 1538ad76f3c1fd1ca7cde667281406b2c971f40c8bd2e13b2ff4b363c5b58f41
+    linux-arm64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-linux-arm64.tar.gz
+      sha256: 2324819c86bf1fb19d899f153be1604eb5d225abe77ba0da8c1654dfdd4613f2
+    darwin-arm64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-darwin-arm64.tar.gz
+      sha256: 5826b576611f384e5da8a627e6ef3d6f21a567683de14a400357821364ff3790
+    darwin-amd64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-darwin-amd64.tar.gz
+      sha256: d3a77a88bfc190f5466f89bcfa8378604f436c039c0153c018f6a1d661d90e39
 
 db:
   driver: sqlite
@@ -119,9 +136,9 @@ config_schema:
     label: Stream URL TTL (seconds)
     description: Default expiry for URLs returned by stream_get_url. Override per-call via the ttl_seconds arg.
   - name: shared_secret
-    type: text
+    type: secret
     default: ""
     label: Credential encryption secret
-    description: Optional 32-byte base64 secret used to AES-GCM encrypt camera passwords at rest. If empty, passwords are stored plaintext in the app's private DB — fine for trusted hosts; set this on shared infra.
+    description: Base64-encoded 32-byte key required for new cameras unless APTEVA_SECRET is set. Keep this key stable and backed up. Existing plaintext rows are encrypted on startup when configured.
 
 upgrade_policy: auto-patch
