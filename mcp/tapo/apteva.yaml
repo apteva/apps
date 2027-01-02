@@ -99,6 +99,19 @@ runtime:
     entry: mcp/tapo
   port: 8080
   health_check: /health
+  artifacts:
+    linux-amd64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-linux-amd64.tar.gz
+      sha256: 1538ad76f3c1fd1ca7cde667281406b2c971f40c8bd2e13b2ff4b363c5b58f41
+    linux-arm64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-linux-arm64.tar.gz
+      sha256: 2324819c86bf1fb19d899f153be1604eb5d225abe77ba0da8c1654dfdd4613f2
+    darwin-arm64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-darwin-arm64.tar.gz
+      sha256: 5826b576611f384e5da8a627e6ef3d6f21a567683de14a400357821364ff3790
+    darwin-amd64:
+      url: https://github.com/apteva/apps/releases/download/tapo%2Fv0.6.0/tapo-v0.6.0-darwin-amd64.tar.gz
+      sha256: d3a77a88bfc190f5466f89bcfa8378604f436c039c0153c018f6a1d661d90e39
 
 db:
   driver: sqlite
