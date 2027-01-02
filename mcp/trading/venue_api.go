@@ -471,6 +471,7 @@ func venueTool(internal bool) sdk.Tool {
 		for _, k := range []string{"mode", "start", "end", "data", "message"} {
 			props[k] = map[string]any{"type": "string"}
 		}
+		props["spot_terms"] = map[string]any{"type": "boolean"}
 		props["hour_turnover"] = map[string]any{"type": "boolean"}
 		props["keys"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		props["skip"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}

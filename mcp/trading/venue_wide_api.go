@@ -117,16 +117,19 @@ func wideAction(db *sql.DB, pid, action string, args map[string]any) (any, error
 		if !enabled {
 			return nil, errors.New("following every market is off")
 		}
+		reply := map[string]any{}
 		if enabled, _ := args["hour_turnover"].(bool); enabled {
 			if len(keys) > 16 {
 				return nil, errors.New("hourly turnover allows up to 16 markets")
 			}
-			turnover := f.hourTurnover(keys, time.Now())
-			blob, err := sealPaper(f.check(context.Background(), keys))
-			return map[string]any{"data": base64.StdEncoding.EncodeToString(blob), "turnover": turnover}, err
+			reply["turnover"] = f.hourTurnover(keys, time.Now())
+		}
+		if enabled, _ := args["spot_terms"].(bool); enabled {
+			reply["terms"] = f.gapTerms(keys)
 		}
 		blob, err := sealPaper(f.check(context.Background(), keys))
-		return map[string]any{"data": base64.StdEncoding.EncodeToString(blob)}, err
+		reply["data"] = base64.StdEncoding.EncodeToString(blob)
+		return reply, err
 	}
 	return nil, errors.New("invalid action")
 }

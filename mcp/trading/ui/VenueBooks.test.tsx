@@ -143,3 +143,27 @@ test("depth test uses separate controls and reports discovery",async()=>{
  await click("Resume €1,000 paper test");
  expect(posts).toEqual([{action:"depth_gap_auto_stop"},{action:"depth_gap_auto_start"}]);
 });
+
+test("execution comparison shows both paper ledgers and controls the pair", async()=>{
+ const posts:any[]=[];
+ const pair=(enabled:boolean)=>Object.fromEntries(["standard","conservative"].map((k,i)=>[k,{...auto,enabled,since:at,open:[],done:[],
+   euro:{start:at,end:"2026-01-31T00:00:00Z",period:1,target_eur:200,usd_per_eur:1.155,equity_eur:1020-i,open_eur:0,realized_eur:20-i,
+     current:{closed:1,wins:1,net_eur:20-i,costs_eur:4},remaining_eur:180+i,stress_25_eur:19-i}}]));
+ let enabled=true;
+ const api=(async(method:string,path:string,params:any,body:any)=>{
+   if(method==="POST"){posts.push(body);enabled=body.action.endsWith("_start");return pair(enabled)}
+   return params.action==="gap_comparison"?pair(enabled):reply(params.action)
+ }) as any;
+ const node=document.createElement("div");document.body.append(node);root=createRoot(node);
+ await act(async()=>{root.render(<VenueBooks api={api} research/>)});
+ const click=async(label:string)=>act(async()=>{
+   const btn=Array.from(node.querySelectorAll("button")).find(b=>b.textContent===label);
+   expect(btn).toBeDefined();btn!.click();
+ });
+ await click("Compare execution");
+ expect(node.textContent).toContain("€180.00");
+ expect(node.textContent).toContain("€181.00");
+ await click("Stop both paper tests");
+ await click("Resume both paper tests");
+ expect(posts).toEqual([{action:"gap_comparison_stop"},{action:"gap_comparison_start"}]);
+});

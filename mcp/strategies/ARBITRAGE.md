@@ -170,3 +170,33 @@ Use the **€1,000 depth test** tab or the actions `depth_gap_auto_start`, `dept
 The scanner pairs KuCoin and Bitget USDT spot listings, revisits positive routes and rotates discovery slots through the remaining coins. It requests up to eight paired books per sweep. A shared active network must have matching token addresses and a quoted withdrawal cost. USDT must have a priced return route. Orders must fit the current executable depth within 0.6% per leg and 20% of the smaller completed hour of turnover. Positive net must persist through ten minutes and another minute for confirmation. A missing or failed observation breaks the sequence. Each venue starts with half the converted balance less its fee-token reserve. Each transfer locks 110% of its planned size until the cash returns.
 
 The score uses a fixed launch EUR/USD rate, 0.2% each way for conversion and $10 per exchange in simulated KCS and BGB with 0.2% conversion allowances. Venue fees model a 20% discount on 30 bp at KuCoin and 10 bp at Bitget plus replacement costs. No exchange account settings change. The 30-day score includes reserve price changes and completed trades. Equity also includes unsettled paper gains and losses. Taxes, personal banking charges and actual transfer delays are unknown. The account charges its initial conversion and estimated liquidation allowance once across continuous periods.
+
+## Comparing price-gap execution
+
+Use Compare execution in the arbitrage paper panel. The paired controls send
+`gap_comparison_start` or `gap_comparison_stop`. Read both ledgers with
+`gap_comparison`. These actions never place broker orders. Resuming preserves
+the original start, closed results and calendar of successive 30-day periods.
+Each account starts with €1,000 split equally between KuCoin, Bitget, Gate and
+HTX. Both report the remaining amount to €200 in the current period, with open
+positions shown separately. Allow 20 basis points on entry to USDT and on
+liquidation, once per account. The EUR launch rate is fixed. Taxes, bank fees,
+unrecoverable transfers and private fee discounts are excluded.
+
+The accounts read the same sweep. Each checks both sides of each eligible
+USDT spot route, contract identity, an open return path, available funds and
+a maximum 60 basis points of book impact per leg. The scanner can select a
+smaller order down to $50. Standard uses displayed depth. Conservative uses
+half of each level and adds 25 basis points per side to execution costs.
+KuCoin uses public fee classes, Bitget and Gate use public symbol rates and
+HTX uses a 20 basis point estimate. Missing symbol terms block trial entries.
+Network costs use published withdrawal quotes, with the existing outbound
+allowance of $5 on Ethereum or $1.50 elsewhere when missing. A priced return
+is mandatory. Actual fills and withdrawal times remain uncertain.
+
+New automatic gap books retain prior consumption by market, side and price
+throughout each round. Only displayed size exceeding cumulative use can fill
+again. A new snapshot alone does not replenish depth. Entry requires a fresh
+full-size check on both legs at execution. Sales can be partial and retry
+against remaining depth. Each model owns its own balances and fills. Historical
+results and books already open before the upgrade retain their original rules.

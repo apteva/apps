@@ -14,10 +14,16 @@ const (
 	usdGap
 	euroGap
 	depthGap
+	standardGap
+	conservativeGap
 )
 
 func (a autoAccount) prefix() string {
 	switch a {
+	case standardGap:
+		return "auto-std1k-"
+	case conservativeGap:
+		return "auto-con1k-"
 	case depthGap:
 		return "auto-deep1k-"
 	case euroGap:

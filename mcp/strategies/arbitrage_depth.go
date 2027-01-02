@@ -252,16 +252,18 @@ func (s *autoState) depthScan(st *wideState, rpc paperRPC, now time.Time) ([]arb
 		keys = append(keys, p.a.Key(), p.b.Key())
 	}
 	var wire struct {
-		Data     []byte             `json:"data"`
-		Turnover map[string]float64 `json:"turnover"`
+		Terms    map[string]arb.SpotTerms `json:"terms"`
+		Data     []byte                   `json:"data"`
+		Turnover map[string]float64       `json:"turnover"`
 	}
-	if err := rpc(map[string]any{"action": "wide_check", "hour_turnover": true, "keys": keys}, &wire); err != nil {
+	if err := rpc(map[string]any{"action": "wide_check", "spot_terms": true, "hour_turnover": true, "keys": keys}, &wire); err != nil {
 		return nil, err
 	}
 	var checks map[string]arb.WideCheck
 	if err := rules.OpenPacket(wire.Data, &checks, 64<<20); err != nil {
 		return nil, err
 	}
+	st.Terms = wire.Terms
 	st.Checks = checks // this tick's private copy, never written to the shared scan
 	d.Shortlist = nil
 	d.Positive = nil
@@ -270,7 +272,7 @@ func (s *autoState) depthScan(st *wideState, rpc paperRPC, now time.Time) ([]arb
 	d.Liquid = 0
 	next := map[string]time.Time{}
 	ops := []arb.WideOpportunity{}
-	fees := depthFees()
+
 	fx := st.Rates["USDT"].USD
 	if fx <= 0 || !finite(fx) {
 		return nil, errors.New("missing USDT conversion")
@@ -305,6 +307,7 @@ func (s *autoState) depthScan(st *wideState, rpc paperRPC, now time.Time) ([]arb
 			if _, err := arb.GapReturn(x, y, fx); err != nil {
 				continue
 			}
+			fees := st.discountFees(pair)
 			best := arb.WideOpportunity{}
 			for _, fraction := range []float64{1, .5, .25, .1} {
 				n := s.Config.Notional * .998 * fraction

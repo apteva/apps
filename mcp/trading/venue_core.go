@@ -18,6 +18,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -124,6 +125,10 @@ type VenueLane struct {
 }
 
 type VenueSpec struct {
+	// Empty preserves the semantics of already-open books during an upgrade.
+	Execution  string  `json:"execution_model,omitempty"`
+	MinEdgeUSD float64 `json:"minimum_edge_usd,omitempty"`
+
 	Policy   string             `json:"policy"` // funding, gap, carry or move
 	Accounts []VenueAccount     `json:"accounts"`
 	Routes   []VenueRoute       `json:"routes"`
@@ -175,6 +180,13 @@ func venueDefault(v *float64, d float64) {
 
 // Normalize fills defaults and rejects anything the model cannot represent.
 func (s *VenueSpec) Normalize() error {
+	if s.Execution != "" && (s.Policy != "move" || (s.Execution != "standard" && s.Execution != "conservative")) {
+		return errors.New("invalid gap execution model")
+	}
+	if !venueNumber(s.MinEdgeUSD) || s.MinEdgeUSD < 0 {
+		return errors.New("invalid minimum net")
+	}
+
 	if s.Policy != "funding" && s.Policy != "gap" && s.Policy != "carry" && s.Policy != "move" {
 		return errors.New("policy must be funding, gap, carry or move")
 	}
@@ -446,7 +458,10 @@ type VenueBook struct {
 	Frames   int64      `json:"frames"`
 	Hash     string     `json:"sha256"`
 
-	used map[string]float64
+	// Quantities consumed within this transfer round survive frame, batch
+	// and process boundaries. Each independent paper book owns its own ledger.
+	Consumed map[string]map[string]float64 `json:"consumed_depth,omitempty"`
+	used     map[string]float64
 }
 
 // VenueDecision is everything Strategies may ask for. Prices, balances and
@@ -558,6 +573,91 @@ func (b *VenueBook) Quote(f VenueFrame, key string) (VenueSnap, bool) {
 	}
 	m, err := ParseVenueMarket(key)
 	return s, err == nil && b.rateFresh(m.Quote, f.At)
+}
+
+// A refreshed quote is not evidence that a counterparty replaced an order.
+// Credit only the excess over cumulative simulated fills at that exact price.
+// A disappearing and reappearing level does not reset this ledger.
+func (b *VenueBook) available(key string, side int, raw []VenueLevel) []VenueLevel {
+	if b.Spec.Execution == "" {
+		return raw
+	}
+	used := b.Consumed[fmt.Sprintf("%s/%d", key, side)]
+	levels := make([]VenueLevel, 0, len(raw))
+	for _, l := range raw {
+		if len(levels) > 0 && l[0] == levels[len(levels)-1][0] {
+			levels[len(levels)-1][1] += l[1]
+		} else {
+			levels = append(levels, l)
+		}
+	}
+	for i, l := range levels {
+		n := l[1]
+		if b.Spec.Execution == "conservative" {
+			n *= .5
+		}
+		levels[i][1] = math.Max(0, n-used[strconv.FormatFloat(l[0], 'g', -1, 64)])
+	}
+	out := levels[:0]
+	for _, l := range levels {
+		if l[1] > 1e-12 {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+func (b *VenueBook) consume(key string, levels []VenueLevel, qty float64) {
+	if b.Consumed == nil {
+		b.Consumed = map[string]map[string]float64{}
+	}
+	if b.Consumed[key] == nil {
+		b.Consumed[key] = map[string]float64{}
+	}
+	for _, l := range levels {
+		n := math.Min(qty, l[1])
+		b.Consumed[key][strconv.FormatFloat(l[0], 'g', -1, 64)] += n
+		qty -= n
+		if qty <= 1e-12 {
+			break
+		}
+	}
+}
+
+// A marketable entry must still be fully covered on both sides at the
+// execution observation. An exit never waits for a profit target.
+func (b *VenueBook) covered(f VenueFrame, x VenueMarket, qty, value float64) bool {
+	r := b.Spec.Routes[0]
+	y, err := ParseVenueMarket(r.B)
+	if err != nil || len(b.Spec.Lanes) < 2 {
+		return false
+	}
+	ask, ok := b.Quote(f, r.A)
+	if !ok {
+		return false
+	}
+	bid, ok := b.Quote(f, r.B)
+	if !ok {
+		return false
+	}
+	fxA, ok := b.USD(x.Quote)
+	if !ok {
+		return false
+	}
+	fxB, ok := b.USD(y.Quote)
+	if !ok {
+		return false
+	}
+	lane, back := b.Spec.Lanes[0], b.Spec.Lanes[1]
+	out := b.floor(qty*(1-lane.FeeBps/1e4) - lane.FeeFlat)
+	if out <= 0 || value*fxA < 50 || value > qty*ask.Mid()*1.006 {
+		return false
+	}
+	got, sale := WalkVenue(b.available(r.B, -1, bid.Bids), -1, out, 0, 0)
+	if got+1e-10 < out || sale < out*bid.Mid()*.994 {
+		return false
+	}
+	net := (sale*(1-b.fee(y))*(1-back.FeeBps/1e4)-back.FeeFlat)*fxB - value*(1+b.fee(x))*fxA - ask.Gas - bid.Gas
+	return net >= b.Spec.MinEdgeUSD && net >= value*fxA*b.Spec.EntryBps/1e4
 }
 
 // WalkVenue fills qty through the visible levels, after skipping what this
@@ -971,7 +1071,7 @@ func (b *VenueBook) fill(f VenueFrame, emit venueEmit) {
 				}
 				continue
 			}
-			levels, usedKey := s.side(l.Side), fmt.Sprintf("%s/%d", l.Market, l.Side)
+			levels, usedKey := b.available(l.Market, l.Side, s.side(l.Side)), fmt.Sprintf("%s/%d", l.Market, l.Side)
 			feeRate := b.fee(m)
 			want := left
 			if len(levels) > 0 {
@@ -984,8 +1084,19 @@ func (b *VenueBook) fill(f VenueFrame, emit venueEmit) {
 				want = math.Min(want, b.Affordable(m, l.Side, worst, feeRate, reduce))
 			}
 			got, value := WalkVenue(levels, l.Side, want, l.Limit, b.used[usedKey])
+			if b.Spec.Execution != "" {
+				if o.Intent == "open" && (got+1e-10 < left || !b.covered(f, m, got, value)) {
+					got = 0
+				} else if o.Intent == "close" && got > 0 {
+					got, value = WalkVenue(levels, l.Side, b.floor(got), l.Limit, 0)
+				}
+			}
 			if got > b.Spec.Step/2 {
-				b.used[usedKey] += got
+				if b.Spec.Execution != "" {
+					b.consume(usedKey, levels, got)
+				} else {
+					b.used[usedKey] += got
+				}
 				mid := s.Mid()
 				usd, _ := b.USD(m.Quote)
 				b.Stats.Slippage += float64(l.Side) * (value - got*mid) * usd
@@ -1200,7 +1311,8 @@ func (b *VenueBook) Accept(f VenueFrame, decisions []VenueDecision) ([]VenueEven
 			if !ok {
 				return nil, fmt.Errorf("no fresh quote for %s", legs[i].Market)
 			}
-			got, value := WalkVenue(s.side(legs[i].Side), legs[i].Side, qty, 0, 0)
+			levels := b.available(legs[i].Market, legs[i].Side, s.side(legs[i].Side))
+			got, value := WalkVenue(levels, legs[i].Side, qty, 0, 0)
 			if got <= 0 {
 				return nil, errors.New("no visible depth")
 			}

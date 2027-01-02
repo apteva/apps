@@ -177,6 +177,13 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, errors.New("names starting with auto- belong to the automatic trader")
 	}
 	switch action {
+	case "gap_comparison":
+		return compareReport(app.AppDB(), pid, time.Now().UTC())
+	case "gap_comparison_start", "gap_comparison_stop":
+		if args["config"] != nil {
+			return nil, errors.New("comparison uses fixed paper settings")
+		}
+		return switchComparison(app.AppDB(), pid, action == "gap_comparison_start", time.Now().UTC())
 	case "depth_gap_auto":
 		return reportAutoAccount(app.AppDB(), pid, time.Now().UTC(), depthGap)
 	case "depth_gap_auto_start", "depth_gap_auto_stop":
@@ -277,6 +284,7 @@ func arbitrageTool() sdk.Tool {
 	}
 	return sdk.Tool{Name: "strategy_arbitrage", Description: `Paper only; no order can reach a real venue. Find and test price or funding differences between crypto venues. Market keys look like binance:perp:BTC-USDT, bitflyer:spot:BTC-JPY or uniswap-base:swap:ETH-USDC.
 Actions: wide_start (config {interval_seconds}) follows every coin on every exchange and the main chains, found automatically, and wide_stop ends it; opportunities (config {notional_usd, horizon_hours, fee_bps}) lists what that found with checked order books, one week of funding, wallet state and contract match, graded good, check or blocked with reasons; coverage lists exchanges and errors; catalog (venues, default fees); record (config {markets, interval_seconds, retain_days}, omit for defaults) and stop_recording; status; scan (config {notional_usd, horizon_hours, fee_bps}) ranks current differences after costs; backtest (funding and carry policies, start and exclusive end as YYYY-MM-DD, up to 90 days, hourly prices with settled funding); replay (any policy, RFC 3339 start and end inside recorded data); start (live paper); list, get, events, equity, pause (closes first), resume.
+gap_comparison_start, gap_comparison and gap_comparison_stop manage matched standard and conservative EUR 1000 paper accounts. No config.
 depth_gap_auto_start, depth_gap_auto and depth_gap_auto_stop control the independent EUR 1000 liquidity-filtered KuCoin and Bitget paper account with modeled token fee discounts. No config.
 eur_gap_auto_start starts a separate fixed EUR 1000 equivalent gap paper test without config. eur_gap_auto reports net closed results by 30-day period. eur_gap_auto_stop stops only that test.
 gap_auto_start starts the independent price-gap paper account (same options as auto_start, max_open must be zero). gap_auto reports only this account. gap_auto_stop closes only this account.
@@ -312,7 +320,7 @@ func arbitrageHTTP(w http.ResponseWriter, r *http.Request) {
 			args["config"] = config
 		}
 		switch strArg(args, "action") {
-		case "auto", "gap_auto", "eur_gap_auto", "depth_gap_auto", "catalog", "coverage", "opportunities", "status", "latest", "scan", "list", "get", "events", "equity":
+		case "auto", "gap_auto", "eur_gap_auto", "depth_gap_auto", "gap_comparison", "catalog", "coverage", "opportunities", "status", "latest", "scan", "list", "get", "events", "equity":
 		default:
 			httpErr(w, 405, "POST required")
 			return

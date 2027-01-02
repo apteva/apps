@@ -16,6 +16,12 @@ func decideMove(b *VenueBook, f VenueFrame, stopping bool) []VenueDecision {
 		if coins := b.Balances[x.Venue][x.Base]; coins > b.Spec.Lanes[0].FeeFlat && b.floor(coins) > 0 {
 			return []VenueDecision{{Seq: f.Seq, Action: "transfer", Lane: 0, Amount: coins}}
 		}
+		if b.Spec.Execution != "" {
+			snap, ok := b.Quote(f, r.B)
+			if !ok || len(b.available(r.B, -1, snap.Bids)) == 0 {
+				return nil
+			}
+		}
 		return []VenueDecision{{Seq: f.Seq, Action: "close", Route: r.Name}}
 	}
 	if len(b.Spec.Lanes) > 1 && b.Stats.Trades > 0 {
@@ -41,10 +47,17 @@ func MoveEdge(b *VenueBook, f VenueFrame, r VenueRoute) (Opportunity, bool) {
 		if !ok {
 			return best, false
 		}
+		if b.Spec.Execution != "" {
+			x.s.Asks = b.available(r.A, 1, x.s.Asks)
+			y.s.Bids = b.available(r.B, -1, y.s.Bids)
+		}
 		room := (1 + b.Spec.SlipBps/1e4) * 1.002
 		want := math.Min(share*b.Spec.Notional/math.Max(x.mid, y.mid), b.Affordable(x.m, 1, x.s.Mid()*room, x.fee, false))
 		qty := b.size(&x, &y, 1, want)
 		if qty <= 0 {
+			continue
+		}
+		if b.Spec.Execution != "" && (qty+1e-9 < b.floor(want) || qty <= b.Spec.Lanes[0].FeeFlat || x.value < 50 || x.value > qty*x.mid*1.006 || y.value < qty*y.mid*.994) {
 			continue
 		}
 		base := x.value
@@ -58,6 +71,9 @@ func MoveEdge(b *VenueBook, f VenueFrame, r VenueRoute) (Opportunity, bool) {
 		executable := (y.value - x.value) / base * 1e4
 		o.Impact = o.Gross - executable
 		o.Net = executable - o.Fees - o.Gas - o.Transfer
+		if b.Spec.Execution != "" && (o.Net <= b.Spec.EntryBps || o.Net*o.USD/1e4 < b.Spec.MinEdgeUSD) {
+			continue
+		}
 		if !found || o.Net*o.USD > best.Net*best.USD {
 			best, found = o, true
 		}

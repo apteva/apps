@@ -41,12 +41,12 @@ export function AutoTrader(props: AutoProps) {
   const [selected, setSelected] = useState(0);
   return <div className="space-y-2">
     <div role="group" aria-label="Arbitrage paper account" className="flex flex-wrap gap-2">
-      {["Mixed account", "Price gaps only", "€1,000 price gaps", "€1,000 depth test"].map((name, i) =>
+      {["Mixed account", "Price gaps only", "€1,000 price gaps", "€1,000 depth test", "Compare execution"].map((name, i) =>
         <button key={name} type="button" aria-pressed={selected === i}
           className={`text-xs px-3 py-1.5 rounded border ${selected === i ? "border-accent text-accent" : "border-border text-text-muted"}`}
           onClick={() => setSelected(i)}>{name}</button>)}
     </div>
-    <Account key={selected} {...props} gapOnly={selected !== 0} euro={selected >= 2} deep={selected === 3} />
+    {selected === 4 ? <Comparison {...props} /> : <Account key={selected} {...props} gapOnly={selected !== 0} euro={selected >= 2} deep={selected === 3} />}
   </div>;
 }
 
@@ -160,4 +160,58 @@ function Account({ api, path, onOpen, gapOnly, euro, deep }: AutoProps & {gapOnl
       {!gapOnly && auto.since && <p className="text-xs text-text-muted m-0">A new funding trade starts below zero because opening costs are paid at once and funding arrives over days. A price gap finishes in minutes, but the price can move while the coins travel.</p>}
     </section>
   );
+}
+
+type Trial = Auto & { comparison?: {sweeps:number; checked:number; priced:number; enough_depth:number; missing_terms:number; last_scan:string} };
+type Trials = { standard: Trial; conservative: Trial };
+
+function Comparison({api, path, onOpen}: AutoProps) {
+  const [accounts, setAccounts] = useState<Trials | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    async function read() {
+      try {
+        const value = await api<Trials>("GET", path, {action:"gap_comparison"});
+        if (current) { setAccounts(value); setError(""); }
+      } catch(e) { if (current) setError((e as Error).message); }
+    }
+    if (!busy) read();
+    const timer = setInterval(() => { if (!busy) read(); }, 15000);
+    return () => { current = false; clearInterval(timer); };
+  }, [api,path,busy]);
+  const active = accounts?.standard.enabled || accounts?.conservative.enabled;
+  async function toggle() {
+    setBusy(true);
+    try {
+      setAccounts(await api<Trials>("POST",path,undefined,{action:active?"gap_comparison_stop":"gap_comparison_start"}));
+      setError("");
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <section className="space-y-3 rounded border border-border p-3">
+    <div className="flex items-center justify-between gap-2">
+      <h3 className="font-semibold text-sm">Price gaps · €1,000 per paper account</h3>
+      {accounts && <button className="rounded border border-border px-3 py-1 text-xs" disabled={busy} onClick={toggle}>
+        {active ? "Stop both paper tests" : accounts.standard.since ? "Resume both paper tests" : "Start both paper tests"}
+      </button>}
+    </div>
+    {error && <p role="alert" className="text-red text-xs">{error}</p>}
+    <p className="text-xs text-text-muted">Both accounts scan the same spot markets and start with equal balances on KuCoin, Bitget, Gate and HTX. Each test deducts fills from later quotes, includes fees and transfers, and allows 0.2% for currency conversion each way.</p>
+    {accounts && <div className="grid gap-3 lg:grid-cols-2">{(["standard","conservative"] as const).map(key=>{
+      const a=accounts[key], stats=a.comparison;
+      return <div key={key} className="space-y-2 border border-border rounded p-3">
+        <h4 className="text-sm font-semibold">{key==="standard"?"Standard":"Conservative"} · {a.enabled?"Running":"Stopped"}</h4>
+        <p className="text-text-muted text-xs">{key==="standard"?"Full displayed size at each price.":"Half the displayed size and 0.25% extra cost per fill."}</p>
+        {a.problem && <p className="text-red text-xs">{a.problem}</p>}
+        {a.euro && <EuroSummary data={a.euro} count={a.open?.length??0}/>}
+        {stats && <p className="text-xs text-text-muted">{stats.sweeps} scans · {stats.checked} routes checked · {stats.priced} with fee data · {stats.enough_depth} with enough depth</p>}
+        {[...(a.open??[]),...(a.done??[]).slice(0,8)].map(t=>
+          <button key={t.book} onClick={()=>onOpen(t.book)} className="block text-left text-xs hover:underline">
+            {t.coin} · {market(t.a)} → {market(t.b)} · {autoState(t)} · {usd(t.profit)}
+          </button>)}
+      </div>
+    })}</div>}
+  </section>;
 }

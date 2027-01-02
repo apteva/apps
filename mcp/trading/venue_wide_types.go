@@ -70,3 +70,9 @@ type WideCheck struct {
 	History   *WideHistory `json:"history,omitempty"`
 	Error     string       `json:"error,omitempty"`
 }
+
+// SpotTerms are public estimates, never a promise of a private account tier.
+type SpotTerms struct {
+	Taker float64 `json:"taker_bps"`
+	Step  float64 `json:"step"`
+}

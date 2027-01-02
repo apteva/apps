@@ -39,6 +39,8 @@ type wideEntry struct {
 	Good  bool         `json:"good"`          // profitable and not blocked at the default terms
 }
 type wideState struct {
+	ScanAt       time.Time                `json:"scan_at"` // local scan start, distinct from upstream sweep timestamp
+	Terms        map[string]arb.SpotTerms `json:"terms,omitempty"`
 	DepthMarkets []arb.WideMarket         `json:"depth_markets,omitempty"`
 	Marks        tokenMarks               `json:"marks"`
 	Sweep        time.Time                `json:"sweep"` // last sweep handled
@@ -97,7 +99,8 @@ func scanWide(_ context.Context, db *sql.DB, pid string, rpc paperRPC, now time.
 		return nil
 	}
 	var wire struct {
-		Data []byte `json:"data"`
+		Terms map[string]arb.SpotTerms `json:"terms"`
+		Data  []byte                   `json:"data"`
 	}
 	if err := rpc(map[string]any{"action": "wide"}, &wire); err != nil {
 		return err
@@ -158,20 +161,25 @@ func scanWide(_ context.Context, db *sql.DB, pid string, rpc paperRPC, now time.
 		}
 		sort.Strings(list)
 		wire.Data = nil
-		if err := rpc(map[string]any{"action": "wide_check", "keys": list}, &wire); err != nil {
+		if err := rpc(map[string]any{"action": "wide_check", "spot_terms": true, "keys": list}, &wire); err != nil {
 			return err
 		}
 		var checks map[string]arb.WideCheck
 		if err := rules.OpenPacket(wire.Data, &checks, 64<<20); err != nil {
 			return err
 		}
+		if st.Terms == nil {
+			st.Terms = map[string]arb.SpotTerms{}
+		}
 		for k, c := range checks {
+			st.Terms[k] = wire.Terms[k]
 			st.Checks[k] = c
 		}
 	}
+	st.ScanAt = now
 	st.Sweep, st.Rates, st.Tried = sweep.At, sweep.Rates, len(pairs)
 	for _, p := range pairs {
-		o := arb.Judge(p, st.Checks[p.A], st.Checks[p.B], st.Rates, fees, wideNotional, wideHours, now)
+		o := arb.Judge(p, st.Checks[p.A], st.Checks[p.B], st.Rates, st.pairFees(p, fees), wideNotional, wideHours, now)
 		was := st.Entries[p.Key()]
 		e := wideEntry{Pair: p, At: now, Since: was.Since, Read: now, Good: o.Grade == "good" || o.Grade == "check"}
 		if o.Size == 0 { // no answer says nothing about the price: ask again soon
@@ -191,6 +199,7 @@ func scanWide(_ context.Context, db *sql.DB, pid string, rpc paperRPC, now time.
 	for k := range st.Checks {
 		if !used[k] {
 			delete(st.Checks, k)
+			delete(st.Terms, k)
 		}
 	}
 	blob, err := rules.SealPacket(st)
@@ -207,11 +216,18 @@ func wideReport(db *sql.DB, pid string, extra map[string]float64, notional, hour
 	if err != nil {
 		return nil, err
 	}
+	return priceWide(st, extra, notional, hours), nil
+}
+func priceWide(st *wideState, extra map[string]float64, notional, hours float64) map[string]any {
 	fees := venueFees(extra)
 	out, counts := []arb.WideOpportunity{}, map[string]int{}
 	for _, e := range st.Entries {
 		a, b := st.Checks[e.Pair.A], st.Checks[e.Pair.B]
-		o := arb.Judge(e.Pair, a, b, st.Rates, fees, notional, hours, e.At)
+		rates := st.pairFees(e.Pair, fees)
+		for k, v := range extra {
+			rates[k] = v
+		}
+		o := arb.Judge(e.Pair, a, b, st.Rates, rates, notional, hours, e.At)
 		if o.Size == 0 || a.Snap.At.Sub(b.Snap.At).Abs() > wideTogether || o.Grade != "blocked" && st.Sweep.Sub(o.CheckedAt) > wideFresh {
 			counts["unread"]++ // no order book, or too old to trust
 			continue
@@ -234,7 +250,7 @@ func wideReport(db *sql.DB, pid string, extra map[string]float64, notional, hour
 		return a.Net > b.Net || a.Net == b.Net && a.Key() < b.Key()
 	})
 	return map[string]any{"at": st.Sweep, "opportunities": out[:min(len(out), 400)], "counts": counts, "notional_usd": notional, "horizon_hours": hours, "fee_bps": fees,
-		"note": "Paper only. Net is after fees, visible depth, withdrawal and conversion. Funding counts the lower of today's rate and last week's average."}, nil
+		"note": "Paper only. Net is after fees, visible depth, withdrawal and conversion. Funding counts the lower of today's rate and last week's average."}
 }
 
 type scanConfig struct {

@@ -140,3 +140,24 @@ func TestMoveRules(t *testing.T) {
 		t.Error("an unknown network must not be the fast one")
 	}
 }
+
+func TestGuardedMoveChecksBothSidesAgain(t *testing.T) {
+	for _, model := range []string{"standard", "conservative"} {
+		spec := moveSpec()
+		spec.Execution = model
+		spec.MinEdgeUSD = 2
+		b := must(t, spec, "forward")
+		frames := moveFrames(5, always(1), always(1.05), 1e5)
+		for i := 1; i < len(frames); i++ {
+			snap := frames[i].Snaps[dear]
+			snap.Bids = []VenueLevel{{1.05, 1}}
+			frames[i].Snaps[dear] = snap
+		}
+		if _, err := Run(context.Background(), b, frames); err != nil {
+			t.Fatal(err)
+		}
+		if b.OrderID == 0 || b.Stats.Fills != 0 {
+			t.Fatal("order did not wait for depth", b.OrderID, b.Stats)
+		}
+	}
+}
