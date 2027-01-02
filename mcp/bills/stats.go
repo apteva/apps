@@ -83,10 +83,6 @@ func statsPlaceholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
-// unpaidBalanceSQL is the open balance of one bill row `b`: total less net
-// payments less credits, never negative.
-const unpaidBalanceSQL = `max(b.total_cents - b.amount_paid_cents - COALESCE((SELECT sum(a.amount_minor) FROM bill_adjustments a WHERE a.bill_id = b.id AND a.kind = 'credit'),0), 0)`
-
 // dbSpendingStats reads the summary for the given projects. currency picks
 // the reported currency; when empty or unknown, defaultCurrency is used if it
 // has activity, else the currency with the most spending in the window.

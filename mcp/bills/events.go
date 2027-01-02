@@ -32,21 +32,24 @@ type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// billEventFields is the bill snapshot every money event carries: the same
-// fields emitBill sends.
+const billEventColumns = `b.project_id, b.vendor_id, COALESCE(b.vendor_invoice_number,''), b.status,
+		        b.total_cents, b.amount_paid_cents, b.currency, COALESCE(b.category,''),
+		        COALESCE(CAST(b.due_date AS TEXT),''), COALESCE(CAST(b.paid_at AS TEXT),''),
+		        COALESCE((SELECT sum(a.amount_minor) FROM bill_adjustments a WHERE a.bill_id = b.id AND a.kind = 'credit'),0),
+		        COALESCE((SELECT s.source_key FROM bill_sources s WHERE s.bill_id = b.id),'')`
+
 func billEventFields(q rowQuerier, billID int64) (string, map[string]any, error) {
+	return scanEventBill(q.QueryRow("SELECT "+billEventColumns+" FROM bills b WHERE b.id=?", billID), &billID, nil)
+}
+
+// History prepends event columns to the same snapshot used for live delivery.
+func scanEventBill(row rowScanner, id *int64, prefix []any) (string, map[string]any, error) {
 	var (
 		pid, invoiceNumber, status, currency, category, due, paidAt, sourceKey string
 		vendorID, total, paid, credit                                          int64
 	)
-	err := q.QueryRow(
-		`SELECT b.project_id, b.vendor_id, COALESCE(b.vendor_invoice_number,''), b.status,
-		        b.total_cents, b.amount_paid_cents, b.currency, COALESCE(b.category,''),
-		        COALESCE(CAST(b.due_date AS TEXT),''), COALESCE(CAST(b.paid_at AS TEXT),''),
-		        COALESCE((SELECT sum(a.amount_minor) FROM bill_adjustments a WHERE a.bill_id = b.id AND a.kind = 'credit'),0),
-		        COALESCE((SELECT s.source_key FROM bill_sources s WHERE s.bill_id = b.id),'')
-		 FROM bills b WHERE b.id = ?`, billID,
-	).Scan(&pid, &vendorID, &invoiceNumber, &status, &total, &paid, &currency, &category, &due, &paidAt, &credit, &sourceKey)
+	err := row.Scan(append(prefix, &pid, &vendorID, &invoiceNumber, &status, &total, &paid, &currency, &category, &due, &paidAt, &credit, &sourceKey)...)
+	billID := *id
 	if err != nil {
 		return "", nil, err
 	}
@@ -77,13 +80,16 @@ func paymentEventFields(q rowQuerier, paymentID int64) (map[string]any, error) {
 	).Scan(&amount, &method, &sentAt, &currency); err != nil {
 		return nil, err
 	}
+	return cashFields(paymentID, amount, method, sentAt, currency), nil
+}
+func cashFields(paymentID, amount int64, method, sentAt, currency string) map[string]any {
 	return map[string]any{
 		"payment_id":           paymentID,
 		"payment_amount_cents": amount,
 		"payment_method":       method,
 		"payment_currency":     strings.ToUpper(currency),
 		"sent_at":              sentAt,
-	}, nil
+	}
 }
 
 // adjustmentEventFields describes an adjustment. Refunds and reversals carry
@@ -98,12 +104,7 @@ func adjustmentEventFields(q rowQuerier, adjustmentID int64) (map[string]any, er
 	).Scan(&kind, &amount, &reason, &paymentID); err != nil {
 		return nil, err
 	}
-	fields := map[string]any{
-		"adjustment_id":           adjustmentID,
-		"adjustment_kind":         kind,
-		"adjustment_amount_minor": amount,
-		"adjustment_reason":       reason,
-	}
+	fields := adjustmentFields(adjustmentID, kind, amount, reason)
 	if kind != "credit" && paymentID.Valid {
 		cash, err := paymentEventFields(q, paymentID.Int64)
 		if err != nil {
@@ -262,4 +263,13 @@ func importLegacyOutbox(ctx *sdk.AppCtx) (int, error) {
 		return 0, err
 	}
 	return copied, tx.Commit()
+}
+
+func adjustmentFields(adjustmentID int64, kind string, amount int64, reason string) map[string]any {
+	return map[string]any{
+		"adjustment_id":           adjustmentID,
+		"adjustment_kind":         kind,
+		"adjustment_amount_minor": amount,
+		"adjustment_reason":       reason,
+	}
 }

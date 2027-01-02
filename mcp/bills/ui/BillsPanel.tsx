@@ -1,3 +1,7 @@
+import { Activity, Original, BillTable, billLabel } from "./ledger";
+import { SpendChart } from "./trends";
+import { useDialogs } from "./dialogs";
+import { fmtMoney, precision as digitsFor, owed, type Totals } from "./money";
 // BillsPanel — bills app's project.page panel. The AP mirror of
 // billing's panel. Two tabs (Bills / Vendors), per-row detail with
 // approve/reject/schedule/record-payment/void actions on the bill
@@ -6,87 +10,13 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ChangeEvent as ReactChangeEvent,
   type DragEvent as ReactDragEvent,
 } from "react";
 
-interface AppEventEnvelope<T = unknown> {
-  topic: string;
-  app: string;
-  project_id: string;
-  install_id: number;
-  seq: number;
-  time: string;
-  data: T;
-}
-function useAppEvents<T = unknown>(
-  app: string,
-  projectId: string | undefined | null,
-  onEvent: (ev: AppEventEnvelope<T>) => void,
-) {
-  const handlerRef = useRef(onEvent);
-  handlerRef.current = onEvent;
-  useEffect(() => {
-    if (!app || !projectId) return;
-    const handler = (ev: AppEventEnvelope<T>) => handlerRef.current(ev);
-    // Cross-bundle multiplexer: the dashboard publishes a shared
-    // (app, project) channel pool on window.__aptevaAppEvents. Every
-    // panel mounted in the same realm reuses one EventSource per
-    // (app, project) instead of opening its own. Without this, a few
-    // panels mounted in the agent detail page burn the browser's
-    // per-origin HTTP/1.1 connection budget and stuck POSTs follow.
-    const bridge = (window as unknown as {
-      __aptevaAppEvents?: {
-        subscribe(
-          app: string,
-          projectId: string,
-          fn: (ev: AppEventEnvelope<T>) => void,
-        ): () => void;
-      };
-    }).__aptevaAppEvents;
-    if (bridge) {
-      return bridge.subscribe(app, projectId, handler);
-    }
-    // Fallback: panel running outside the dashboard (or before its
-    // hook module loaded). Open an EventSource directly.
-    let lastSeq = 0;
-    let es: EventSource | null = null;
-    let cancelled = false;
-    let reconnectTimer: number | null = null;
-    const connect = () => {
-      if (cancelled) return;
-      const url =
-        `/api/app-events/${encodeURIComponent(app)}` +
-        `?project_id=${encodeURIComponent(projectId)}` +
-        (lastSeq > 0 ? `&since=${lastSeq}` : "");
-      es = new EventSource(url, { withCredentials: true });
-      es.onmessage = (e) => {
-        try {
-          const ev = JSON.parse(e.data) as AppEventEnvelope<T>;
-          if (ev.seq <= lastSeq) return;
-          lastSeq = ev.seq;
-          handlerRef.current(ev);
-        } catch {}
-      };
-      es.onerror = () => {
-        if (es && es.readyState === EventSource.CLOSED) {
-          if (reconnectTimer) window.clearTimeout(reconnectTimer);
-          reconnectTimer = window.setTimeout(connect, 2000);
-        }
-      };
-    };
-    connect();
-    return () => {
-      cancelled = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (es) es.close();
-    };
-  }, [app, projectId]);
-}
-
+import { useAppEvents } from "./events";
 interface NativePanelProps {
   appName: string;
   installId: number;
@@ -143,7 +73,16 @@ type BillStatus =
   | "disputed"
   | "void";
 
-interface Bill {
+export interface Bill {
+  outstanding_minor?: number;
+  adjustments?: {
+    id: number;
+    kind: string;
+    reason: string;
+    amount_minor: number;
+    payment_id?: number;
+    created_at: string;
+  }[];
   id: number;
   vendor_id: number;
   vendor_name?: string;
@@ -156,9 +95,9 @@ interface Bill {
   tax_cents: number;
   total_cents: number;
   amount_paid_cents: number;
- credit_minor?: number;
- source_key?: string;
- documents?: {file_id:number;label:string}[];
+  credit_minor?: number;
+  source_key?: string;
+  documents?: { file_id: number; label: string }[];
   due_date?: string;
   notes?: string;
   category?: string;
@@ -178,22 +117,10 @@ interface Bill {
   audit_log?: Audit[];
 }
 
-function fmtMoney(cents: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: "currency",
-      currency: (currency || "USD").toUpperCase(),
-      currencyDisplay: "narrowSymbol",
-    }).format(cents / (10 ** (new Intl.NumberFormat(undefined,{style:"currency",currency:(currency||"USD").toUpperCase()}).resolvedOptions().maximumFractionDigits ?? 2)));
-  } catch {
-    return `${(cents / 100).toFixed(2)} ${currency}`;
-  }
-}
-
 function fmtDate(s?: string): string {
   if (!s) return "—";
   try {
-    return new Date(s).toLocaleDateString();
+    return new Date(s.slice(0, 10) + "T00:00:00").toLocaleDateString();
   } catch {
     return s;
   }
@@ -243,14 +170,17 @@ export default function BillsPanel({ projectId, installId }: NativePanelProps) {
       path: string,
       body?: unknown,
       query: Record<string, string> = {},
+      signal?: AbortSignal,
     ): Promise<T> => {
       const r = await fetch(`${API}${path}?${queryString(query)}`, {
         method,
+        signal,
         credentials: "same-origin",
         headers: body ? { "Content-Type": "application/json" } : {},
         body: body ? JSON.stringify(body) : undefined,
       });
-      if (!r.ok) throw new Error(`${r.status}: ${await r.text().catch(() => "")}`);
+      if (!r.ok)
+        throw new Error(`${r.status}: ${await r.text().catch(() => "")}`);
       return r.json() as Promise<T>;
     },
     [queryString],
@@ -281,315 +211,31 @@ export default function BillsPanel({ projectId, installId }: NativePanelProps) {
       <div className="flex-1 overflow-hidden">
         {tab === "bills" ? (
           <BillsTab
+            key={projectId + "-" + installId}
             projectId={projectId}
             installId={installId}
             apiCall={apiCall}
             queryString={queryString}
           />
         ) : (
-          <VendorsTab projectId={projectId} apiCall={apiCall} />
+          <VendorsTab
+            key={projectId + "-" + installId}
+            projectId={projectId}
+            apiCall={apiCall}
+          />
         )}
       </div>
     </div>
   );
 }
 
-type ApiCall = <T,>(
+export type ApiCall = <T>(
   method: string,
   path: string,
   body?: unknown,
   query?: Record<string, string>,
+  signal?: AbortSignal,
 ) => Promise<T>;
-
-// ─── In-panel dialog system ────────────────────────────────────────
-//
-// Replaces window.alert / confirm / prompt — those break our themed
-// design (native chrome, no Apteva styling) and block the JS thread.
-// Each helper returns a Promise; render the returned `dialogs` element
-// once near the top of the component so dialogs/toasts can mount.
-//
-// API:
-//   const d = useDialogs();
-//   const ok = await d.confirm({ title, body, confirmLabel, danger });
-//   const txt = await d.text({ title, label, initialValue });
-//   const result = await d.form({ title, fields, submitLabel });
-//   d.toast({ message, level });   // non-blocking; auto-dismiss
-//   {d.element}                    // mount once
-//
-// Each blocking call returns null on cancel.
-
-interface FieldSpec {
-  name: string;
-  label: string;
-  type?: "text" | "number" | "date" | "select" | "textarea";
-  initialValue?: string;
-  options?: { value: string; label: string }[];
-  placeholder?: string;
-  required?: boolean;
-}
-
-type DialogState =
-  | {
-      kind: "confirm";
-      title: string;
-      body?: string;
-      confirmLabel: string;
-      cancelLabel: string;
-      danger: boolean;
-      resolve: (ok: boolean) => void;
-    }
-  | {
-      kind: "form";
-      title: string;
-      body?: string;
-      fields: FieldSpec[];
-      submitLabel: string;
-      resolve: (values: Record<string, string> | null) => void;
-    };
-
-interface ToastState {
-  id: number;
-  message: string;
-  level: "info" | "error";
-}
-
-function useDialogs() {
-  const [dialog, setDialog] = useState<DialogState | null>(null);
-  const [toasts, setToasts] = useState<ToastState[]>([]);
-  const toastIdRef = useRef(0);
-
-  const close = (resolveValue: unknown) => {
-    if (dialog) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (dialog.resolve as any)(resolveValue);
-    }
-    setDialog(null);
-  };
-
-  const confirm = (opts: {
-    title: string;
-    body?: string;
-    confirmLabel?: string;
-    cancelLabel?: string;
-    danger?: boolean;
-  }) =>
-    new Promise<boolean>((resolve) => {
-      setDialog({
-        kind: "confirm",
-        title: opts.title,
-        body: opts.body,
-        confirmLabel: opts.confirmLabel ?? "Confirm",
-        cancelLabel: opts.cancelLabel ?? "Cancel",
-        danger: !!opts.danger,
-        resolve,
-      });
-    });
-
-  const text = (opts: {
-    title: string;
-    label?: string;
-    initialValue?: string;
-    placeholder?: string;
-    submitLabel?: string;
-    multiline?: boolean;
-    required?: boolean;
-  }) =>
-    new Promise<string | null>((resolve) => {
-      const f: FieldSpec = {
-        name: "value",
-        label: opts.label ?? "",
-        type: opts.multiline ? "textarea" : "text",
-        initialValue: opts.initialValue ?? "",
-        placeholder: opts.placeholder,
-        required: opts.required,
-      };
-      setDialog({
-        kind: "form",
-        title: opts.title,
-        fields: [f],
-        submitLabel: opts.submitLabel ?? "Save",
-        resolve: (v) => resolve(v ? v.value : null),
-      });
-    });
-
-  const form = (opts: {
-    title: string;
-    body?: string;
-    fields: FieldSpec[];
-    submitLabel?: string;
-  }) =>
-    new Promise<Record<string, string> | null>((resolve) => {
-      setDialog({
-        kind: "form",
-        title: opts.title,
-        body: opts.body,
-        fields: opts.fields,
-        submitLabel: opts.submitLabel ?? "Save",
-        resolve,
-      });
-    });
-
-  const toast = (opts: { message: string; level?: "info" | "error" }) => {
-    const id = ++toastIdRef.current;
-    setToasts((cur) => [...cur, { id, message: opts.message, level: opts.level ?? "info" }]);
-    window.setTimeout(() => {
-      setToasts((cur) => cur.filter((t) => t.id !== id));
-    }, 5000);
-  };
-
-  const element = (
-    <>
-      {dialog && (
-        <DialogShell
-          dialog={dialog}
-          onConfirm={() => close(true)}
-          onCancel={() => close(dialog.kind === "form" ? null : false)}
-          onSubmit={(values) => close(values)}
-        />
-      )}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none">
-          {toasts.map((t) => (
-            <div
-              key={t.id}
-              className={`pointer-events-auto px-4 py-2 rounded shadow-lg border text-sm max-w-md ${
-                t.level === "error"
-                  ? "bg-bg border-red text-red"
-                  : "bg-bg border-border text-text"
-              }`}
-            >
-              {t.message}
-            </div>
-          ))}
-        </div>
-      )}
-    </>
-  );
-
-  return { confirm, text, form, toast, element };
-}
-
-function DialogShell({
-  dialog,
-  onConfirm,
-  onCancel,
-  onSubmit,
-}: {
-  dialog: DialogState;
-  onConfirm: () => void;
-  onCancel: () => void;
-  onSubmit: (values: Record<string, string>) => void;
-}) {
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    if (dialog.kind === "form") {
-      const init: Record<string, string> = {};
-      for (const f of dialog.fields) init[f.name] = f.initialValue ?? "";
-      return init;
-    }
-    return {};
-  });
-
-  const submit = () => {
-    if (dialog.kind === "form") {
-      // Required-field validation before submit.
-      for (const f of dialog.fields) {
-        if (f.required && !(values[f.name] ?? "").trim()) {
-          // Pulse-animate the missing field — for now just no-op.
-          return;
-        }
-      }
-      onSubmit(values);
-    } else {
-      onConfirm();
-    }
-  };
-
-  return (
-    <div
-      className="fixed inset-0 z-40 bg-bg/70 flex items-start justify-center pt-24"
-      onClick={(e) => {
-        // Click-outside cancels.
-        if (e.target === e.currentTarget) onCancel();
-      }}
-    >
-      <div className="bg-bg border border-border rounded shadow-xl w-[28rem] max-h-[80vh] flex flex-col">
-        <div className="px-4 py-3 border-b border-border">
-          <h2 className="text-sm font-medium text-text">{dialog.title}</h2>
-          {dialog.body && (
-            <p className="text-xs text-text-muted mt-1 whitespace-pre-line">{dialog.body}</p>
-          )}
-        </div>
-        {dialog.kind === "form" && (
-          <div className="px-4 py-3 flex-1 overflow-auto space-y-3">
-            {dialog.fields.map((f) => (
-              <div key={f.name}>
-                {f.label && (
-                  <label className="block text-xs uppercase tracking-wide text-text-dim mb-1">
-                    {f.label}
-                    {f.required && <span className="text-red ml-1">*</span>}
-                  </label>
-                )}
-                {f.type === "textarea" ? (
-                  <textarea
-                    autoFocus={dialog.fields.indexOf(f) === 0}
-                    value={values[f.name] ?? ""}
-                    onChange={(e) => setValues((v) => ({ ...v, [f.name]: e.target.value }))}
-                    placeholder={f.placeholder}
-                    className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm min-h-[80px]"
-                  />
-                ) : f.type === "select" ? (
-                  <select
-                    value={values[f.name] ?? ""}
-                    onChange={(e) => setValues((v) => ({ ...v, [f.name]: e.target.value }))}
-                    className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
-                  >
-                    {(f.options ?? []).map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    autoFocus={dialog.fields.indexOf(f) === 0}
-                    type={f.type ?? "text"}
-                    value={values[f.name] ?? ""}
-                    onChange={(e) => setValues((v) => ({ ...v, [f.name]: e.target.value }))}
-                    placeholder={f.placeholder}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && f.type !== "textarea") submit();
-                    }}
-                    className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
-                  />
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="px-4 py-3 border-t border-border flex items-center gap-2 justify-end">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input"
-          >
-            {dialog.kind === "confirm" ? dialog.cancelLabel : "Cancel"}
-          </button>
-          <button
-            type="button"
-            onClick={submit}
-            className={
-              dialog.kind === "confirm" && dialog.danger
-                ? "px-3 py-1 text-sm bg-red text-bg rounded hover:bg-red/90"
-                : "px-3 py-1 text-sm bg-accent text-bg rounded hover:bg-accent/90"
-            }
-          >
-            {dialog.kind === "confirm" ? dialog.confirmLabel : dialog.submitLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 // VendorPickModal — used by both "+ New" and the drop-on-list flow.
 // Search + pick existing, or upsert a new one inline.
@@ -648,11 +294,10 @@ function VendorPickModal({
     setBusy(true);
     setCreateError(null);
     try {
-      const res = await apiCall<{ vendor: Vendor }>(
-        "POST",
-        "/vendors",
-        { email: createEmail, defaults: { name: createName || createEmail } },
-      );
+      const res = await apiCall<{ vendor: Vendor }>("POST", "/vendors", {
+        email: createEmail,
+        defaults: { name: createName || createEmail },
+      });
       onPick(res.vendor);
     } catch (err) {
       setCreateError((err as Error).message);
@@ -708,9 +353,7 @@ function VendorPickModal({
                   className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
                 />
               </div>
-              {createError && (
-                <p className="text-xs text-red">{createError}</p>
-              )}
+              {createError && <p className="text-xs text-red">{createError}</p>}
             </div>
           ) : results.length === 0 ? (
             <div className="p-4 text-text-muted text-xs">
@@ -725,7 +368,9 @@ function VendorPickModal({
                   className="px-3 py-2 cursor-pointer border-b border-border hover:bg-bg-input/50"
                 >
                   <div className="text-sm text-text">{v.name}</div>
-                  <div className="text-xs text-text-muted">{v.email || "—"}</div>
+                  <div className="text-xs text-text-muted">
+                    {v.email || "—"}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -786,13 +431,14 @@ function VendorPickModal({
 function ExtractedByOCRBanner({ bill }: { bill: Bill }) {
   const entry = bill.audit_log?.find((a) => a.action === "extracted");
   if (!entry) return null;
-  const details = (entry.details as
-    | {
-        provider?: string;
-        fields_filled?: string[];
-        vendor_resolved_via?: string;
-      }
-    | undefined) ?? {};
+  const details =
+    (entry.details as
+      | {
+          provider?: string;
+          fields_filled?: string[];
+          vendor_resolved_via?: string;
+        }
+      | undefined) ?? {};
   const fields = details.fields_filled || [];
   return (
     <div className="border border-accent/30 bg-accent/5 rounded p-3 text-sm">
@@ -849,14 +495,19 @@ function AttachedDocumentSection({
     try {
       const fd = new FormData();
       fd.append("file", f);
-      const r = await fetch(
-        `${API}/bills/${bill.id}/attach?${queryString()}`,
-        { method: "POST", credentials: "same-origin", body: fd },
-      );
-      if (!r.ok) throw new Error(`${r.status}: ${await r.text().catch(() => "")}`);
+      const r = await fetch(`${API}/bills/${bill.id}/attach?${queryString()}`, {
+        method: "POST",
+        credentials: "same-origin",
+        body: fd,
+      });
+      if (!r.ok)
+        throw new Error(`${r.status}: ${await r.text().catch(() => "")}`);
       onChanged();
     } catch (err) {
-      dialogs.toast({ message: `Attach failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Attach failed: ${(err as Error).message}`,
+        level: "error",
+      });
     } finally {
       setBusy(false);
     }
@@ -872,14 +523,18 @@ function AttachedDocumentSection({
     if (!ok) return;
     setBusy(true);
     try {
-      const r = await fetch(
-        `${API}/bills/${bill.id}/attach?${queryString()}`,
-        { method: "DELETE", credentials: "same-origin" },
-      );
-      if (!r.ok) throw new Error(`${r.status}: ${await r.text().catch(() => "")}`);
+      const r = await fetch(`${API}/bills/${bill.id}/attach?${queryString()}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      if (!r.ok)
+        throw new Error(`${r.status}: ${await r.text().catch(() => "")}`);
       onChanged();
     } catch (err) {
-      dialogs.toast({ message: `Detach failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Detach failed: ${(err as Error).message}`,
+        level: "error",
+      });
     } finally {
       setBusy(false);
     }
@@ -987,9 +642,7 @@ function AttachedDocumentSection({
         onClick={() => fileInputRef.current?.click()}
       >
         <p className="text-sm text-text-muted">
-          {busy
-            ? "Uploading…"
-            : "Drop a PDF or image here, or click to browse"}
+          {busy ? "Uploading…" : "Drop a PDF or image here, or click to browse"}
         </p>
       </div>
       <input
@@ -1000,372 +653,6 @@ function AttachedDocumentSection({
         onChange={onFileChange}
       />
     </section>
-  );
-}
-
-// Rough FX rates expressed in USD per 1 unit of currency, snapshotted
-// May 2026. Hardcoded on purpose — the user explicitly opted for an
-// estimate now and a proper currency app later. Keep this table tight:
-// only currencies the user actually bills in. When a bill's currency
-// isn't here, the combined chart treats its converted value as 0 and
-// the per-currency chart still renders below (so the spend isn't lost,
-// it just doesn't roll into the rough total).
-const FX_USD_PER: Record<string, number> = {
-  USD: 1.0,
-  EUR: 1.08,
-  GBP: 1.27,
-  CAD: 0.73,
-  AUD: 0.66,
-  CHF: 1.12,
-  JPY: 0.0065,
-  INR: 0.012,
-  MXN: 0.058,
-  BRL: 0.20,
-};
-
-// convertCents converts a money amount expressed in `from` cents into
-// `to` cents using the FX table. Returns 0 if either currency is
-// missing from the table — caller decides how to render that.
-function convertCents(amountCents: number, from: string, to: string): number {
-  const f = FX_USD_PER[from];
-  const t = FX_USD_PER[to];
-  if (!f || !t) return 0;
-  return Math.round((amountCents * f) / t);
-}
-
-// One (month, currency) spend bucket from /bills/summary.
-type SummaryRow = {
-  ym: string;
-  currency: string;
-  paid_cents: number;
-  unpaid_cents: number;
-};
-
-// SpendChart — "Spend over time" for the no-bill-selected pane.
-// Buckets by month and currency, splitting each bar into paid (bottom)
-// and not-yet-paid (top, dimmer). Hover tooltips via native <title>.
-//
-// The buckets come from a dedicated server aggregation
-// (/bills/summary) over EVERY non-void bill in the trailing 6 months —
-// deliberately NOT the paginated/filtered table list, which would only
-// reflect the 50 rows on screen and badly understate spend. This is
-// the complete picture regardless of the table's page or filter.
-//
-// When the bills span multiple currencies, an estimated combined
-// chart sits on top (converted to the dominant currency using rough
-// hardcoded FX rates) so the user gets a single "total spend"
-// picture. The per-currency charts stay underneath as the source of
-// truth.
-function SpendChart({
-  apiCall,
-  projectId,
-}: {
-  apiCall: ApiCall;
-  projectId: string;
-}) {
-  type MonthBucket = { paid: number; unpaid: number };
-  const [rows, setRows] = useState<SummaryRow[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState("");
-
-  const load = useCallback(async () => {
-    try {
-      const res = await apiCall<{ months: SummaryRow[] }>(
-        "GET",
-        "/bills/summary",
-      );
-      setRows(res.months || []);
-      setError("");
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setLoaded(true);
-    }
-  }, [apiCall]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  // Refresh when bills change (created, paid, voided, …) so the chart
-  // tracks the dataset, not a stale snapshot.
-  useAppEvents("bills", projectId, () => {
-    load();
-  });
-
-  const { byCurrency, base, combined, totals } = useMemo(() => {
-    const byCur: Record<string, Record<string, MonthBucket>> = {};
-    const curTotals: Record<string, number> = {};
-    for (const r of rows) {
-      const cur = (r.currency || "USD").toUpperCase();
-      if (!byCur[cur]) byCur[cur] = {};
-      byCur[cur][r.ym] = { paid: r.paid_cents, unpaid: r.unpaid_cents };
-      curTotals[cur] = (curTotals[cur] || 0) + r.paid_cents + r.unpaid_cents;
-    }
-    // Pick base = the currency with the highest total spend. Tie-break
-    // is alphabetical (stable). If everything is one currency, base is
-    // that one and the combined chart is skipped below.
-    const baseCur =
-      Object.keys(curTotals).sort((a, b) => {
-        const diff = (curTotals[b] || 0) - (curTotals[a] || 0);
-        return diff !== 0 ? diff : a.localeCompare(b);
-      })[0] || "USD";
-    // Build the combined chart by converting every per-currency bucket
-    // into the base currency.
-    const combinedBuckets: Record<string, MonthBucket> = {};
-    for (const cur of Object.keys(byCur)) {
-      for (const ym of Object.keys(byCur[cur])) {
-        const b = byCur[cur][ym];
-        if (!combinedBuckets[ym]) combinedBuckets[ym] = { paid: 0, unpaid: 0 };
-        combinedBuckets[ym].paid += convertCents(b.paid, cur, baseCur);
-        combinedBuckets[ym].unpaid += convertCents(b.unpaid, cur, baseCur);
-      }
-    }
-    return {
-      byCurrency: byCur,
-      base: baseCur,
-      combined: combinedBuckets,
-      totals: curTotals,
-    };
-  }, [rows]);
-
-  const currencies = Object.keys(byCurrency).sort(
-    (a, b) => (totals[b] || 0) - (totals[a] || 0) || a.localeCompare(b),
-  );
-  if (error) {
-    return (
-      <div className="text-text-muted text-sm">
-        Couldn’t load spend summary: {error}
-      </div>
-    );
-  }
-  if (!loaded) {
-    return <div className="text-text-muted text-sm">Loading spend…</div>;
-  }
-  if (currencies.length === 0) {
-    return (
-      <div className="text-text-muted text-sm">
-        No spend in the last 6 months yet — upload a bill to get started.
-      </div>
-    );
-  }
-  const showCombined = currencies.length > 1;
-  return (
-    <div className="space-y-6 max-w-2xl">
-      <div>
-        <h2 className="text-sm font-medium text-text">Spend over time</h2>
-        <p className="text-xs text-text-muted mt-1">
-          Last 6 months · grouped by invoice date · all bills, not just this page.
-        </p>
-      </div>
-      {showCombined && (
-        <CurrencyChart
-          currency={base}
-          months={combined}
-          subtitle={`combined · ≈ converted at static rates`}
-          estimate
-        />
-      )}
-      {currencies.map((cur) => (
-        <CurrencyChart key={cur} currency={cur} months={byCurrency[cur]} />
-      ))}
-    </div>
-  );
-}
-
-function CurrencyChart({
-  currency,
-  months,
-  subtitle,
-  estimate,
-}: {
-  currency: string;
-  months: Record<string, { paid: number; unpaid: number }>;
-  subtitle?: string;
-  estimate?: boolean;
-}) {
-  // Always plot the trailing 6 months ending this month, even when
-  // some buckets are empty — gaps in spend are signal too.
-  const labels: string[] = useMemo(() => {
-    const now = new Date();
-    const arr: string[] = [];
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      arr.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`);
-    }
-    return arr;
-  }, []);
-  const data = labels.map((ym) => months[ym] || { paid: 0, unpaid: 0 });
-  const max = Math.max(1, ...data.map((d) => d.paid + d.unpaid));
-  const total = data.reduce((s, d) => s + d.paid + d.unpaid, 0);
-  const paidTotal = data.reduce((s, d) => s + d.paid, 0);
-
-  // SVG viewBox in arbitrary units; the wrapper scales it to the
-  // container width.
-  const W = 520;
-  const H = 180;
-  const padTop = 16;
-  const padBottom = 32;
-  const padLeft = 56;
-  const padRight = 12;
-  const chartH = H - padTop - padBottom;
-  const chartW = W - padLeft - padRight;
-  const slotW = chartW / labels.length;
-  const barW = slotW * 0.7;
-  const barOff = slotW * 0.15;
-
-  const fmtShort = (cents: number) => {
-    const v = cents / 100;
-    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
-    return v.toFixed(0);
-  };
-
-  return (
-    <div>
-      <div className="flex items-baseline justify-between gap-3 mb-2">
-        <div className="flex items-baseline gap-3 flex-wrap">
-          <h3 className="text-xs uppercase tracking-wide text-text-dim">
-            {estimate ? `≈ ${currency}` : currency}
-          </h3>
-          <span className="text-xs text-text-muted">
-            {fmtMoney(total, currency)} total · {fmtMoney(paidTotal, currency)} paid
-          </span>
-          {subtitle && (
-            <span className="text-[10px] text-text-dim italic">{subtitle}</span>
-          )}
-        </div>
-        <div className="flex items-center gap-3 text-[10px] text-text-muted">
-          <span className="inline-flex items-center gap-1">
-            <span
-            className="inline-block h-2 w-2 rounded-sm"
-            style={{ backgroundColor: "rgba(34, 197, 94, 0.85)" }}
-          />
-            paid
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span
-            className="inline-block h-2 w-2 rounded-sm"
-            style={{ backgroundColor: "rgba(234, 179, 8, 0.7)" }}
-          />
-            pending
-          </span>
-        </div>
-      </div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        className="w-full"
-        preserveAspectRatio="xMidYMid meet"
-        role="img"
-        aria-label={`Spend over the last 6 months in ${currency}`}
-      >
-        {/* y=max + y=0 reference lines. SVG attributes — not Tailwind —
-            because the dashboard's Tailwind JIT doesn't scan panel TSX
-            sources, so utility classes like "fill-green-500/80" or
-            "text-text-dim" silently render as currentColor (i.e. black
-            on the dark theme). Inline style w/ CSS vars keeps things
-            themable; literal rgba covers the green/yellow accents. */}
-        <line
-          x1={padLeft}
-          y1={padTop}
-          x2={W - padRight}
-          y2={padTop}
-          stroke="var(--border)"
-          strokeOpacity={0.6}
-        />
-        <line
-          x1={padLeft}
-          y1={padTop + chartH}
-          x2={W - padRight}
-          y2={padTop + chartH}
-          stroke="var(--border)"
-        />
-        <text
-          x={padLeft - 6}
-          y={padTop + 4}
-          textAnchor="end"
-          fill="var(--text-dim)"
-          fontSize="10"
-        >
-          {fmtShort(max)}
-        </text>
-        <text
-          x={padLeft - 6}
-          y={padTop + chartH + 4}
-          textAnchor="end"
-          fill="var(--text-dim)"
-          fontSize="10"
-        >
-          0
-        </text>
-
-        {data.map((d, i) => {
-          const total = d.paid + d.unpaid;
-          const totalH = (total / max) * chartH;
-          const paidH = (d.paid / max) * chartH;
-          const x = padLeft + i * slotW + barOff;
-          const yTop = padTop + chartH - totalH;
-          const yPaidTop = padTop + chartH - paidH;
-          const monthShort = new Date(labels[i] + "-01").toLocaleDateString(undefined, {
-            month: "short",
-          });
-          return (
-            <g key={labels[i]}>
-              {/* unpaid stack (top) */}
-              {totalH - paidH > 0 && (
-                <rect
-                  x={x}
-                  y={yTop}
-                  width={barW}
-                  height={totalH - paidH}
-                  fill="rgba(234, 179, 8, 0.7)"
-                  rx={1}
-                >
-                  <title>
-                    {labels[i]} pending: {fmtMoney(d.unpaid, currency)}
-                  </title>
-                </rect>
-              )}
-              {/* paid stack (bottom) */}
-              {paidH > 0 && (
-                <rect
-                  x={x}
-                  y={yPaidTop}
-                  width={barW}
-                  height={paidH}
-                  fill="rgba(34, 197, 94, 0.85)"
-                  rx={1}
-                >
-                  <title>
-                    {labels[i]} paid: {fmtMoney(d.paid, currency)}
-                  </title>
-                </rect>
-              )}
-              {/* empty-bucket dotted baseline so the eye picks up the gap */}
-              {total === 0 && (
-                <line
-                  x1={x}
-                  y1={padTop + chartH}
-                  x2={x + barW}
-                  y2={padTop + chartH}
-                  stroke="var(--text-dim)"
-                  strokeWidth={1.5}
-                  strokeOpacity={0.6}
-                />
-              )}
-              <text
-                x={x + barW / 2}
-                y={padTop + chartH + 16}
-                textAnchor="middle"
-                fill="var(--text-muted)"
-                fontSize="10"
-              >
-                {monthShort}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-    </div>
   );
 }
 
@@ -1394,7 +681,19 @@ function BillsTab({
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<Bill | null>(null);
   const [status, setStatus] = useState("");
-  const PAGE_SIZE = 200;
+  const PAGE_SIZE = 50;
+  const [sort, setSort] = useState("");
+  const [quick, setQuick] = useState("");
+  const [checked, check] = useState<number[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [detailError, setDetailError] = useState("");
+  const [revision, refresh] = useState(0);
+  const active = useRef<number | null>(null);
+  const locked = useRef(false);
+  const listReq = useRef<AbortController | null>(null);
+  const detailReq = useRef<AbortController | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Drop-to-create-bill flow: stash the dropped file, prompt for
   // vendor, then submit multipart to /bills/from-file.
@@ -1411,24 +710,34 @@ function BillsTab({
   const bareFileInputRef = useRef<HTMLInputElement>(null);
 
   const loadList = useCallback(async () => {
+    listReq.current?.abort();
+    const ctrl = (listReq.current = new AbortController());
+    setLoading(true);
     setStatus("Loading…");
     try {
       const query: Record<string, string> = {
         limit: String(PAGE_SIZE),
         offset: String(page * PAGE_SIZE),
       };
+      if (sort) {
+        query.sort = sort.replace(/^-/, "");
+        query.direction = sort.startsWith("-") ? "desc" : "asc";
+      }
+      if (quick) query.quick = quick;
       if (statusFilter) query.status = statusFilter;
       if (search) query.q = search;
       if (dateRange) {
         const now = new Date();
         const since = new Date(now);
-        if (dateRange === "1m") {
-          since.setMonth(since.getMonth() - 1);
-        } else if (dateRange === "3m") {
-          since.setMonth(since.getMonth() - 3);
-        } else if (dateRange === "6m") {
-          since.setMonth(since.getMonth() - 6);
-        } else if (dateRange === "ytd") {
+        if (dateRange !== "ytd") {
+          since.setMonth(now.getMonth() - parseInt(dateRange), 1);
+          since.setDate(
+            Math.min(
+              now.getDate(),
+              new Date(since.getFullYear(), since.getMonth() + 1, 0).getDate(),
+            ),
+          );
+        } else {
           since.setMonth(0, 1);
         }
         query.since = dateOnly(since);
@@ -1438,13 +747,37 @@ function BillsTab({
         "/bills",
         undefined,
         query,
+        ctrl.signal,
       );
-      setList(res.bills || []);
-      setTotal(res.total ?? (res.bills || []).length);
+      if (ctrl.signal.aborted) return;
+      const items = res.bills || [];
+      const count = res.total ?? items.length;
+      if (!items.length && page > 0) {
+        setPage(Math.max(0, Math.ceil(count / PAGE_SIZE) - 1));
+        return;
+      }
+      setList(items);
+      setTotal(count);
+      setStatus(
+        count
+          ? page * PAGE_SIZE +
+              1 +
+              "–" +
+              (page * PAGE_SIZE + items.length) +
+              " of " +
+              count
+          : "No bills",
+      );
     } catch (err) {
-      setStatus(`Error: ${(err as Error).message}`);
+      if (!ctrl.signal.aborted) {
+        setList([]);
+        setTotal(0);
+        setStatus("Error: " + (err as Error).message);
+      }
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
     }
-  }, [apiCall, statusFilter, dateRange, search, page]);
+  }, [apiCall, statusFilter, dateRange, search, page, sort, quick]);
 
   // Debounce the search field into `search`, and reset to the first
   // page whenever the query text changes.
@@ -1457,61 +790,197 @@ function BillsTab({
   }, [searchInput]);
 
   useEffect(() => {
+    check([]);
     loadList();
+    return () => listReq.current?.abort();
   }, [loadList]);
-
-  // Keep the status line in sync with the current page window.
-  useEffect(() => {
-    if (total === 0) {
-      setStatus("No bills");
-      return;
-    }
-    const from = page * PAGE_SIZE + 1;
-    const to = Math.min(total, page * PAGE_SIZE + list.length);
-    setStatus(`${from}–${to} of ${total}`);
-  }, [total, page, list.length]);
-
-  useAppEvents("bills", projectId, () => {
-    loadList();
-    if (selectedId) loadDetail(selectedId);
-  });
-
+  useEffect(
+    () => () => {
+      detailReq.current?.abort();
+      clearTimeout(timer.current);
+    },
+    [],
+  );
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
   const loadDetail = useCallback(
     async (id: number) => {
+      if (active.current !== id) return;
+      detailReq.current?.abort();
+      const ctrl = (detailReq.current = new AbortController());
+      setDetailError("");
       try {
-        const res = await apiCall<{ bill: Bill }>("GET", `/bills/${id}`);
+        const res = await apiCall<{ bill: Bill }>(
+          "GET",
+          "/bills/" + id,
+          undefined,
+          {},
+          ctrl.signal,
+        );
+        if (ctrl.signal.aborted || active.current !== id) return;
+        if (res.bill?.id !== id)
+          throw Error("Invoice response did not match selection");
+        // Older sidecars ignore offset. Stop if a page contains no new IDs.
+        const payments = res.bill.payments ?? [];
+        if (payments.length === 200) {
+          const seen = new Set(payments.map((p) => p.id));
+          for (let offset = 200; !ctrl.signal.aborted; offset += 100) {
+            const page = await apiCall<{ payments: Payment[] }>(
+              "GET",
+              "/bills/" + id + "/payments",
+              undefined,
+              { offset: String(offset) },
+              ctrl.signal,
+            );
+            if (ctrl.signal.aborted || active.current !== id) return;
+            const more = (page.payments || []).filter((p) => !seen.has(p.id));
+            if (!more.length) break;
+            for (const p of more) {
+              seen.add(p.id);
+              payments.push(p);
+            }
+            if (page.payments.length < 100) break;
+          }
+        }
         setDetail(res.bill);
       } catch (err) {
-        setStatus(`Detail error: ${(err as Error).message}`);
+        if (!ctrl.signal.aborted && active.current === id) {
+          setDetail(null);
+          setDetailError((err as Error).message);
+        }
       }
     },
     [apiCall],
   );
+  const select = (id: number | null) => {
+    if (locked.current) return;
+    detailReq.current?.abort();
+    active.current = id;
+    setSelectedId(id);
+    setDetail(null);
+    setDetailError("");
+    check([]);
+    if (id !== null) loadDetail(id);
+  };
+  const reload = useRef(() => {});
+  reload.current = () => {
+    loadList();
+    if (active.current !== null) loadDetail(active.current);
+    else refresh((n) => n + 1);
+  };
+  const queueRefresh = () => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      if (!locked.current) reload.current();
+    }, 120);
+  };
+  useAppEvents("bills", projectId, () => {
+    if (!locked.current && !uploading) queueRefresh();
+  });
 
-  const select = useCallback(
-    (id: number) => {
-      setSelectedId(id);
-      loadDetail(id);
-    },
-    [loadDetail],
-  );
-
+  const run = async (action: () => Promise<void>) => {
+    if (locked.current || uploading) return;
+    locked.current = true;
+    setBusy(true);
+    try {
+      await action();
+    } catch (err) {
+      dialogs.toast({ message: (err as Error).message, level: "error" });
+    } finally {
+      clearTimeout(timer.current);
+      if (active.current !== null)
+        await Promise.all([loadList(), loadDetail(active.current)]);
+      else {
+        await loadList();
+        refresh((n) => n + 1);
+      }
+      locked.current = false;
+      setBusy(false);
+    }
+  };
+  const selected = list.filter((b) => checked.includes(b.id) && owed(b) > 0);
+  const bulk = async (schedule: boolean) => {
+    const targets = selected.filter(
+      (b) => b.status === (schedule ? "approved" : "received"),
+    );
+    if (!targets.length) return;
+    const body = targets.map(billLabel).join("\n");
+    let payload: Record<string, string> | undefined;
+    if (schedule) {
+      const form = await dialogs.form({
+        title: "Schedule " + targets.length + " approved bills",
+        body,
+        fields: [
+          {
+            name: "scheduled_for",
+            type: "date",
+            label: "Payment date",
+            initialValue: new Date().toISOString().slice(0, 10),
+            required: true,
+          },
+          {
+            name: "method",
+            label: "Method",
+            type: "select",
+            initialValue: "wire",
+            options: ["wire", "ach", "card", "check", "cash", "other"].map(
+              (value) => ({ value, label: value }),
+            ),
+          },
+        ],
+        submitLabel: "Schedule",
+      });
+      if (!form) return;
+      payload = form;
+    } else if (
+      !(await dialogs.confirm({
+        title: "Approve " + targets.length + " received bills?",
+        body,
+        confirmLabel: "Approve selected",
+      }))
+    )
+      return;
+    const failed: number[] = [];
+    for (const b of targets) {
+      try {
+        await apiCall(
+          "POST",
+          "/bills/" + b.id + (schedule ? "/schedule" : "/approve"),
+          payload,
+        );
+      } catch (err) {
+        failed.push(b.id);
+        dialogs.toast({
+          message: billLabel(b) + " · " + (err as Error).message,
+          level: "error",
+        });
+      }
+    }
+    check(failed);
+    dialogs.toast({
+      message:
+        targets.length -
+        failed.length +
+        " of " +
+        targets.length +
+        (schedule ? " scheduled" : " approved"),
+      level: failed.length ? "error" : "info",
+    });
+  };
   const approve = async () => {
     if (!detail) return;
     const ok = await dialogs.confirm({
       title: "Approve this bill?",
-      body: "It will become eligible for payment.",
+      body: billLabel(detail) + "\nThis makes the bill eligible for payment.",
       confirmLabel: "Approve",
     });
     if (!ok) return;
     try {
       await apiCall("POST", `/bills/${detail.id}/approve`);
-      await loadList();
-      await loadDetail(detail.id);
     } catch (err) {
-      dialogs.toast({ message: `Approve failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Approve failed: ${(err as Error).message}`,
+        level: "error",
+      });
     }
   };
 
@@ -1519,7 +988,9 @@ function BillsTab({
     if (!detail) return;
     const reason = await dialogs.text({
       title: "Reject bill",
-      body: "Vendor will need to send a corrected invoice.",
+      body:
+        billLabel(detail) +
+        "\nThe vendor will need to send a corrected invoice.",
       label: "Reason",
       multiline: true,
       required: true,
@@ -1528,10 +999,11 @@ function BillsTab({
     if (!reason) return;
     try {
       await apiCall("POST", `/bills/${detail.id}/reject`, { reason });
-      await loadList();
-      await loadDetail(detail.id);
     } catch (err) {
-      dialogs.toast({ message: `Reject failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Reject failed: ${(err as Error).message}`,
+        level: "error",
+      });
     }
   };
 
@@ -1539,6 +1011,7 @@ function BillsTab({
     if (!detail) return;
     const result = await dialogs.form({
       title: "Schedule payment",
+      body: billLabel(detail),
       fields: [
         {
           name: "scheduled_for",
@@ -1568,33 +1041,35 @@ function BillsTab({
       await apiCall("POST", `/bills/${detail.id}/schedule`, {
         scheduled_for: result.scheduled_for,
         method: result.method,
- request_key: crypto.randomUUID(),
+        request_key: crypto.randomUUID(),
       });
-      await loadList();
-      await loadDetail(detail.id);
     } catch (err) {
-      dialogs.toast({ message: `Schedule failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Schedule failed: ${(err as Error).message}`,
+        level: "error",
+      });
     }
   };
 
-  const pendingRequest = (body:unknown) => {
-    const storageKey=`bills:pending:${installId}:${projectId}:${JSON.stringify(body)}`;
-    const key=sessionStorage.getItem(storageKey)||crypto.randomUUID();sessionStorage.setItem(storageKey,key);
-    return {key,clear:()=>sessionStorage.removeItem(storageKey)};
+  const pendingRequest = (body: unknown) => {
+    const storageKey = `bills:pending:${installId}:${projectId}:${JSON.stringify(body)}`;
+    const key = sessionStorage.getItem(storageKey) || crypto.randomUUID();
+    sessionStorage.setItem(storageKey, key);
+    return { key, clear: () => sessionStorage.removeItem(storageKey) };
   };
   const recordPayment = async () => {
     if (!detail) return;
-    const remaining = detail.total_cents - (detail.credit_minor||0) - detail.amount_paid_cents;
-    const precision=new Intl.NumberFormat(undefined,{style:"currency",currency:detail.currency}).resolvedOptions().maximumFractionDigits??2;
+    const remaining = owed(detail);
+    const precision = digitsFor(detail.currency);
     const result = await dialogs.form({
       title: "Record outbound payment",
-      body: `Outstanding: ${fmtMoney(remaining, detail.currency)}.`,
+      body: billLabel(detail),
       fields: [
         {
           name: "amount",
           label: `Amount (${detail.currency})`,
           type: "text",
-          initialValue: String(remaining/10**precision),
+          initialValue: String(remaining / 10 ** precision),
           required: true,
         },
         {
@@ -1615,26 +1090,40 @@ function BillsTab({
       submitLabel: "Record payment",
     });
     if (!result) return;
-    const rawAmount=Number(result.amount)*10**precision;
- const amount=Math.round(rawAmount);
-    if (!Number.isFinite(rawAmount) || Math.abs(rawAmount-amount)>0.000001 || amount <= 0) {
+    const rawAmount = Number(result.amount) * 10 ** precision;
+    const amount = Math.round(rawAmount);
+    if (amount > remaining) {
+      dialogs.toast({
+        message: "Payment exceeds the outstanding balance.",
+        level: "error",
+      });
+      return;
+    }
+    if (
+      !Number.isSafeInteger(amount) ||
+      Math.abs(rawAmount - amount) > 0.000001 ||
+      amount <= 0
+    ) {
       dialogs.toast({
         message: "Enter a positive amount using the currency’s precision.",
         level: "error",
       });
       return;
     }
-    const request=pendingRequest({bill_id:detail.id,amount,method:result.method});
+    const request = pendingRequest({
+      bill_id: detail.id,
+      amount,
+      method: result.method,
+    });
     try {
       await apiCall("POST", "/payments", {
         bill_id: detail.id,
         amount_cents: amount,
         method: result.method,
- request_key:request.key,
+        request_key: request.key,
       });
-      await loadList();
-      await loadDetail(detail.id);
- request.clear();
+
+      request.clear();
     } catch (err) {
       dialogs.toast({
         message: `Record payment failed: ${(err as Error).message}`,
@@ -1645,17 +1134,62 @@ function BillsTab({
 
   const recordAdjustment = async () => {
     if (!detail) return;
-    const result = await dialogs.form({title:"Record bill adjustment",fields:[
-      {name:"kind",label:"Adjustment",type:"select",initialValue:"credit",options:[{value:"credit",label:"Supplier credit (reduce amount owed)"},{value:"refund",label:"Refund received"},{value:"reversal",label:"Reverse incorrect payment record"}]},
-      {name:"amount",label:`Amount (${detail.currency})`,type:"text"},
-      {name:"reason",label:"Reason / supporting reference",type:"text"}
-    ],submitLabel:"Record adjustment"});
-    if(!result)return;
-    const digits=new Intl.NumberFormat(undefined,{style:"currency",currency:detail.currency}).resolvedOptions().maximumFractionDigits??2;
-    const n=Number(result.amount)*10**digits;
-    if(!result.reason?.trim()||!Number.isFinite(n)||n<=0||Math.abs(n-Math.round(n))>0.000001){dialogs.toast({message:"Enter a positive amount and a reason.",level:"error"});return}
-    const request=pendingRequest({bill_id:detail.id,kind:result.kind,amount:n,reason:result.reason});
-    try{await apiCall("POST",`/bills/${detail.id}/adjustments`,{kind:result.kind,amount_minor:Math.round(n),reason:result.reason,request_key:request.key});await loadList();await loadDetail(detail.id);request.clear()}catch(err){dialogs.toast({message:(err as Error).message,level:"error"})}
+    const result = await dialogs.form({
+      title: "Record bill adjustment",
+      body: billLabel(detail),
+      fields: [
+        {
+          name: "kind",
+          label: "Adjustment",
+          type: "select",
+          initialValue: "credit",
+          options: [
+            { value: "credit", label: "Supplier credit (reduce amount owed)" },
+            { value: "refund", label: "Refund received" },
+            { value: "reversal", label: "Reverse incorrect payment record" },
+          ],
+        },
+        { name: "amount", label: `Amount (${detail.currency})`, type: "text" },
+        {
+          name: "reason",
+          label: "Reason / supporting reference",
+          type: "text",
+        },
+      ],
+      submitLabel: "Record adjustment",
+    });
+    if (!result) return;
+    const digits = digitsFor(detail.currency);
+    const n = Number(result.amount) * 10 ** digits;
+    if (
+      !result.reason?.trim() ||
+      !Number.isSafeInteger(Math.round(n)) ||
+      n <= 0 ||
+      Math.abs(n - Math.round(n)) > 0.000001
+    ) {
+      dialogs.toast({
+        message: "Enter a positive amount and a reason.",
+        level: "error",
+      });
+      return;
+    }
+    const request = pendingRequest({
+      bill_id: detail.id,
+      kind: result.kind,
+      amount: n,
+      reason: result.reason,
+    });
+    try {
+      await apiCall("POST", `/bills/${detail.id}/adjustments`, {
+        kind: result.kind,
+        amount_minor: Math.round(n),
+        reason: result.reason,
+        request_key: request.key,
+      });
+      request.clear();
+    } catch (err) {
+      dialogs.toast({ message: (err as Error).message, level: "error" });
+    }
   };
 
   // The persistent "+ New" button reuses the hidden file input from
@@ -1677,10 +1211,11 @@ function BillsTab({
     const fd = new FormData();
     fd.append("file", f);
     fd.append("bill_json", JSON.stringify(body));
-    const r = await fetch(
-      `${API}/bills/from-file?${queryString()}`,
-      { method: "POST", credentials: "same-origin", body: fd },
-    );
+    const r = await fetch(`${API}/bills/from-file?${queryString()}`, {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+    });
     if (!r.ok) {
       const text = await r.text().catch(() => "");
       let message = text || `Upload failed (${r.status})`;
@@ -1756,7 +1291,9 @@ function BillsTab({
   // awaits; onVendorPicked / cancel resolves it with the picked vendor
   // or null. Without this bridge a multi-file batch would race ahead
   // and start uploading the next file while the modal is still open.
-  const vendorPickResolverRef = useRef<((v: Vendor | null) => void) | null>(null);
+  const vendorPickResolverRef = useRef<((v: Vendor | null) => void) | null>(
+    null,
+  );
 
   // Batch progress state — null when not uploading. Drives the
   // "Uploading 2 of 5…" text in the sidebar status line.
@@ -1801,7 +1338,10 @@ function BillsTab({
         vendorPickResolverRef.current = resolve;
       });
       if (!vendor) return null; // cancelled
-      const retryBody: Record<string, unknown> = { vendor_id: vendor.id, ...body };
+      const retryBody: Record<string, unknown> = {
+        vendor_id: vendor.id,
+        ...body,
+      };
       return await submitFromFile(f, retryBody);
     }
   };
@@ -1812,7 +1352,7 @@ function BillsTab({
   // the batch — that way one bad PDF doesn't kill an evening of
   // expense scanning.
   const uploadMany = async (files: File[]) => {
-    if (uploading || files.length === 0) return;
+    if (locked.current || uploading || files.length === 0) return;
     let paidBlock: Record<string, string> | null = null;
     if (uploadAsPaid) {
       paidBlock = await collectPaidBlock();
@@ -1846,6 +1386,7 @@ function BillsTab({
     setUploading(false);
     await loadList();
     if (lastBillId != null) select(lastBillId);
+    else refresh((n) => n + 1);
     if (files.length > 1) {
       const parts = [`${succeeded} uploaded`];
       if (failed > 0) parts.push(`${failed} failed`);
@@ -1861,14 +1402,14 @@ function BillsTab({
     e.preventDefault();
     setDragOver(false);
     const files = Array.from(e.dataTransfer.files ?? []);
-    if (files.length > 0) await uploadMany(files);
+    if (files.length > 0 && active.current === null) await uploadMany(files);
   };
 
   const onFilePicked = async (e: ReactChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     // Reset the input first so re-picking the same file works.
     e.target.value = "";
-    if (files.length > 0) await uploadMany(files);
+    if (files.length > 0 && active.current === null) await uploadMany(files);
   };
 
   const onVendorPicked = async (vendor: Vendor) => {
@@ -1891,7 +1432,10 @@ function BillsTab({
       await loadList();
       select(j.bill.id);
     } catch (err) {
-      dialogs.toast({ message: `Create failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Create failed: ${(err as Error).message}`,
+        level: "error",
+      });
     }
   };
 
@@ -1924,19 +1468,21 @@ function BillsTab({
     if (reason === null) return;
     try {
       await apiCall("POST", `/bills/${detail.id}/void`, { reason });
-      await loadList();
-      await loadDetail(detail.id);
     } catch (err) {
-      dialogs.toast({ message: `Void failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Void failed: ${(err as Error).message}`,
+        level: "error",
+      });
     }
   };
 
   return (
     <div
-      className="h-full flex relative"
+      className="h-full overflow-auto relative p-3 md:p-5"
+      key={selectedId ?? "dashboard"}
       onDragEnter={(e) => {
         e.preventDefault();
-        setDragOver(true);
+        if (active.current === null) setDragOver(true);
       }}
       onDragOver={(e) => e.preventDefault()}
       onDragLeave={(e) => {
@@ -1972,239 +1518,267 @@ function BillsTab({
           onCancel={onVendorPickCancel}
         />
       )}
-      <aside className="w-96 border-r border-border flex flex-col">
-        <div className="p-2 border-b border-border space-y-2">
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search bills…"
-              className="flex-1 bg-bg-input border border-border rounded px-2 py-1 text-sm"
-            />
-            <button
-              type="button"
-              onClick={newBill}
-              disabled={uploading}
-              className="px-2.5 py-1 text-sm bg-accent text-bg rounded hover:bg-accent/90 disabled:opacity-50 whitespace-nowrap inline-flex items-center gap-1.5"
-              title="Upload one or more PDFs / images to draft new bills"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="h-3.5 w-3.5"
-                aria-hidden="true"
-              >
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-              {uploading
-                ? batchProgress
-                  ? `${batchProgress.current}/${batchProgress.total}…`
-                  : "Uploading…"
-                : "Upload"}
-            </button>
-          </div>
-          <label className="flex items-center gap-2 text-xs text-text-muted cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={uploadAsPaid}
-              onChange={(e) => setUploadAsPaid(e.target.checked)}
-              className="accent-accent"
-            />
-            <span>
-              Already paid (skip approve / schedule)
-            </span>
-          </label>
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value);
-              setPage(0);
-            }}
-            className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
-          >
-            <option value="">All statuses</option>
-            <option value="received">Received</option>
-            <option value="approved">Approved</option>
-            <option value="scheduled">Scheduled</option>
-            <option value="paid">Paid</option>
-            <option value="disputed">Disputed</option>
-            <option value="void">Void</option>
-          </select>
-          <select
-            value={dateRange}
-            onChange={(e) => {
-              setDateRange(e.target.value);
-              setPage(0);
-            }}
-            className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
-            title="Filter by bill date"
-          >
-            <option value="">All bill dates</option>
-            <option value="1m">Past month</option>
-            <option value="3m">Last 3 months</option>
-            <option value="6m">Last 6 months</option>
-            <option value="ytd">This year</option>
-          </select>
-        </div>
-        <div className="flex-1 overflow-auto">
-          {list.length === 0 && (search || statusFilter || dateRange) ? (
-            <div className="p-6 text-center text-sm text-text-muted">
-              No bills match your search or filter.
-            </div>
-          ) : list.length === 0 ? (
-            <div className="p-4">
-              <div
-                onClick={() => bareFileInputRef.current?.click()}
-                className={`border-2 border-dashed rounded p-6 text-center cursor-pointer transition-colors ${
-                  uploading
-                    ? "border-accent bg-accent/10"
-                    : "border-border hover:border-accent hover:bg-bg-input/30"
-                }`}
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  className="mx-auto mb-2 text-text-muted h-8 w-8"
-                  aria-hidden="true"
-                >
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="17 8 12 3 7 8" />
-                  <line x1="12" y1="3" x2="12" y2="15" />
-                </svg>
-                <p className="text-sm text-text">
-                  {uploading
-                    ? batchProgress
-                      ? `Uploading ${batchProgress.current} of ${batchProgress.total}…`
-                      : "Uploading…"
-                    : "Drop one or more PDFs here, or click to browse"}
-                </p>
-                <p className="text-xs text-text-muted mt-1">
-                  OCR auto-fills vendor + line items when bound
-                </p>
+      {selectedId === null ? (
+        <div className="space-y-5 max-w-7xl mx-auto">
+          <SpendChart apiCall={apiCall} select={select} revision={revision} />
+          <section className="rounded-lg border border-border overflow-hidden">
+            <fieldset disabled={busy || uploading} className="min-w-0">
+              <div className="flex flex-wrap gap-2 p-2 text-sm">
+                <h2 className="font-semibold mr-auto">Bills</h2>
+                {[
+                  ["", "All"],
+                  ["open", "Outstanding"],
+                  ["overdue", "Overdue"],
+                  ["week", "Due this week"],
+                ].map(([value, label]) => (
+                  <button
+                    type="button"
+                    className={
+                      quick === value
+                        ? "rounded bg-accent text-bg px-2"
+                        : "rounded border border-border px-2"
+                    }
+                    aria-pressed={quick === value}
+                    key={value}
+                    onClick={() => {
+                      setQuick(value);
+                      setStatusFilter("");
+                      setPage(0);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {sort && (
+                  <button
+                    className="underline"
+                    onClick={() => {
+                      setSort("");
+                      setPage(0);
+                    }}
+                  >
+                    Reset order
+                  </button>
+                )}
               </div>
-            </div>
-          ) : (
-            <ul>
-              {list.map((b) => (
-                <li
-                  key={b.id}
-                  onClick={() => select(b.id)}
-                  className={`px-3 py-2 cursor-pointer border-b border-border hover:bg-bg-input/50 ${
-                    b.id === selectedId ? "bg-bg-input" : ""
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm text-text font-medium truncate">
-                      {b.vendor_name || `Vendor #${b.vendor_id}`}
-                    </span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded ${
-                        STATUS_TONE[b.status]
-                      }`}
+              <div className="p-2 border-b border-border space-y-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    aria-label="Search bills"
+                    placeholder="Search invoice, vendor or category…"
+                    style={{ minWidth: 0 }}
+                    className="flex-1 bg-bg-input border border-border rounded px-2 py-1 text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={newBill}
+                    disabled={uploading}
+                    className="px-2.5 py-1 text-sm bg-accent text-bg rounded hover:bg-accent/90 disabled:opacity-50 whitespace-nowrap inline-flex items-center gap-1.5"
+                    title="Upload one or more PDFs / images to draft new bills"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="h-3.5 w-3.5"
+                      aria-hidden="true"
                     >
-                      {b.status}
-                    </span>
-                  </div>
-                  <div className="text-xs text-text-muted mt-0.5 flex items-center justify-between gap-2">
-                    <span className="truncate">
-                      {b.vendor_invoice_number || `Bill #${b.id}`}
-                    </span>
-                    <span className="text-text">
-                      {fmtMoney(b.total_cents, b.currency)}
-                    </span>
-                  </div>
-                  {(b.vendor_invoice_date || b.paid_at) && (
-                    <div className="text-[11px] text-text-dim mt-0.5 flex items-center gap-2 truncate">
-                      {b.vendor_invoice_date && (
-                        <span>Issued {fmtDate(b.vendor_invoice_date)}</span>
-                      )}
-                      {b.vendor_invoice_date && b.paid_at && (
-                        <span className="text-text-dim/60">·</span>
-                      )}
-                      {b.paid_at && (
-                        <span>Paid {fmtDate(b.paid_at)}</span>
-                      )}
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-        <div className="p-2 text-xs border-t border-border flex items-center justify-between gap-2">
-          {batchProgress ? (
-            <span className="text-accent">
-              Uploading {batchProgress.current} of {batchProgress.total}…
-            </span>
-          ) : (
-            <span className="text-text-dim truncate">{status}</span>
-          )}
-          {total > PAGE_SIZE && (
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                disabled={page === 0}
-                className="px-2 py-0.5 rounded border border-border hover:bg-bg-input/50 disabled:opacity-40 disabled:cursor-default"
-                title="Previous page"
-              >
-                Prev
-              </button>
-              <span className="text-text-dim tabular-nums">
-                {page + 1}/{pageCount}
-              </span>
-              <button
-                type="button"
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-                disabled={page >= pageCount - 1}
-                className="px-2 py-0.5 rounded border border-border hover:bg-bg-input/50 disabled:opacity-40 disabled:cursor-default"
-                title="Next page"
-              >
-                Next
-              </button>
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="17 8 12 3 7 8" />
+                      <line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                    {uploading
+                      ? batchProgress
+                        ? `${batchProgress.current}/${batchProgress.total}…`
+                        : "Uploading…"
+                      : "Upload"}
+                  </button>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-text-muted cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={uploadAsPaid}
+                    onChange={(e) => setUploadAsPaid(e.target.checked)}
+                    className="accent-accent"
+                  />
+                  <span>Already paid (skip approve / schedule)</span>
+                </label>
+                <select
+                  aria-label="Filter by status"
+                  value={statusFilter}
+                  onChange={(e) => {
+                    setStatusFilter(e.target.value);
+                    setQuick("");
+                    setPage(0);
+                  }}
+                  className="mr-2 bg-bg-input border border-border rounded px-2 py-1 text-sm"
+                >
+                  <option value="">All statuses</option>
+                  <option value="received">Received</option>
+                  <option value="approved">Approved</option>
+                  <option value="scheduled">Scheduled</option>
+                  <option value="paid">Paid</option>
+                  <option value="disputed">Disputed</option>
+                  <option value="void">Void</option>
+                </select>
+                <select
+                  value={dateRange}
+                  onChange={(e) => {
+                    setDateRange(e.target.value);
+                    setPage(0);
+                  }}
+                  className="bg-bg-input border border-border rounded px-2 py-1 text-sm"
+                  title="Filter by bill date"
+                >
+                  <option value="">All bill dates</option>
+                  <option value="1m">Past month</option>
+                  <option value="3m">Last 3 months</option>
+                  <option value="6m">Last 6 months</option>
+                  <option value="ytd">This year</option>
+                </select>
+              </div>
+            </fieldset>
+            {checked.length > 0 && (
+              <div className="flex gap-3 p-3 text-sm flex-wrap">
+                <span>{checked.length} selected</span>
+                <button
+                  className="text-accent disabled:opacity-40"
+                  disabled={
+                    busy ||
+                    uploading ||
+                    loading ||
+                    !selected.some((b) => b.status === "received")
+                  }
+                  onClick={() => run(() => bulk(false))}
+                >
+                  Approve received
+                </button>
+                <button
+                  className="text-accent disabled:opacity-40"
+                  disabled={
+                    busy ||
+                    uploading ||
+                    loading ||
+                    !selected.some((b) => b.status === "approved")
+                  }
+                  onClick={() => run(() => bulk(true))}
+                >
+                  Schedule approved
+                </button>
+              </div>
+            )}
+            {loading && (
+              <p role="status" className="p-3 text-sm">
+                Loading bills…
+              </p>
+            )}
+            {list.length ? (
+              <BillTable
+                rows={list}
+                checked={checked}
+                check={check}
+                disabled={loading || busy || uploading}
+                sort={sort}
+                changeSort={(v) => {
+                  setSort(v);
+                  setPage(0);
+                }}
+                select={select}
+              />
+            ) : (
+              !loading && (
+                <p className="text-center p-5 text-sm">
+                  {search || statusFilter || dateRange || quick
+                    ? "No matching bills"
+                    : "Drop PDFs or images here, or use Upload."}
+                </p>
+              )
+            )}
+            <div className="p-2 text-xs border-t border-border flex items-center justify-between gap-2">
+              {batchProgress ? (
+                <span className="text-accent">
+                  Uploading {batchProgress.current} of {batchProgress.total}…
+                </span>
+              ) : (
+                <span className="text-text-dim truncate">{status}</span>
+              )}
+              {total > PAGE_SIZE && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    disabled={busy || loading || page === 0}
+                    className="px-2 py-0.5 rounded border border-border hover:bg-bg-input/50 disabled:opacity-40 disabled:cursor-default"
+                    title="Previous page"
+                  >
+                    Prev
+                  </button>
+                  <span className="text-text-dim tabular-nums">
+                    {page + 1}/{pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPage((p) => Math.min(pageCount - 1, p + 1))
+                    }
+                    disabled={busy || loading || page >= pageCount - 1}
+                    className="px-2 py-0.5 rounded border border-border hover:bg-bg-input/50 disabled:opacity-40 disabled:cursor-default"
+                    title="Next page"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+          </section>
         </div>
-      </aside>
-
-      <main className="flex-1 overflow-auto p-6">
-        {!detail ? (
-          selectedId ? (
-            <div className="text-text-muted text-sm text-center mt-12">Loading…</div>
+      ) : (
+        <main className="space-y-4">
+          <button
+            disabled={busy}
+            className="text-accent text-sm"
+            onClick={() => select(null)}
+          >
+            ← Dashboard and bills
+          </button>
+          {detailError ? (
+            <p role="alert">
+              {detailError}{" "}
+              <button
+                className="underline"
+                onClick={() => loadDetail(selectedId)}
+              >
+                Retry
+              </button>
+            </p>
+          ) : !detail || detail.id !== selectedId ? (
+            <p role="status">Loading bill…</p>
           ) : (
-            <SpendChart apiCall={apiCall} projectId={projectId} />
-          )
-        ) : (
-          <BillDetail
-            bill={detail}
-            projectId={projectId}
-            installId={installId}
-            onApprove={approve}
-            onReject={reject}
-            onSchedule={schedule}
-            onRecordPayment={recordPayment}
- onAdjustment={recordAdjustment}
-            onVoid={voidIt}
-            onAttachmentChanged={() => {
-              loadList();
-              loadDetail(detail.id);
-            }}
-          />
-        )}
-      </main>
+            <fieldset disabled={busy} className="min-w-0">
+              <BillDetail
+                key={detail.id}
+                bill={detail}
+                projectId={projectId}
+                installId={installId}
+                onApprove={() => run(approve)}
+                onReject={() => run(reject)}
+                onSchedule={() => run(schedule)}
+                onRecordPayment={() => run(recordPayment)}
+                onAdjustment={() => run(recordAdjustment)}
+                onVoid={() => run(voidIt)}
+                onAttachmentChanged={queueRefresh}
+              />
+            </fieldset>
+          )}
+        </main>
+      )}
     </div>
   );
 }
@@ -2217,7 +1791,7 @@ function BillDetail({
   onReject,
   onSchedule,
   onRecordPayment,
- onAdjustment,
+  onAdjustment,
   onVoid,
   onAttachmentChanged,
 }: {
@@ -2228,255 +1802,280 @@ function BillDetail({
   onReject: () => void;
   onSchedule: () => void;
   onRecordPayment: () => void;
- onAdjustment: () => void;
+  onAdjustment: () => void;
   onVoid: () => void;
   onAttachmentChanged: () => void;
 }) {
-  const remaining = bill.total_cents - (bill.credit_minor||0) - bill.amount_paid_cents;
+  const remaining = owed(bill);
   const pdfHref = `/api/apps/bills/bills/${bill.id}/pdf?project_id=${encodeURIComponent(projectId)}`;
   const printHref = `/api/apps/bills/bills/${bill.id}/print?project_id=${encodeURIComponent(projectId)}`;
 
   return (
-    <div className="max-w-3xl space-y-6">
-      <header className="flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl text-text font-semibold flex items-center gap-2">
-            {bill.vendor_invoice_number || `Bill #${bill.id}`}
-            <span
-              className={`text-[11px] px-1.5 py-0.5 rounded ${STATUS_TONE[bill.status]}`}
-            >
-              {bill.status}
-            </span>
-            <span className="text-[10px] uppercase text-text-dim">
-              {bill.provider}
-            </span>
-          </h1>
-          <p className="text-text-muted text-sm mt-1">
-            {bill.vendor_name || `Vendor #${bill.vendor_id}`}
-            {bill.vendor_invoice_date ? ` · issued ${fmtDate(bill.vendor_invoice_date)}` : ""}
-            {bill.due_date ? ` · due ${fmtDate(bill.due_date)}` : ""}
-            {bill.paid_at ? ` · paid ${fmtDate(bill.paid_at)}` : ""}
-            {bill.category ? ` · ${bill.category}` : ""}
-          </p>
-        </div>
-        <div className="text-right">
-          <div className="text-2xl text-text font-semibold">
-            {fmtMoney(bill.total_cents, bill.currency)}
-          </div>
-          {bill.amount_paid_cents > 0 && (
-            <div className="text-xs text-text-muted">
-              Paid {fmtMoney(bill.amount_paid_cents, bill.currency)} · owed{" "}
-              {fmtMoney(Math.max(0, remaining), bill.currency)}
-            </div>
-          )}
-        </div>
-      </header>
-
-      {(bill.credit_minor||0)>0&&<p className="text-sm">Supplier credits: {fmtMoney(bill.credit_minor||0,bill.currency)} · Remaining: {fmtMoney(remaining,bill.currency)}</p>}
-      {bill.source_key&&<p className="text-xs text-text-muted">Linked source obligation: {bill.source_key}. Changes require an explicit adjustment.</p>}
-      {bill.status!=="void"&&<button className="rounded border border-border px-3 py-2 text-sm" onClick={onAdjustment}>Record credit, refund or reversal</button>}
-      {(bill.documents||[]).length>0&&<div className="text-sm space-y-1"><p>Supporting documents</p>{bill.documents!.map(d=><a key={d.file_id} className="block text-accent underline" href={`/api/apps/storage/files/${d.file_id}/content?project_id=${encodeURIComponent(projectId)}`} target="_blank" rel="noreferrer">{d.label} #{d.file_id}</a>)}</div>}
-
-      {bill.line_items && bill.line_items.length > 0 && (
-        <section>
-          <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">
-            Line items
-          </h2>
-          <table className="w-full text-sm">
-            <thead className="text-text-dim text-xs">
-              <tr className="border-b border-border">
-                <th className="text-left font-normal py-1">Description</th>
-                <th className="text-right font-normal py-1 w-16">Qty</th>
-                <th className="text-right font-normal py-1 w-28">Unit</th>
-                <th className="text-right font-normal py-1 w-20">Tax</th>
-                <th className="text-right font-normal py-1 w-32">Amount</th>
-              </tr>
-            </thead>
-            <tbody>
-              {bill.line_items.map((li, i) => (
-                <tr key={li.id ?? i} className="border-b border-border/50">
-                  <td className="py-1 text-text">{li.description}</td>
-                  <td className="py-1 text-right text-text-muted">
-                    {li.quantity}
-                  </td>
-                  <td className="py-1 text-right text-text-muted">
-                    {fmtMoney(li.unit_price_cents, bill.currency)}
-                  </td>
-                  <td className="py-1 text-right text-text-muted">
-                    {(li.tax_rate_bps / 100).toFixed(2)}%
-                  </td>
-                  <td className="py-1 text-right text-text">
-                    {fmtMoney(li.amount_cents, bill.currency)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-            <tfoot className="text-text">
-              <tr>
-                <td colSpan={4} className="text-right py-1 text-text-muted">
-                  Subtotal
-                </td>
-                <td className="text-right py-1">
-                  {fmtMoney(bill.subtotal_cents, bill.currency)}
-                </td>
-              </tr>
-              <tr>
-                <td colSpan={4} className="text-right py-1 text-text-muted">
-                  Input tax
-                </td>
-                <td className="text-right py-1">
-                  {fmtMoney(bill.tax_cents, bill.currency)}
-                </td>
-              </tr>
-              <tr className="font-medium">
-                <td colSpan={4} className="text-right py-1">
-                  Total
-                </td>
-                <td className="text-right py-1">
-                  {fmtMoney(bill.total_cents, bill.currency)}
-                </td>
-              </tr>
-            </tfoot>
-          </table>
-        </section>
-      )}
-
-      {(bill.approved_at || bill.scheduled_for) && (
-        <section>
-          <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">
-            Workflow
-          </h2>
-          <ul className="space-y-1 text-sm text-text-muted">
-            {bill.approved_at && (
-              <li>
-                Approved {fmtDateTime(bill.approved_at)}
-                {bill.approved_by ? ` by ${bill.approved_by}` : ""}
-              </li>
-            )}
-            {bill.scheduled_for && (
-              <li>
-                Scheduled for {fmtDate(bill.scheduled_for)}
-                {bill.scheduled_method ? ` (${bill.scheduled_method})` : ""}
-              </li>
-            )}
-            {bill.disputed_at && <li>Disputed {fmtDateTime(bill.disputed_at)}</li>}
-            {bill.voided_at && <li>Voided {fmtDateTime(bill.voided_at)}</li>}
-          </ul>
-        </section>
-      )}
-
-      <ExtractedByOCRBanner bill={bill} />
-
-      {bill.status !== "void" && (
-        <AttachedDocumentSection
-          bill={bill}
-          projectId={projectId}
-          installId={installId}
-          onChanged={onAttachmentChanged}
+    <div className={bill.attached_file_id ? "grid gap-5 lg:grid-cols-2" : ""}>
+      {bill.attached_file_id && (
+        <Original
+          key={bill.attached_file_id}
+          file={bill.attached_file_id}
+          project={projectId}
         />
       )}
-
-      {bill.notes && (
-        <section>
-          <h2 className="text-xs uppercase tracking-wide text-text-dim mb-1">
-            Notes
-          </h2>
-          <p className="text-sm text-text whitespace-pre-wrap">{bill.notes}</p>
-        </section>
-      )}
-
-      {bill.payments && bill.payments.length > 0 && (
-        <section>
-          <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">
-            Payments OUT ({bill.payments.length})
-          </h2>
-          <ul className="space-y-1">
-            {bill.payments.map((p) => (
-              <li
-                key={p.id}
-                className="text-sm flex items-center justify-between border border-border rounded px-2 py-1"
+      <div className="max-w-3xl space-y-6 min-w-0 overflow-auto">
+        <header className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="text-xl text-text font-semibold flex items-center gap-2">
+              {bill.vendor_invoice_number || `Bill #${bill.id}`}
+              <span
+                className={`text-[11px] px-1.5 py-0.5 rounded ${STATUS_TONE[bill.status]}`}
               >
-                <span className="flex items-center gap-2">
-                  <span className="text-[10px] uppercase text-text-dim w-12">
-                    {p.method}
-                  </span>
-                  <span className="text-text">{fmtDateTime(p.sent_at)}</span>
-                </span>
-                <span className="text-text">
-                  {fmtMoney(p.amount_cents, p.currency)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+                {bill.status}
+              </span>
+              <span className="text-[10px] uppercase text-text-dim">
+                {bill.provider}
+              </span>
+            </h1>
+            <p className="text-text-muted text-sm mt-1">
+              {bill.vendor_name || `Vendor #${bill.vendor_id}`}
+              {bill.vendor_invoice_date
+                ? ` · issued ${fmtDate(bill.vendor_invoice_date)}`
+                : ""}
+              {bill.due_date ? ` · due ${fmtDate(bill.due_date)}` : ""}
+              {bill.paid_at ? ` · paid ${fmtDate(bill.paid_at)}` : ""}
+              {bill.category ? ` · ${bill.category}` : ""}
+            </p>
+          </div>
+          <div className="text-right">
+            <div className="text-2xl text-text font-semibold">
+              {fmtMoney(bill.total_cents, bill.currency)}
+            </div>
+            {bill.amount_paid_cents > 0 && (
+              <div className="text-xs text-text-muted">
+                Paid {fmtMoney(bill.amount_paid_cents, bill.currency)} · owed{" "}
+                {fmtMoney(Math.max(0, remaining), bill.currency)}
+              </div>
+            )}
+          </div>
+        </header>
 
-      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
-        {bill.status === "received" && (
-          <>
+        {(bill.credit_minor || 0) > 0 && (
+          <p className="text-sm">
+            Supplier credits: {fmtMoney(bill.credit_minor || 0, bill.currency)}{" "}
+            · Remaining: {fmtMoney(remaining, bill.currency)}
+          </p>
+        )}
+        {bill.source_key && (
+          <p className="text-xs text-text-muted">
+            Linked source obligation: {bill.source_key}. Changes require an
+            explicit adjustment.
+          </p>
+        )}
+        {bill.status !== "void" && (
+          <button
+            className="rounded border border-border px-3 py-2 text-sm"
+            onClick={onAdjustment}
+          >
+            Record credit, refund or reversal
+          </button>
+        )}
+        {(bill.documents || []).length > 0 && (
+          <div className="text-sm space-y-1">
+            <p>Supporting documents</p>
+            {bill.documents!.map((d) => (
+              <a
+                key={d.file_id}
+                className="block text-accent underline"
+                href={`/api/apps/storage/files/${d.file_id}/content?project_id=${encodeURIComponent(projectId)}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {d.label} #{d.file_id}
+              </a>
+            ))}
+          </div>
+        )}
+
+        {bill.line_items && bill.line_items.length > 0 && (
+          <section>
+            <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">
+              Line items
+            </h2>
+            <table className="w-full text-sm">
+              <thead className="text-text-dim text-xs">
+                <tr className="border-b border-border">
+                  <th className="text-left font-normal py-1">Description</th>
+                  <th className="text-right font-normal py-1 w-16">Qty</th>
+                  <th className="text-right font-normal py-1 w-28">Unit</th>
+                  <th className="text-right font-normal py-1 w-20">Tax</th>
+                  <th className="text-right font-normal py-1 w-32">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {bill.line_items.map((li, i) => (
+                  <tr key={li.id ?? i} className="border-b border-border/50">
+                    <td className="py-1 text-text">{li.description}</td>
+                    <td className="py-1 text-right text-text-muted">
+                      {li.quantity}
+                    </td>
+                    <td className="py-1 text-right text-text-muted">
+                      {fmtMoney(li.unit_price_cents, bill.currency)}
+                    </td>
+                    <td className="py-1 text-right text-text-muted">
+                      {(li.tax_rate_bps / 100).toFixed(2)}%
+                    </td>
+                    <td className="py-1 text-right text-text">
+                      {fmtMoney(li.amount_cents, bill.currency)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot className="text-text">
+                <tr>
+                  <td colSpan={4} className="text-right py-1 text-text-muted">
+                    Subtotal
+                  </td>
+                  <td className="text-right py-1">
+                    {fmtMoney(bill.subtotal_cents, bill.currency)}
+                  </td>
+                </tr>
+                <tr>
+                  <td colSpan={4} className="text-right py-1 text-text-muted">
+                    Input tax
+                  </td>
+                  <td className="text-right py-1">
+                    {fmtMoney(bill.tax_cents, bill.currency)}
+                  </td>
+                </tr>
+                <tr className="font-medium">
+                  <td colSpan={4} className="text-right py-1">
+                    Total
+                  </td>
+                  <td className="text-right py-1">
+                    {fmtMoney(bill.total_cents, bill.currency)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </section>
+        )}
+
+        {(bill.approved_at || bill.scheduled_for) && (
+          <section>
+            <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">
+              Workflow
+            </h2>
+            <ul className="space-y-1 text-sm text-text-muted">
+              {bill.approved_at && (
+                <li>
+                  Approved {fmtDateTime(bill.approved_at)}
+                  {bill.approved_by ? ` by ${bill.approved_by}` : ""}
+                </li>
+              )}
+              {bill.scheduled_for && (
+                <li>
+                  Scheduled for {fmtDate(bill.scheduled_for)}
+                  {bill.scheduled_method ? ` (${bill.scheduled_method})` : ""}
+                </li>
+              )}
+              {bill.disputed_at && (
+                <li>Disputed {fmtDateTime(bill.disputed_at)}</li>
+              )}
+              {bill.voided_at && <li>Voided {fmtDateTime(bill.voided_at)}</li>}
+            </ul>
+          </section>
+        )}
+
+        <ExtractedByOCRBanner bill={bill} />
+
+        {bill.status !== "void" && (
+          <AttachedDocumentSection
+            bill={bill}
+            projectId={projectId}
+            installId={installId}
+            onChanged={onAttachmentChanged}
+          />
+        )}
+
+        {bill.notes && (
+          <section>
+            <h2 className="text-xs uppercase tracking-wide text-text-dim mb-1">
+              Notes
+            </h2>
+            <p className="text-sm text-text whitespace-pre-wrap">
+              {bill.notes}
+            </p>
+          </section>
+        )}
+
+        <Activity bill={bill} />
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
+          {remaining > 0 && bill.status === "received" && (
+            <>
+              <button
+                type="button"
+                onClick={onApprove}
+                className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg"
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                onClick={onReject}
+                className="px-3 py-1 text-sm text-orange-500 border border-orange-500/50 rounded hover:bg-orange-500/10"
+              >
+                Reject
+              </button>
+            </>
+          )}
+          {remaining > 0 && bill.status === "approved" && (
             <button
               type="button"
-              onClick={onApprove}
+              onClick={onSchedule}
               className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg"
             >
-              Approve
+              Schedule payment
             </button>
-            <button
-              type="button"
-              onClick={onReject}
-              className="px-3 py-1 text-sm text-orange-500 border border-orange-500/50 rounded hover:bg-orange-500/10"
-            >
-              Reject
-            </button>
-          </>
-        )}
-        {bill.status === "approved" && (
-          <button
-            type="button"
-            onClick={onSchedule}
-            className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg"
-          >
-            Schedule payment
-          </button>
-        )}
-        {(bill.status === "approved" || bill.status === "scheduled") && (
-          <button
-            type="button"
-            onClick={onRecordPayment}
-            className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg"
-          >
-            Record payment
-          </button>
-        )}
-        {bill.status !== "received" && bill.status !== "void" && (
-          <>
-            <a
-              href={printHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input"
-            >
-              Print
-            </a>
-            <a
-              href={pdfHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input"
-            >
-              PDF
-            </a>
-          </>
-        )}
-        {bill.status !== "paid" && bill.status !== "void" && (
-          <button
-            type="button"
-            onClick={onVoid}
-            className="px-3 py-1 text-sm text-red border border-red/50 rounded hover:bg-red/10 ml-auto"
-          >
-            Void
-          </button>
-        )}
+          )}
+          {remaining > 0 &&
+            (bill.status === "approved" || bill.status === "scheduled") && (
+              <button
+                type="button"
+                onClick={onRecordPayment}
+                className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg"
+              >
+                Record payment
+              </button>
+            )}
+          {bill.status !== "received" && bill.status !== "void" && (
+            <>
+              <a
+                href={printHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input"
+              >
+                Print
+              </a>
+              <a
+                href={pdfHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input"
+              >
+                PDF
+              </a>
+            </>
+          )}
+          {!bill.amount_paid_cents &&
+            bill.status !== "paid" &&
+            bill.status !== "void" && (
+              <button
+                type="button"
+                onClick={onVoid}
+                className="px-3 py-1 text-sm text-red border border-red/50 rounded hover:bg-red/10 ml-auto"
+              >
+                Void
+              </button>
+            )}
+        </div>
       </div>
     </div>
   );
@@ -2495,11 +2094,16 @@ function VendorsTab({
   const [selected, setSelected] = useState<Vendor | null>(null);
   const [openBills, setOpenBills] = useState<Bill[]>([]);
   const [recentPayments, setRecentPayments] = useState<Payment[]>([]);
-  const [lifetime, setLifetime] = useState<Record<string, number> | null>(null);
+  const [lifetime, setLifetime] = useState<Totals | null>(null);
   const [status, setStatus] = useState("");
 
+  const request = useRef<AbortController | null>(null);
+  const vendorRequest = useRef<AbortController | null>(null);
+  const [loading, setLoading] = useState(false);
   const load = useCallback(
     async (q = "") => {
+      request.current?.abort();
+      const ctrl = (request.current = new AbortController());
       setStatus("Loading…");
       try {
         const res = await apiCall<{ vendors: Vendor[] }>(
@@ -2507,7 +2111,9 @@ function VendorsTab({
           "/vendors",
           undefined,
           q ? { q } : {},
+          ctrl.signal,
         );
+        if (ctrl.signal.aborted) return;
         setList(res.vendors || []);
         setStatus(
           `${(res.vendors || []).length} vendor${
@@ -2515,17 +2121,24 @@ function VendorsTab({
           }`,
         );
       } catch (err) {
-        setStatus(`Error: ${(err as Error).message}`);
+        if (!ctrl.signal.aborted) setStatus(`Error: ${(err as Error).message}`);
       }
     },
     [apiCall],
   );
 
   useEffect(() => {
-    load("");
+    return () => {
+      request.current?.abort();
+      vendorRequest.current?.abort();
+    };
   }, [load]);
 
   useEffect(() => {
+    if (!search) {
+      load("");
+      return;
+    }
     const t = setTimeout(() => load(search.trim()), 250);
     return () => clearTimeout(t);
   }, [search, load]);
@@ -2537,6 +2150,9 @@ function VendorsTab({
   });
 
   const select = async (v: Vendor) => {
+    vendorRequest.current?.abort();
+    const ctrl = (vendorRequest.current = new AbortController());
+    setLoading(true);
     setSelected(v);
     setOpenBills([]);
     setRecentPayments([]);
@@ -2545,13 +2161,17 @@ function VendorsTab({
       const res = await apiCall<{
         open_bills: Bill[];
         recent_payments: Payment[];
-        lifetime: Record<string, number>;
-      }>("GET", `/vendors/${v.id}/context`);
+        lifetime: Totals;
+      }>("GET", `/vendors/${v.id}/context`, undefined, {}, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       setOpenBills(res.open_bills || []);
       setRecentPayments(res.recent_payments || []);
       setLifetime(res.lifetime || null);
     } catch (err) {
-      setStatus(`Detail error: ${(err as Error).message}`);
+      if (!ctrl.signal.aborted)
+        setStatus(`Detail error: ${(err as Error).message}`);
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
     }
   };
 
@@ -2579,15 +2199,17 @@ function VendorsTab({
     const email = result.email.trim();
     const name = result.name.trim() || email;
     try {
-      const res = await apiCall<{ vendor: Vendor }>(
-        "POST",
-        "/vendors",
-        { email, defaults: { name } },
-      );
+      const res = await apiCall<{ vendor: Vendor }>("POST", "/vendors", {
+        email,
+        defaults: { name },
+      });
       await load("");
       select(res.vendor);
     } catch (err) {
-      dialogs.toast({ message: `Create failed: ${(err as Error).message}`, level: "error" });
+      dialogs.toast({
+        message: `Create failed: ${(err as Error).message}`,
+        level: "error",
+      });
     }
   };
 
@@ -2596,7 +2218,12 @@ function VendorsTab({
   return (
     <div className="h-full flex">
       {dialogs.element}
-      <aside className="w-80 border-r border-border flex flex-col">
+      <aside
+        className={
+          (selected ? "hidden md:flex" : "flex") +
+          " w-full md:w-80 border-r border-border flex-col"
+        }
+      >
         <div className="p-2 border-b border-border flex items-center gap-2">
           <input
             type="text"
@@ -2621,6 +2248,14 @@ function VendorsTab({
               {list.map((v) => (
                 <li
                   key={v.id}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      select(v);
+                    }
+                  }}
                   onClick={() => select(v)}
                   className={`px-3 py-2 cursor-pointer border-b border-border hover:bg-bg-input/50 ${
                     selected?.id === v.id ? "bg-bg-input" : ""
@@ -2647,7 +2282,23 @@ function VendorsTab({
         </div>
       </aside>
 
-      <main className="flex-1 overflow-auto p-6">
+      <main
+        className={
+          (selected ? "block" : "hidden md:block") + " flex-1 overflow-auto p-4"
+        }
+      >
+        {selected && (
+          <button
+            className="md:hidden text-accent"
+            onClick={() => {
+              vendorRequest.current?.abort();
+              setSelected(null);
+            }}
+          >
+            ← Vendors
+          </button>
+        )}
+        {loading && <p role="status">Loading vendor…</p>}
         {!selected ? (
           <div className="text-text-muted text-sm text-center mt-12">
             Select a vendor to see open bills + payment history.
@@ -2655,7 +2306,9 @@ function VendorsTab({
         ) : (
           <div className="max-w-2xl space-y-6">
             <header>
-              <h1 className="text-xl text-text font-semibold">{selected.name}</h1>
+              <h1 className="text-xl text-text font-semibold">
+                {selected.name}
+              </h1>
               <p className="text-text-muted text-sm">
                 {selected.email || "—"}
                 {selected.phone ? ` · ${selected.phone}` : ""}
@@ -2689,26 +2342,40 @@ function VendorsTab({
               )}
             </header>
 
-            {lifetime && (
-              <section className="grid grid-cols-3 gap-2">
-                <Stat
-                  label="Billed"
-                  value={fmtMoney(Number(lifetime.billed_cents || 0), currency)}
-                />
-                <Stat
-                  label="Paid"
-                  value={fmtMoney(Number(lifetime.paid_cents || 0), currency)}
-                />
-                <Stat
-                  label="Owed"
-                  value={fmtMoney(
-                    Number(lifetime.outstanding_cents || 0),
-                    currency,
-                  )}
-                />
-              </section>
-            )}
-
+            {lifetime &&
+              (lifetime.by_currency?.length
+                ? lifetime.by_currency
+                : [lifetime]
+              ).map((t) => (
+                <section key={t.currency || currency}>
+                  <h2 className="text-sm mb-2">
+                    {t.currency || currency} · {t.bill_count || 0} bills
+                  </h2>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    <Stat
+                      label="Billed"
+                      value={fmtMoney(
+                        t.billed_cents || 0,
+                        t.currency || currency,
+                      )}
+                    />
+                    <Stat
+                      label="Paid"
+                      value={fmtMoney(
+                        t.paid_cents || 0,
+                        t.currency || currency,
+                      )}
+                    />
+                    <Stat
+                      label="Owed"
+                      value={fmtMoney(
+                        t.outstanding_cents || 0,
+                        t.currency || currency,
+                      )}
+                    />
+                  </div>
+                </section>
+              ))}
             <section>
               <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">
                 Open bills ({openBills.length})
@@ -2731,7 +2398,7 @@ function VendorsTab({
                         <span>{b.vendor_invoice_number || `#${b.id}`}</span>
                       </span>
                       <span className="text-text-muted">
-                        {fmtMoney(b.total_cents, b.currency)}
+                        {fmtMoney(owed(b), b.currency)}
                       </span>
                     </li>
                   ))}

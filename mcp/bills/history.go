@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,24 +35,20 @@ import (
 
 // historyTopic describes one topic's rows.
 type historyTopic struct {
-	idPrefix string
-	// from yields id, bill_id, t (julianday) for the project's rows.
-	from  string
-	build func(q rowQuerier, billID, id int64) (string, map[string]any, error)
+	idPrefix    string
+	from, extra string
 }
 
 var historyTopics = map[string]historyTopic{
 	"bill.payment_recorded": {
 		idPrefix: "bill-payment:",
-		from: `SELECT id, bill_id, COALESCE(julianday(sent_at), julianday(created_at)) AS t
-		       FROM bill_payments WHERE project_id = ? AND bill_id IS NOT NULL AND amount_cents > 0`,
-		build: paymentRecordedPayload,
+		from:     `SELECT id,bill_id,COALESCE(julianday(sent_at),julianday(created_at)) AS t, id AS payment_id FROM bill_payments WHERE project_id=? AND bill_id IS NOT NULL AND amount_cents>0`,
+		extra:    "'',0,''",
 	},
 	"bill.adjusted": {
 		idPrefix: "bill-adjustment:",
-		from: `SELECT id, bill_id, julianday(created_at) AS t
-		       FROM bill_adjustments WHERE project_id = ?`,
-		build: adjustedPayload,
+		from:     `SELECT id,bill_id,julianday(created_at) AS t,payment_id,kind,amount_minor,reason FROM bill_adjustments WHERE project_id=?`,
+		extra:    "r.kind,r.amount_minor,r.reason",
 	},
 }
 
@@ -116,64 +113,58 @@ func (a *App) EventHistory(ctx *sdk.AppCtx, req sdk.EventHistoryRequest) (sdk.Ev
 		if err != nil {
 			return sdk.EventHistoryPage{}, err
 		}
-		where = append(where, "(r.t > ? OR (r.t = ? AND r.id > ?))")
-		args = append(args, ct, ct, cid)
+		where = append(where, "(r.t,r.id) > (?,?)")
+		args = append(args, ct, cid)
 	}
-	args = append(args, limit+1)
-	q := fmt.Sprintf(`SELECT r.id, r.bill_id, r.t
-		FROM (%s) r
-		WHERE %s
-		ORDER BY r.t, r.id
-		LIMIT ?`, topic.from, strings.Join(where, " AND "))
 
+	// Join each page in index order. No per-event lookups or separate snapshots.
+	q := topic.query(strings.Join(where, " AND "))
+	args = append(args, req.ProjectID, limit+1)
 	rows, err := db.Query(q, args...)
 	if err != nil {
 		return sdk.EventHistoryPage{}, err
 	}
-	type hrow struct {
-		id, bill int64
-		t        float64
-	}
-	var found []hrow
+	defer rows.Close()
+	page := sdk.EventHistoryPage{Events: []sdk.HistoricalEvent{}}
+	var lastTime float64
+	var lastID int64
 	for rows.Next() {
-		var r hrow
-		if err := rows.Scan(&r.id, &r.bill, &r.t); err != nil {
-			rows.Close()
+		if len(page.Events) == limit {
+			page.NextCursor = encodeHistoryCursor(lastTime, lastID)
+			break
+		}
+		var id, bill, adjustmentAmount int64
+		var t float64
+		var kind, reason string
+		var payment, amount sql.NullInt64
+		var method, sent, currency sql.NullString
+		_, payload, err := scanEventBill(rows, &bill, []any{&id, &bill, &t, &kind, &adjustmentAmount, &reason, &payment, &amount, &method, &sent, &currency})
+		if err != nil {
 			return sdk.EventHistoryPage{}, err
 		}
-		found = append(found, r)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return sdk.EventHistoryPage{}, err
-	}
-
-	page := sdk.EventHistoryPage{Events: []sdk.HistoricalEvent{}}
-	more := len(found) > limit
-	if more {
-		found = found[:limit]
-	}
-	for _, r := range found {
-		eventID := topic.idPrefix + strconv.FormatInt(r.id, 10)
-		var data []byte
-		_, payload, err := topic.build(db, r.bill, r.id)
-		if err == nil {
-			data, err = json.Marshal(payload)
+		eventID := topic.idPrefix + strconv.FormatInt(id, 10)
+		if kind != "" {
+			mergePayload(payload, adjustmentFields(id, kind, adjustmentAmount, reason), eventID)
 		}
+		if payment.Valid && kind != "credit" {
+			if !amount.Valid {
+				return sdk.EventHistoryPage{}, fmt.Errorf("%s: payment unavailable", eventID)
+			}
+			mergePayload(payload, cashFields(payment.Int64, amount.Int64, method.String, sent.String, currency.String), eventID)
+		}
+		data, err := json.Marshal(payload)
 		if err != nil {
-			return sdk.EventHistoryPage{}, fmt.Errorf("%s: %w", eventID, err)
+			return sdk.EventHistoryPage{}, err
 		}
-		page.Events = append(page.Events, sdk.HistoricalEvent{
-			EventID:    eventID,
-			Topic:      req.Topic,
-			RecordedAt: julianToTime(r.t),
-			Data:       data,
-		})
+		page.Events = append(page.Events, sdk.HistoricalEvent{EventID: eventID, Topic: req.Topic, RecordedAt: julianToTime(t), Data: data})
+		lastTime, lastID = t, id
 	}
-	if more {
-		last := found[len(found)-1]
-		page.NextCursor = encodeHistoryCursor(last.t, last.id)
-	}
-	return page, nil
+	return page, rows.Err()
+}
+
+func (topic historyTopic) query(where string) string {
+	return fmt.Sprintf(`SELECT r.id,r.bill_id,r.t,%s,r.payment_id,p.amount_cents,p.method,CAST(p.sent_at AS TEXT),p.currency,%s
+ FROM (%s) r CROSS JOIN bills b ON b.id=r.bill_id
+ LEFT JOIN bill_payments p ON p.id=r.payment_id AND p.bill_id=b.id AND p.project_id=b.project_id
+ WHERE %s AND b.project_id=? ORDER BY r.t,r.id LIMIT ?`, topic.extra, billEventColumns, topic.from, where)
 }

@@ -572,10 +572,11 @@ type BillDocument struct {
 type Bill struct {
 	Documents []BillDocument `json:"documents"`
 
-	SourceKey        string `json:"source_key,omitempty"`
-	SourceHash       string `json:"-"`
-	CreditMinor      int64  `json:"credit_minor"`
-	OutstandingMinor int64  `json:"outstanding_minor"`
+	Adjustments      []adjustmentEntry `json:"adjustments,omitempty"`
+	SourceKey        string            `json:"source_key,omitempty"`
+	SourceHash       string            `json:"-"`
+	CreditMinor      int64             `json:"credit_minor"`
+	OutstandingMinor int64             `json:"outstanding_minor"`
 
 	ID                  int64           `json:"id"`
 	ProjectID           string          `json:"project_id,omitempty"`
@@ -704,7 +705,7 @@ func (a *App) toolVendorsGetContext(ctx *sdk.AppCtx, args map[string]any) (any, 
 		plimit = 10
 	}
 	openBills, err := dbBillSearch(ctx.AppDB(), pid, billFilters{
-		vendorID: v.ID, statusIn: []string{"received", "approved", "scheduled"}, limit: 50,
+		vendorID: v.ID, quick: "open", limit: 50,
 	})
 	if err != nil {
 		return nil, err
@@ -867,7 +868,7 @@ func (a *App) toolBillsCreate(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	created, err := dbBillCreate(ctx.AppDB(), bill, callerActor(args), paid)
+	created, err := dbBillCreate(ctx.AppDB(), requiresW9(ctx), bill, callerActor(args), paid)
 	if err != nil {
 		return nil, err
 	}
@@ -1055,7 +1056,7 @@ func (a *App) toolBillPaymentsRecord(ctx *sdk.AppCtx, args map[string]any) (any,
 		return nil, err
 	}
 	id := int64Arg(args, "bill_id")
-	amount := int64Arg(args, "amount_cents")
+	amount := minorArg(args, "amount_cents")
 	method := strings.ToLower(strArg(args, "method"))
 	if id == 0 || method == "" {
 		return nil, errors.New("bill_id and method required")
@@ -1075,7 +1076,7 @@ func (a *App) toolBillPaymentsRecord(ctx *sdk.AppCtx, args map[string]any) (any,
 	if sentAt == "" {
 		sentAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	requireW9 := strings.EqualFold(strings.TrimSpace(configString(ctx, "require_w9_before_payment", "false")), "true")
+	requireW9 := requiresW9(ctx)
 	pay, bill, err := dbBillPaymentRecord(ctx.AppDB(), pid, id, amount, method, sentAt,
 		strArg(args, "notes"), callerActor(args), requireW9, strArg(args, "request_key"), strArg(args, "sent_at"))
 	if err != nil {
@@ -1561,11 +1562,23 @@ func (a *App) handleHTTPVendorContext(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusNotFound, "not found")
 		return
 	}
-	openBills, _ := dbBillSearch(ctx.AppDB(), pid, billFilters{
-		vendorID: id, statusIn: []string{"received", "approved", "scheduled"}, limit: 50,
+	openBills, err := dbBillSearch(ctx.AppDB(), pid, billFilters{
+		vendorID: id, quick: "open", limit: 50,
 	})
-	pays, _ := dbBillPaymentList(ctx.AppDB(), pid, paymentFilters{vendorID: id, limit: 10})
-	totals, _ := dbVendorTotals(ctx.AppDB(), pid, id)
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	pays, err := dbBillPaymentList(ctx.AppDB(), pid, paymentFilters{vendorID: id, limit: 10})
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	totals, err := dbVendorTotals(ctx.AppDB(), pid, id)
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
 	httpJSON(w, map[string]any{
 		"vendor":          v,
 		"open_bills":      openBills,
@@ -1647,6 +1660,9 @@ func (a *App) handleHTTPBillsList(w http.ResponseWriter, r *http.Request) {
 	}
 	vid, _ := strconv.ParseInt(q.Get("vendor_id"), 10, 64)
 	filters := billFilters{
+		sort:      q.Get("sort"),
+		ascending: q.Get("direction") == "asc",
+		quick:     q.Get("quick"),
 		vendorID:  vid,
 		status:    q.Get("status"),
 		provider:  q.Get("provider"),
@@ -1692,13 +1708,19 @@ func (a *App) handleHTTPBillsSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	// Trailing 6 months: current month + the 5 prior. The chart
 	// (CurrencyChart) renders exactly these six buckets.
-	sinceYM := time.Now().AddDate(0, -5, 0).Format("2006-01")
+	monthsWindow, _, _ := statsMonthKeys(time.Now(), 6)
+	sinceYM := monthsWindow[0]
 	months, err := dbBillMonthlySummary(ctx.AppDB(), pid, sinceYM)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	httpJSON(w, map[string]any{"months": months, "since": sinceYM})
+	overview, err := dbOverview(ctx.AppDB(), pid, time.Now())
+	if err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	httpJSON(w, map[string]any{"months": months, "overview": overview, "since": sinceYM})
 }
 
 func (a *App) handleHTTPBillCreate(w http.ResponseWriter, r *http.Request) {
@@ -1770,7 +1792,7 @@ func (a *App) handleHTTPBillCreate(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := dbBillCreate(ctx.AppDB(), bill, actorFromRequest(r), paid)
+	created, err := dbBillCreate(ctx.AppDB(), requiresW9(ctx), bill, actorFromRequest(r), paid)
 	if err != nil {
 		code := http.StatusInternalServerError
 		if paid != nil {
@@ -2246,7 +2268,21 @@ func (a *App) handleHTTPBillsCreateFromFile(w http.ResponseWriter, r *http.Reque
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := dbBillCreate(ctx.AppDB(), bill, actorFromRequest(r), paid)
+	// Warn before creating a bill or recording an uploaded payment. The
+	// unique constraint still protects simultaneous exact duplicates.
+	if bill.VendorInvoiceNumber != "" {
+		var duplicate int64
+		err = ctx.AppDB().QueryRow("SELECT id FROM bills WHERE project_id=? AND vendor_id=? AND deleted_at IS NULL AND trim(vendor_invoice_number)=trim(?) COLLATE NOCASE LIMIT 1", pid, bill.VendorID, bill.VendorInvoiceNumber).Scan(&duplicate)
+		if err == nil {
+			httpErr(w, http.StatusConflict, fmt.Sprintf("Duplicate invoice %s for this vendor. Review bill #%d. No bill or payment was added. Uploaded file #%d remains in Storage.", bill.VendorInvoiceNumber, duplicate, fileID))
+			return
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			httpErr(w, 500, err.Error())
+			return
+		}
+	}
+	created, err := dbBillCreate(ctx.AppDB(), requiresW9(ctx), bill, actorFromRequest(r), paid)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest,
 			fmt.Sprintf("%s — file orphaned as storage id %d", err.Error(), fileID))
@@ -2330,7 +2366,8 @@ func (a *App) handleHTTPBillPayments(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusBadRequest, "id required")
 		return
 	}
-	out, err := dbBillPaymentList(ctx.AppDB(), pid, paymentFilters{billID: id, limit: 100})
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	out, err := dbBillPaymentList(ctx.AppDB(), pid, paymentFilters{billID: id, limit: 100, offset: max(0, offset)})
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2437,7 +2474,7 @@ func (a *App) handleHTTPPaymentRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := int64Arg(body, "bill_id")
-	amount := int64Arg(body, "amount_cents")
+	amount := minorArg(body, "amount_cents")
 	method := strings.ToLower(strArg(body, "method"))
 	if id == 0 || amount <= 0 || method == "" {
 		httpErr(w, http.StatusBadRequest, "bill_id, amount_cents (>0), method required")
@@ -2457,7 +2494,7 @@ func (a *App) handleHTTPPaymentRecord(w http.ResponseWriter, r *http.Request) {
 	if sentAt == "" {
 		sentAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	requireW9 := strings.EqualFold(strings.TrimSpace(configString(ctx, "require_w9_before_payment", "false")), "true")
+	requireW9 := requiresW9(ctx)
 	pay, bill, err := dbBillPaymentRecord(ctx.AppDB(), pid, id, amount, method, sentAt,
 		strArg(body, "notes"), actorFromRequest(r), requireW9, strArg(body, "request_key"), strArg(body, "sent_at"))
 	if err != nil {
@@ -2716,34 +2753,6 @@ func dbVendorMerge(db *sql.DB, pid string, loser, winner int64) error {
 	return tx.Commit()
 }
 
-func dbVendorTotals(db *sql.DB, pid string, vid int64) (map[string]any, error) {
-	out := map[string]any{
-		"billed_cents":      int64(0),
-		"paid_cents":        int64(0),
-		"outstanding_cents": int64(0),
-		"bill_count":        0,
-	}
-	row := db.QueryRow(
-		`SELECT COUNT(*),
-		        COALESCE(SUM(total_cents-COALESCE((SELECT SUM(amount_minor) FROM bill_adjustments a WHERE a.bill_id=bills.id AND a.kind='credit'),0)), 0),
-		        COALESCE(SUM(amount_paid_cents), 0)
-		 FROM bills
-		 WHERE project_id = ? AND vendor_id = ?
-		   AND deleted_at IS NULL
-		   AND status IN ('received','approved','scheduled','paid')`,
-		pid, vid)
-	var count int
-	var billed, paid int64
-	if err := row.Scan(&count, &billed, &paid); err != nil {
-		return out, err
-	}
-	out["bill_count"] = count
-	out["billed_cents"] = billed
-	out["paid_cents"] = paid
-	out["outstanding_cents"] = billed - paid
-	return out, nil
-}
-
 // dbVendorPaymentTerms returns the vendor's default_payment_terms_days,
 // or 0 when null/missing. Used by bills_create to compute due_date when
 // not specified.
@@ -2762,9 +2771,11 @@ func dbVendorPaymentTerms(db *sql.DB, pid string, vid int64) (int, error) {
 // ── Bills ──
 
 type billFilters struct {
-	vendorID                     int64
-	status                       string
-	statusIn                     []string
+	sort, quick string
+	ascending   bool
+	vendorID    int64
+	status      string
+
 	provider, currency, category string
 	since, until, dueBefore      string
 	minTotalCents, maxTotalCents int64
@@ -2783,6 +2794,18 @@ func billWhere(pid string, f billFilters, prefix string) ([]string, []any) {
 	where := []string{p + "project_id = ?", p + "deleted_at IS NULL"}
 	args := []any{pid}
 	billDateExpr := "COALESCE(NULLIF(" + p + "vendor_invoice_date, ''), " + p + "created_at)"
+	if f.quick == "overdue" || f.quick == "week" || f.quick == "open" {
+		today, end := weekBounds(time.Now())
+		where = append(where, "bills.status IN "+statsUnpaidStatuses, billBalanceSQL+">0")
+		if f.quick == "overdue" {
+			where = append(where, "date(bills.due_date)<?")
+			args = append(args, today)
+		}
+		if f.quick == "week" {
+			where = append(where, "date(bills.due_date)>=? AND date(bills.due_date)<?")
+			args = append(args, today, end)
+		}
+	}
 	if f.vendorID != 0 {
 		where = append(where, p+"vendor_id = ?")
 		args = append(args, f.vendorID)
@@ -2790,14 +2813,6 @@ func billWhere(pid string, f billFilters, prefix string) ([]string, []any) {
 	if f.status != "" {
 		where = append(where, p+"status = ?")
 		args = append(args, f.status)
-	}
-	if len(f.statusIn) > 0 {
-		placeholders := make([]string, len(f.statusIn))
-		for i, s := range f.statusIn {
-			placeholders[i] = "?"
-			args = append(args, s)
-		}
-		where = append(where, p+"status IN ("+strings.Join(placeholders, ",")+")")
 	}
 	if f.provider != "" {
 		where = append(where, p+"provider = ?")
@@ -2836,11 +2851,26 @@ func billWhere(pid string, f billFilters, prefix string) ([]string, []any) {
 		// filter client-side, now server-side so pagination is correct.
 		like := "%" + f.q + "%"
 		where = append(where, "("+p+"vendor_invoice_number LIKE ? OR "+p+"notes LIKE ? OR "+
-			p+"category LIKE ? OR CAST("+p+"id AS TEXT) LIKE ?)")
-		args = append(args, like, like, like, like)
+			p+"category LIKE ? OR CAST("+p+"id AS TEXT) LIKE ? OR "+p+"vendor_id IN (SELECT id FROM vendors WHERE project_id=? AND name LIKE ?))")
+		args = append(args, like, like, like, like, pid, like)
 	}
 	return where, args
 }
+
+// Keep list, detail and invoice-number lookups on the same balance calculation.
+const billSelect = `SELECT bills.id, bills.project_id, bills.vendor_id, bills.provider,
+		        bills.vendor_invoice_number, bills.vendor_invoice_date,
+		        bills.status, bills.currency, bills.subtotal_cents, bills.tax_cents,
+		        bills.total_cents, bills.amount_paid_cents,
+		        bills.due_date, bills.notes, bills.category, bills.gl_account,
+		        bills.attached_file_id,
+		        bills.approved_at, bills.approved_by, bills.scheduled_for, bills.scheduled_method,
+		        bills.external_id, bills.external_url, bills.last_synced_at, bills.metadata,
+		        bills.paid_at, bills.voided_at, bills.disputed_at,
+		        bills.created_at, bills.updated_at,
+		        vendors.name, COALESCE((SELECT SUM(a.amount_minor) FROM bill_adjustments a WHERE a.bill_id=bills.id AND a.kind='credit'),0)
+         FROM bills
+		 LEFT JOIN vendors ON vendors.id = bills.vendor_id`
 
 func dbBillSearch(db *sql.DB, pid string, f billFilters) ([]*Bill, error) {
 	where, args := billWhere(pid, f, "bills.")
@@ -2853,27 +2883,10 @@ func dbBillSearch(db *sql.DB, pid string, f billFilters) ([]*Bill, error) {
 		offset = 0
 	}
 	args = append(args, limit, offset)
+	order := billOrder(f.sort, f.ascending)
 	rows, err := db.Query(
-		`SELECT bills.id, bills.project_id, bills.vendor_id, bills.provider,
-		        bills.vendor_invoice_number, bills.vendor_invoice_date,
-		        bills.status, bills.currency, bills.subtotal_cents, bills.tax_cents,
-		        bills.total_cents, bills.amount_paid_cents,
-		        bills.due_date, bills.notes, bills.category, bills.gl_account,
-		        bills.attached_file_id,
-		        bills.approved_at, bills.approved_by, bills.scheduled_for, bills.scheduled_method,
-		        bills.external_id, bills.external_url, bills.last_synced_at, bills.metadata,
-		        bills.paid_at, bills.voided_at, bills.disputed_at,
-		        bills.created_at, bills.updated_at,
-		        vendors.name
-		 FROM bills
-		 LEFT JOIN vendors ON vendors.id = bills.vendor_id
-		 WHERE `+strings.Join(where, " AND ")+`
-		 ORDER BY
-		        CASE WHEN NULLIF(bills.vendor_invoice_date, '') IS NULL THEN 1 ELSE 0 END,
-		        bills.vendor_invoice_date DESC,
-		        bills.created_at DESC,
-		        bills.id DESC
-		 LIMIT ? OFFSET ?`, args...)
+		billSelect+` WHERE `+strings.Join(where, " AND ")+`
+		 ORDER BY `+order+` LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2924,8 +2937,8 @@ func dbBillMonthlySummary(db *sql.DB, pid, sinceYM string) ([]billMonthSummary, 
 	rows, err := db.Query(
 		`SELECT `+ymExpr+` AS ym, currency,
 		        SUM(amount_paid_cents) AS paid_cents,
- SUM(total_cents-amount_paid_cents-COALESCE((SELECT SUM(amount_minor) FROM bill_adjustments a WHERE a.bill_id=bills.id AND a.kind='credit'),0)) AS unpaid_cents
-		 FROM bills
+ SUM(`+unpaidBalanceSQL+`) AS unpaid_cents
+		 FROM bills b
 		 WHERE project_id = ? AND deleted_at IS NULL AND status != 'void'
 		   AND `+ymExpr+` >= ?
 		 GROUP BY ym, currency
@@ -2945,9 +2958,6 @@ func dbBillMonthlySummary(db *sql.DB, pid, sinceYM string) ([]billMonthSummary, 
 	return out, rows.Err()
 }
 
-// scanBillWithVendor scans the same columns as scanBill plus a
-// trailing nullable vendors.name (NULL when the LEFT JOIN finds no
-// row, e.g. the vendor was hard-deleted out from under a bill).
 func scanBillWithVendor(s rowScanner) (*Bill, string, error) {
 	var b Bill
 	var (
@@ -2968,8 +2978,12 @@ func scanBillWithVendor(s rowScanner) (*Bill, string, error) {
 		&approvedAt, &approvedBy, &scheduledFor, &schedMeth,
 		&ext, &extURL, &syncedAt, &meta,
 		&paidAt, &voidedAt, &disputedAt, &b.CreatedAt, &b.UpdatedAt,
-		&vendorName); err != nil {
+		&vendorName, &b.CreditMinor); err != nil {
 		return nil, "", err
+	}
+	b.OutstandingMinor = max(0, b.TotalCents-b.CreditMinor-b.AmountPaidCents)
+	if b.Status == "void" {
+		b.OutstandingMinor = 0
 	}
 	b.VendorInvoiceNumber = invNum.String
 	b.VendorInvoiceDate = invDate.String
@@ -2999,20 +3013,7 @@ func scanBillWithVendor(s rowScanner) (*Bill, string, error) {
 
 func dbBillGetByID(db *sql.DB, pid string, id int64) (*Bill, error) {
 	row := db.QueryRow(
-		`SELECT bills.id, bills.project_id, bills.vendor_id, bills.provider,
-		        bills.vendor_invoice_number, bills.vendor_invoice_date,
-		        bills.status, bills.currency, bills.subtotal_cents, bills.tax_cents,
-		        bills.total_cents, bills.amount_paid_cents,
-		        bills.due_date, bills.notes, bills.category, bills.gl_account,
-		        bills.attached_file_id,
-		        bills.approved_at, bills.approved_by, bills.scheduled_for, bills.scheduled_method,
-		        bills.external_id, bills.external_url, bills.last_synced_at, bills.metadata,
-		        bills.paid_at, bills.voided_at, bills.disputed_at,
-		        bills.created_at, bills.updated_at,
-		        vendors.name
-		 FROM bills
-		 LEFT JOIN vendors ON vendors.id = bills.vendor_id
-		 WHERE bills.id = ? AND bills.project_id = ? AND bills.deleted_at IS NULL`, id, pid)
+		billSelect+` WHERE bills.id = ? AND bills.project_id = ? AND bills.deleted_at IS NULL`, id, pid)
 	b, vname, err := scanBillWithVendor(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3029,17 +3030,11 @@ func lookupBill(db *sql.DB, pid string, args map[string]any) (*Bill, error) {
 	}
 	if vid := int64Arg(args, "vendor_id"); vid != 0 {
 		if num := strArg(args, "vendor_invoice_number"); num != "" {
-			row := db.QueryRow(
-				`SELECT id, project_id, vendor_id, provider, vendor_invoice_number, vendor_invoice_date,
-				        status, currency, subtotal_cents, tax_cents, total_cents, amount_paid_cents,
-				        due_date, notes, category, gl_account, attached_file_id,
-				        approved_at, approved_by, scheduled_for, scheduled_method,
-				        external_id, external_url, last_synced_at, metadata,
-				        paid_at, voided_at, disputed_at, created_at, updated_at
-				 FROM bills
-				 WHERE project_id = ? AND vendor_id = ? AND vendor_invoice_number = ? AND deleted_at IS NULL`,
-				pid, vid, num)
-			b, err := scanBill(row)
+			row := db.QueryRow(billSelect+" WHERE bills.project_id=? AND bills.vendor_id=? AND bills.vendor_invoice_number=? AND bills.deleted_at IS NULL", pid, vid, num)
+			b, name, err := scanBillWithVendor(row)
+			if err == nil {
+				b.VendorName = name
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, nil
 			}
@@ -3052,7 +3047,7 @@ func lookupBill(db *sql.DB, pid string, args map[string]any) (*Bill, error) {
 // dbBillCreate inserts a bill. When paid is set, the already-paid payment is
 // recorded in the same transaction (with its money events), so a bill can't
 // exist without the payment it was created with.
-func dbBillCreate(db *sql.DB, bill *Bill, actor string, paid *PaidOnCreate) (*Bill, error) {
+func dbBillCreate(db *sql.DB, requireW9 bool, bill *Bill, actor string, paid *PaidOnCreate) (*Bill, error) {
 	var n int
 	if err := db.QueryRow(
 		`SELECT COUNT(*) FROM vendors
@@ -3141,7 +3136,7 @@ func dbBillCreate(db *sql.DB, bill *Bill, actor string, paid *PaidOnCreate) (*Bi
 		return nil, err
 	}
 	if paid != nil {
-		if err := markPaidOnCreateTx(tx, bill.ProjectID, id, *paid, actor); err != nil {
+		if err := markPaidOnCreateTx(tx, bill.ProjectID, id, *paid, actor, requireW9); err != nil {
 			return nil, err
 		}
 	}
@@ -3201,8 +3196,12 @@ func parsePaidOnCreate(body map[string]any) (*PaidOnCreate, error) {
 	default:
 		return nil, fmt.Errorf("paid.method=%q is not a valid method", method)
 	}
+	amount := minorArg(m, "amount_cents")
+	if _, ok := m["amount_cents"]; ok && amount <= 0 {
+		return nil, errors.New("paid.amount_cents must be a positive integer")
+	}
 	return &PaidOnCreate{
-		AmountCents: int64Arg(m, "amount_cents"),
+		AmountCents: amount,
 		Method:      method,
 		PaidAt:      strArg(m, "paid_at"),
 		Reference:   strArg(m, "reference"),
@@ -3218,7 +3217,7 @@ func parsePaidOnCreate(body map[string]any) (*PaidOnCreate, error) {
 //
 // Caller is expected to have already supplied a fully-validated
 // PaidOnCreate (parsePaidOnCreate did the method check).
-func markPaidOnCreateTx(tx *sql.Tx, pid string, billID int64, paid PaidOnCreate, actor string) error {
+func markPaidOnCreateTx(tx *sql.Tx, pid string, billID int64, paid PaidOnCreate, actor string, requireW9 bool) error {
 	var (
 		vid         int64
 		currency    string
@@ -3239,8 +3238,14 @@ func markPaidOnCreateTx(tx *sql.Tx, pid string, billID int64, paid PaidOnCreate,
 	if amount == 0 {
 		amount = total
 	}
-	if amount <= 0 {
-		return fmt.Errorf("paid.amount_cents must be positive (or omit to default to total %d)", total)
+	var w9 sql.NullString
+	if requireW9 {
+		if err := tx.QueryRow("SELECT w9_received_at FROM vendors WHERE project_id=? AND id=? AND deleted_at IS NULL", pid, vid).Scan(&w9); err != nil {
+			return err
+		}
+	}
+	if err := validatePayment(amount, total, requireW9, w9); err != nil {
+		return err
 	}
 	// paid_at preference: caller-supplied → bill's vendor_invoice_date
 	// (the OCR-extracted issue date) → now. The middle case is the
@@ -3394,6 +3399,13 @@ func dbBillUpdate(db *sql.DB, pid string, id int64, patch map[string]any, actor 
 		if err := recomputeBillTotalsTx(tx, id); err != nil {
 			return nil, err
 		}
+		var excess bool
+		if err := tx.QueryRow("SELECT amount_paid_cents>total_cents OR "+creditSQL+">total_cents FROM bills b WHERE b.id=?", id).Scan(&excess); err != nil {
+			return nil, err
+		}
+		if excess {
+			return nil, errors.New("edited bill cannot be less than payments or credits already recorded")
+		}
 	}
 	if err := writeAuditTx(tx, id, actor, "update", map[string]any{
 		"fields_changed":      keysOf(patch),
@@ -3533,12 +3545,13 @@ func dbBillSchedulePayment(db *sql.DB, pid string, id int64, scheduledFor, metho
 		return nil, err
 	}
 	defer tx.Rollback()
+	var remaining int64
 	var status, vendorMethod string
 	if err := tx.QueryRow(
-		`SELECT b.status, COALESCE(v.default_payment_method, '')
+		`SELECT b.status, COALESCE(v.default_payment_method, ''), `+unpaidBalanceSQL+`
 		 FROM bills b JOIN vendors v ON v.id = b.vendor_id
 		 WHERE b.id = ? AND b.project_id = ? AND b.deleted_at IS NULL`,
-		id, pid).Scan(&status, &vendorMethod); err != nil {
+		id, pid).Scan(&status, &vendorMethod, &remaining); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("bill %d not found", id)
 		}
@@ -3546,6 +3559,9 @@ func dbBillSchedulePayment(db *sql.DB, pid string, id int64, scheduledFor, metho
 	}
 	if status != "approved" && status != "scheduled" {
 		return nil, fmt.Errorf("cannot schedule: bill is %s, only 'approved' bills can be scheduled (re-scheduling 'scheduled' bills is supported)", status)
+	}
+	if remaining <= 0 {
+		return nil, errors.New("nothing outstanding to schedule")
 	}
 	if method == "" {
 		method = vendorMethod // fall back to vendor's default
@@ -3750,10 +3766,9 @@ func dbBillDetachFile(db *sql.DB, pid string, billID int64, actor string) (*Bill
 }
 
 func loadBillChildren(db *sql.DB, pid string, b *Bill) error {
-	if err := db.QueryRow(`SELECT COALESCE(SUM(amount_minor),0) FROM bill_adjustments WHERE bill_id=? AND kind='credit'`, b.ID).Scan(&b.CreditMinor); err != nil {
+	if err := loadAdjustments(db, pid, b); err != nil {
 		return err
 	}
-	b.OutstandingMinor = b.TotalCents - b.CreditMinor - b.AmountPaidCents
 	_ = db.QueryRow(`SELECT source_key FROM bill_sources WHERE bill_id=?`, b.ID).Scan(&b.SourceKey)
 
 	docs, e := db.Query(`SELECT file_id,label FROM bill_documents WHERE bill_id=? ORDER BY created_at,file_id`, b.ID)
@@ -3800,6 +3815,9 @@ func loadBillChildren(db *sql.DB, pid string, b *Bill) error {
 		b.LineItems = append(b.LineItems, li)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	pays, err := dbBillPaymentList(db, pid, paymentFilters{billID: b.ID, limit: 200})
 	if err != nil {
@@ -3860,6 +3878,7 @@ func recomputeBillTotalsTx(tx *sql.Tx, id int64) error {
 // ── Payments ──
 
 type paymentFilters struct {
+	offset               int
 	vendorID, billID, id int64
 	method               string
 	since, until         string
@@ -3897,14 +3916,14 @@ func dbBillPaymentList(db *sql.DB, pid string, f paymentFilters) ([]*BillPayment
 	if limit <= 0 {
 		limit = 50
 	}
-	args = append(args, limit)
+	args = append(args, limit, f.offset)
 	rows, err := db.Query(
 		`SELECT id, project_id, bill_id, vendor_id, amount_cents, currency,
 		        method, external_id, sent_at, notes, created_at
 		 FROM bill_payments
 		 WHERE `+strings.Join(where, " AND ")+`
 		 ORDER BY sent_at DESC, id DESC
-		 LIMIT ?`, args...)
+		 LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3998,16 +4017,12 @@ func dbBillPaymentRecord(db *sql.DB, pid string, billID int64, amount int64,
 	if status != "scheduled" && status != "approved" {
 		return nil, nil, fmt.Errorf("cannot record payment on %s bill — only 'approved' or 'scheduled' bills accept payments", status)
 	}
-	if requireW9 && !w9.Valid {
-		return nil, nil, errors.New("vendor has no W-9 on file (require_w9_before_payment=true) — set vendors.update with w9_received_at first or flip the install config off")
-	}
-
 	var credit int64
 	if err := tx.QueryRow(`SELECT COALESCE(SUM(amount_minor),0) FROM bill_adjustments WHERE bill_id=? AND kind='credit'`, billID).Scan(&credit); err != nil {
 		return nil, nil, err
 	}
-	if amount > total-credit-paid {
-		return nil, nil, errors.New("payment exceeds outstanding payable")
+	if err := validatePayment(amount, total-credit-paid, requireW9, w9); err != nil {
+		return nil, nil, err
 	}
 
 	res, err := tx.Exec(
@@ -4222,53 +4237,6 @@ func scanVendor(s rowScanner) (*Vendor, error) {
 		v.Metadata = json.RawMessage(meta.String)
 	}
 	return &v, nil
-}
-
-func scanBill(s rowScanner) (*Bill, error) {
-	var b Bill
-	var (
-		invNum, invDate                                 sql.NullString
-		dueDate, notes, category, gl                    sql.NullString
-		fileID                                          sql.NullInt64
-		approvedAt, approvedBy, scheduledFor, schedMeth sql.NullString
-		ext, extURL, syncedAt                           sql.NullString
-		meta                                            sql.NullString
-		paidAt, voidedAt, disputedAt                    sql.NullString
-	)
-	if err := s.Scan(
-		&b.ID, &b.ProjectID, &b.VendorID, &b.Provider, &invNum, &invDate,
-		&b.Status, &b.Currency, &b.SubtotalCents, &b.TaxCents, &b.TotalCents,
-		&b.AmountPaidCents,
-		&dueDate, &notes, &category, &gl, &fileID,
-		&approvedAt, &approvedBy, &scheduledFor, &schedMeth,
-		&ext, &extURL, &syncedAt, &meta,
-		&paidAt, &voidedAt, &disputedAt, &b.CreatedAt, &b.UpdatedAt); err != nil {
-		return nil, err
-	}
-	b.VendorInvoiceNumber = invNum.String
-	b.VendorInvoiceDate = invDate.String
-	b.DueDate = dueDate.String
-	b.Notes = notes.String
-	b.Category = category.String
-	b.GLAccount = gl.String
-	if fileID.Valid {
-		v := fileID.Int64
-		b.AttachedFileID = &v
-	}
-	b.ApprovedAt = approvedAt.String
-	b.ApprovedBy = approvedBy.String
-	b.ScheduledFor = scheduledFor.String
-	b.ScheduledMethod = schedMeth.String
-	b.ExternalID = ext.String
-	b.ExternalURL = extURL.String
-	b.LastSyncedAt = syncedAt.String
-	b.PaidAt = paidAt.String
-	b.VoidedAt = voidedAt.String
-	b.DisputedAt = disputedAt.String
-	if meta.Valid {
-		b.Metadata = json.RawMessage(meta.String)
-	}
-	return &b, nil
 }
 
 // ─── Tiny utils ─────────────────────────────────────────────────────

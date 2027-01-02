@@ -60,7 +60,9 @@ export interface SpendingHostProps {
   // project the viewer can see.
   dashboardScope?: "project" | "global";
   // Dashboard-supplied project details; color is "#rgb"/"#rrggbb" or "".
-  widgetContext?: { projects?: { id: string; name?: string; color?: string }[] };
+  widgetContext?: {
+    projects?: { id: string; name?: string; color?: string }[];
+  };
   widgetSize?: "half" | "full";
   widgetSettings?: Record<string, unknown>;
 }
@@ -69,7 +71,9 @@ export interface SpendingPreferences {
   months: 6 | 12 | 24;
 }
 
-export function spendingPreferences(settings?: Record<string, unknown>): SpendingPreferences {
+export function spendingPreferences(
+  settings?: Record<string, unknown>,
+): SpendingPreferences {
   const months = Number(settings?.months ?? 6);
   return { months: months === 12 || months === 24 ? months : 6 };
 }
@@ -80,7 +84,12 @@ export function spendingIsGlobal(props: SpendingHostProps): boolean {
 
 // In global scope the request carries scope=global and only the project the
 // viewer picked; the backend decides which projects are visible.
-export function spendingAPIURL(props: SpendingHostProps, preferences: SpendingPreferences, selectedProject = "", currency = ""): string {
+export function spendingAPIURL(
+  props: SpendingHostProps,
+  preferences: SpendingPreferences,
+  selectedProject = "",
+  currency = "",
+): string {
   const query = new URLSearchParams({ months: String(preferences.months) });
   if (currency) query.set("currency", currency);
   if (props.installId) query.set("install_id", String(props.installId));
@@ -95,27 +104,20 @@ export function spendingAPIURL(props: SpendingHostProps, preferences: SpendingPr
 
 // The Bills page needs one project: in global scope only once the viewer
 // picked one.
-export function spendingPageLink(props: SpendingHostProps, selectedProject = ""): string | null {
-  const project = spendingIsGlobal(props) ? selectedProject : props.projectId || "";
+export function spendingPageLink(
+  props: SpendingHostProps,
+  selectedProject = "",
+): string | null {
+  const project = spendingIsGlobal(props)
+    ? selectedProject
+    : props.projectId || "";
   if (!project) return null;
   const query = new URLSearchParams({ project_id: project });
   if (props.installId) query.set("install_id", String(props.installId));
   return `/apps/${encodeURIComponent(props.appName || "bills")}/page?${query.toString()}`;
 }
 
-export function formatMoney(cents: number, currency: string, compact = false): string {
-  const code = (currency || "USD").toUpperCase();
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: "currency",
-      currency: code,
-      currencyDisplay: "narrowSymbol",
-      ...(compact ? { notation: "compact", maximumFractionDigits: 1 } : {}),
-    }).format(cents / 100);
-  } catch {
-    return `${(cents / 100).toFixed(compact ? 0 : 2)} ${code}`;
-  }
-}
+export { fmtMoney as formatMoney } from "./money";
 
 export function spendingMonthLabel(month: string, withYear = false): string {
   const [year, mon] = month.split("-").map(Number);
@@ -128,20 +130,40 @@ export function spendingMonthLabel(month: string, withYear = false): string {
 }
 
 // Change against a previous amount of the same length.
-export function spendingDelta(current: number, previous: number): { label: string; direction: "up" | "down" | "flat" } {
-  if (current === previous) return { label: previous === 0 ? "No change" : "Same as before", direction: "flat" };
-  if (previous <= 0) return { label: current > 0 ? "New" : "Down", direction: current > 0 ? "up" : "down" };
+export function spendingDelta(
+  current: number,
+  previous: number,
+): { label: string; direction: "up" | "down" | "flat" } {
+  if (current === previous)
+    return {
+      label: previous === 0 ? "No change" : "Same as before",
+      direction: "flat",
+    };
+  if (previous <= 0)
+    return {
+      label: current > 0 ? "New" : "Down",
+      direction: current > 0 ? "up" : "down",
+    };
   const pct = Math.round(((current - previous) / previous) * 100);
   if (pct === 0) return { label: "About the same", direction: "flat" };
-  return { label: `${pct > 0 ? "+" : ""}${pct}%`, direction: pct > 0 ? "up" : "down" };
+  return {
+    label: `${pct > 0 ? "+" : ""}${pct}%`,
+    direction: pct > 0 ? "up" : "down",
+  };
 }
 
 const hexColor = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 
 // The project's colour from the dashboard, or "" for the neutral look.
-export function spendingProjectColor(props: SpendingHostProps, projectId?: string): string {
+export function spendingProjectColor(
+  props: SpendingHostProps,
+  projectId?: string,
+): string {
   if (!projectId) return "";
-  const color = props.widgetContext?.projects?.find(project => project.id === projectId)?.color?.trim() || "";
+  const color =
+    props.widgetContext?.projects
+      ?.find((project) => project.id === projectId)
+      ?.color?.trim() || "";
   return hexColor.test(color) ? color : "";
 }
 

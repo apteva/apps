@@ -1,8 +1,31 @@
-# Bills (v0.5.0)
+# Bills (v0.6.0)
 
 Vendors, bills, and bill payments for Apteva agents and human teams.
 The accounts-payable mirror of the `billing` app — money OUT instead
 of money in.
+
+## What's in v0.6.0
+
+- The dashboard shows balances in each original currency. Due this week
+  covers today through Sunday in UTC. Paid this month uses payment dates
+  and subtracts refunds and reversals. Invoice trends use invoice dates.
+  Combined charts use indicative May 2026 rates and appear only when
+  all currencies have a rate. No exchange rate changes the ledger.
+- Sort the bill list by invoice, vendor, due date, balance or status.
+  Balance sorting groups currencies first. Bulk approval handles received
+  bills, and scheduling handles approved bills. Both act on checked rows
+  on the current page. Each bill is submitted separately. Failed rows
+  remain selected for review. These actions do not initiate bank transfers.
+- Credits reduce the outstanding amount without counting as payments.
+  Payment amounts must be positive integers in minor units. Omitting the
+  amount from a paid upload records the full total. W-9 enforcement also
+  applies to paid uploads. Duplicate invoice numbers for the same vendor
+  are checked after upload, before bill creation. The file remains in Storage.
+- Vendor context exposes `lifetime.by_currency`. Scalar amounts are omitted
+  for mixed-currency vendors. Bill detail includes `adjustments`.
+  `GET /bills/{id}/payments` accepts a nonnegative `offset` in 100-row pages.
+- Migration 005 replaces the invoice sort index and adds expression indexes
+  for money event history. It does not rewrite existing bills or payments.
 
 ## What's in v0.5.0
 
