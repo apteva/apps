@@ -20,6 +20,6 @@ test("routes reads and payment writes to the mounted installation, preserving qu
   expect(calls[2].init?.body).toBe('{"id":"reviewed"}');
 });
 test("missing panel context fails before issuing an unscoped request", async () => {
-  globalThis.fetch = (() => { throw new Error("unexpected fetch"); }) as typeof fetch;
+  globalThis.fetch = (() => { throw new Error("unexpected fetch"); }) as unknown as typeof fetch;
   await expect(createFinanceAPI("", 0)("/settings")).rejects.toThrow("requires a project or installation");
 });

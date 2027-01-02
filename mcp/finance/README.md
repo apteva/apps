@@ -1,6 +1,26 @@
-# Finance
+# Finance 0.3.0
 
-Unified personal finance, portfolio and bank-account tracking. Version **0.2.1** adds Enable Banking imports and reviewed payments through five payment providers, alongside the existing ledger.
+## Set up the personal view
+
+Use a private project for the Finance ledger. Anyone who can access that install may be able to see its booked balances and classifications. Keep company bank accounts in their own ledgers unless you intend to include their cash in personal totals.
+
+1. Open **Connections**. Expand a project and enable only the sources you want. New selections default to Business. Switch individual sources to Personal when they represent household finances.
+2. Open **Upcoming**. Choose ownership and a project. The calendar filters the list by day. The forecast starts with cash accounts in the base currency and adds outstanding invoices less open bills due within 30 days, including overdue amounts. The business view shows projected change only. Other currencies, undated items, estimated taxes, renewals and wallet assets stay out of that calculation.
+3. In **Activity**, select one or more linked payments and find the corresponding booked transaction. Confirm the match. For example, a €100 invoice paid through a processor with a €3 fee matches a €97 deposit. Income becomes €100, spending includes €3 and the bank balance does not change. Use **Unlink payment** to reverse the classification.
+4. Use **Match transfer** to pair equal opposite bank entries in separate accounts. Explicit own-account descriptions with a unique matching date, amount and currency can pair during import. Use **Unlink transfer** to restore the previous income and expense entries.
+5. Review partial totals, missing prices and exchange rates before relying on history. Enter amounts with at most two decimal places. For example, use 1234.56 or 1234,56. A single separator followed by three digits is ambiguous and rejected.
+
+## Data boundaries
+
+- The panel uses the signed-in viewer's project list and authenticated GET requests to the source apps. It rejects records with mismatched project IDs. Connections are per viewer, Finance install and browser. Disabling a source removes its data from the view. Refresh rechecks access, including on window focus and every five minutes while visible.
+- Linked rows are read on demand. Finance does not backfill them into the ledger or submit payments. Confirmed matches persist a classification, fee and digest of each source reference. Removing access to a source does not undo a classification the user already confirmed. Corrections can be unlinked and matched again.
+- Bills and Billing provide payments, reversals, outstanding bills and invoices. Open bill details include vendor credits. Taxes provides reminders and Subscriptions provides renewal dates. Crypto Wallet shows non-testnet token balances separately. Estimates and assets are informational. No wallet signing or source writes are involved.
+- Source adapters are defined in ui/sources.ts. Add new read adapters there and keep their identities unique per project, app, collection and record. The current routing assumes a single effective install of each source per project. A read fails visibly for unsupported responses or incomplete pages. The panel limits each collection to 100 pages. The generic banking adapter stops reconciliation when a response indicates an incomplete page or a changed amount or date.
+- Migration 007 adds settlement references, fee links and paging indexes. Newly entered trade fees are linked to their trades. Pre-existing fees have no reliable parent reference and are left unchanged. The manifest pins the source to finance/v0.3.0.
+
+## Verification
+
+Run `go test -p 2 -race ./...`, `go vet ./...` and `go build .` inside mcp/finance. From the apps repository with locked dependencies installed, run `bun test mcp/finance/ui` and `bun run scripts/build-panels.ts --app finance`. The app bundle is included. Tests use synthetic data, mock platform responses and an in-memory DOM. They do not prove compatibility with a specific live installation.
 
 ## One connection selection for all financial operations
 

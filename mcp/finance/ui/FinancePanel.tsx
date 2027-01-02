@@ -1,10 +1,8 @@
 // FinancePanel — unified personal-wealth tracker.
 //
-// Three tabs:
-//   Overview  — net-worth headline + allocation donut + recent activity
-//   Accounts  — list grouped by kind, drill-in shows ledger
-//   Holdings  — every non-cash position across accounts, sortable
-//
+import { Workspace } from "./Workspace";
+import { parseMoneyDecimal } from "./money";
+
 // All money is stored as integer minor units server-side (cents/pence
 // etc.); the UI converts to a decimal for display via fmtMoney().
 // Colors that ship into SVG are kept in CSS-variable form because the
@@ -22,6 +20,16 @@ const FinanceAPIContext = createContext<FinanceAPI | null>(null);
 // Panel bundles run inside dashboards with different Tailwind builds. Own the
 // responsive grid so the wide chart does not depend on the host's utilities.
 const FINANCE_LAYOUT_CSS = `
+.finance-panel .finance-tools {display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+.finance-panel .finance-tools .input {width:auto;min-width:0;max-width:100%;padding:.4rem .55rem;border:1px solid var(--border,#8885);border-radius:.45rem;background:transparent;color:inherit}
+.finance-panel .finance-calendar {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:.3rem;margin:.5rem 0 1rem}
+.finance-panel .finance-calendar>* {text-align:center;font-size:.8rem;padding:.45rem .1rem;border-radius:.45rem}
+.finance-panel .finance-calendar button {border:1px solid var(--border,#8885)}
+.finance-panel .finance-calendar button[aria-pressed=true] {outline:2px solid currentColor}
+.finance-panel .finance-metrics { display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:1rem;margin-top:.7rem }
+.finance-panel .finance-metrics>div {border-inline-start:2px solid currentColor;padding-inline-start:.75rem}
+.finance-panel .finance-toolbar, .finance-panel .finance-toolbar>div, .finance-panel .finance-toolbar nav { flex-wrap:wrap;row-gap:.5rem }
+.finance-panel .finance-toolbar nav { max-width:100% }
 .finance-panel .finance-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -172,7 +180,7 @@ interface BudgetStatus {
   currency: string;
 }
 
-type Tab = "overview" | "accounts" | "holdings" | "banking";
+type Tab = "activity" | "upcoming" | "connections" | "overview" | "accounts" | "holdings" | "banking";
 type CashTxnKind = "deposit" | "withdraw" | "income" | "expense" | "fee" | "tax";
 type InvestmentTxnKind = "buy" | "sell" | "dividend";
 type TxnKind = CashTxnKind | InvestmentTxnKind;
@@ -335,6 +343,7 @@ async function resolveTradeInstrument(
 }
 
 function parsePositiveQuantity(s: string): number {
+  if(!/^\d+(?:[.,]\d+)?$/.test(s.trim()))throw Error("Enter a decimal quantity.");
   const qty = Number(s.trim().replace(",", "."));
   if (!Number.isFinite(qty) || qty <= 0) throw new Error("quantity must be positive");
   return qty;
@@ -342,6 +351,7 @@ function parsePositiveQuantity(s: string): number {
 
 function parseTradeGross(quantity: string, unitPrice: string): number {
   const qty = parsePositiveQuantity(quantity);
+  if(!/^\d+(?:[.,]\d+)?$/.test(unitPrice.trim()))throw Error("Enter a decimal price.");
   const price = Number(unitPrice.trim().replace(",", "."));
   if (!Number.isFinite(price) || price <= 0) throw new Error("price must be positive");
   return parseMoneyDecimal((qty * price).toFixed(2));
@@ -350,6 +360,15 @@ function parseTradeGross(quantity: string, unitPrice: string): number {
 function fmtDecimal(n: number | undefined | null, digits = 2): string {
   if (n == null || !Number.isFinite(n)) return "";
   return n.toFixed(digits).replace(/\.?0+$/, "");
+}
+
+function MoneyPreview({value,currency}:{value:string;currency:string}) {
+  if(!value.trim())return null;
+  try {
+    return <small className="text-text-muted">{fmtMoney(parseMoneyDecimal(value,currency),currency)}</small>;
+  } catch(e) {
+    return <small role="alert" className="text-error">{(e as Error).message}</small>;
+  }
 }
 
 function fmtMoney(minor: number, currency: string, opts?: { signed?: boolean }): string {
@@ -464,6 +483,7 @@ function FinancePanelContent({ projectId, installId }: NativePanelProps) {
   const [tab, setTab] = useState<Tab>("overview");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [cashReady,setCashReady]=useState(false);
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [recentTxns, setRecentTxns] = useState<Transaction[]>([]);
   const [allocation, setAllocation] = useState<AllocationReport | null>(null);
@@ -481,25 +501,31 @@ function FinancePanelContent({ projectId, installId }: NativePanelProps) {
   const refresh = useCallback(async (commitDuringSync = false) => {
     const generation = ++refreshGeneration.current;
     try {
-      const [s, a, h, t, alloc, bs, cats] = await Promise.all([
+      const results = await Promise.allSettled([
         api<Settings>("/settings"),
-        api<{ accounts: Account[] }>("/accounts"),
-        api<{ holdings: Holding[] }>("/holdings"),
+        api<{accounts:Account[];holdings:Holding[];allocation?:AllocationReport;allocation_error?:string}>("/accounts?overview=1"),
         api<{ transactions: Transaction[] }>("/txns?limit=20"),
-        api<AllocationReport>("/reports/allocation"),
         api<{ budgets: BudgetStatus[]; period_start: string; period_end: string }>("/budgets/status?period=monthly"),
         api<{ categories: Category[] }>("/categories"),
       ]);
       if (generation !== refreshGeneration.current || (syncInProgress.current && !commitDuringSync)) return;
-      setSettings(s);
-      setAccounts(a.accounts ?? []);
-      setHoldings((h.holdings ?? []).filter(x => !x.closed_at));
-      setRecentTxns(t.transactions ?? []);
-      setAllocation(alloc);
+      const [s, snapshot, t, bs, cats] = results;
+      const labels = ["Settings", "Portfolio", "Activity", "Budgets", "Categories"];
+      const errors = results.flatMap((r, i) => r.status === "rejected" ? [labels[i] + " unavailable. Showing previous values if available. " + String(r.reason)] : []);
+      if (s.status === "fulfilled") setSettings(s.value);
+      setCashReady(snapshot.status==="fulfilled"&&s.status==="fulfilled");
+      if (snapshot.status === "fulfilled") {
+        const {accounts, holdings, allocation, allocation_error} = snapshot.value;
+        setAccounts(accounts ?? []);
+        setHoldings(holdings ?? []);
+        setAllocation(allocation ?? null);
+        if (allocation_error) errors.push(allocation_error);
+      }
+      if (t.status === "fulfilled") setRecentTxns(t.value.transactions ?? []);
+      if (bs.status === "fulfilled") setBudgetStatus(bs.value);
+      if (cats.status === "fulfilled") setCategories(cats.value.categories ?? []);
       setHistoryRevision(n => n + 1);
-      setBudgetStatus(bs);
-      setCategories(cats.categories ?? []);
-      setError("");
+      setError(errors.join(" "));
     } catch (e: unknown) {
       if (generation !== refreshGeneration.current || (syncInProgress.current && !commitDuringSync)) return;
       setError(e instanceof Error ? e.message : String(e));
@@ -547,19 +573,19 @@ function FinancePanelContent({ projectId, installId }: NativePanelProps) {
   return (
     <div className="finance-panel flex h-full flex-col gap-3 p-4">
       <style>{FINANCE_LAYOUT_CSS}</style>
-      <header className="flex items-center justify-between">
+      <header className="finance-toolbar flex items-center justify-between">
         <div className="flex items-center gap-3">
           <Icon name="wallet" size={20} />
           <h1 className="text-lg font-semibold">Finance</h1>
         </div>
         <div className="flex items-center gap-2">
           <nav className="flex rounded-md border border-border overflow-hidden text-sm">
-            {(["overview", "accounts", "holdings", "banking"] as Tab[]).map(t => (
+            {(["overview", "activity", "upcoming", "accounts", "holdings", "banking", "connections"] as Tab[]).map(t => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
                 className={`px-3 py-1.5 capitalize ${tab === t ? "bg-accent text-bg" : "hover:bg-bg-hover"}`}
-              >{t}</button>
+              >{t==="holdings"?"Investments":t}</button>
             ))}
           </nav>
           <button
@@ -580,7 +606,7 @@ function FinancePanelContent({ projectId, installId }: NativePanelProps) {
 
       {error && (
         <div className="rounded-md border border-error/30 bg-error/10 px-3 py-2 text-sm text-error border-error/30 bg-error/10 text-error">
-          {error}
+          {error} <button className="underline" onClick={()=>refresh()}>Retry</button>
         </div>
       )}
       {syncingBroker && <div role="status" className="rounded-md border border-border bg-bg-card px-3 py-2 text-sm text-text-muted">
@@ -588,6 +614,7 @@ function FinancePanelContent({ projectId, installId }: NativePanelProps) {
       </div>}
 
       <div className="flex-1 overflow-auto">
+        <Workspace cashReady={cashReady} categories={categories} scope={JSON.stringify([projectId,installId])} tab={tab} accounts={accounts} base={base} api={api} revision={historyRevision} onChanged={refresh} />
         {tab === "overview" && (
           <OverviewTab
             accounts={accounts}
@@ -634,6 +661,7 @@ function FinancePanelContent({ projectId, installId }: NativePanelProps) {
 
 interface AllocationGroup { kind?: string; currency?: string; value: number; }
 interface AllocationReport {
+  missing_prices?: number[];
   base_currency: string;
   total: number;
   by_account_kind: AllocationGroup[];
@@ -646,7 +674,7 @@ interface NetWorthSeries {
   base_currency: string;
   from: string;
   to: string;
-  points: Array<{ as_of: string; total: number }>;
+  points: Array<{ as_of: string; total: number; missing_prices?:number[] }>;
 }
 
 type HistoryRange = "1M" | "3M" | "1Y" | "5Y" | "All" | "Custom";
@@ -724,7 +752,9 @@ function OverviewTab({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="text-xs uppercase tracking-wide text-text-muted">Net worth</div>
-            <div className="mt-1 text-3xl font-semibold tabular-nums">{fmtMoney(total, base)}</div>
+            <div className="mt-1 text-3xl font-semibold tabular-nums">{allocation?fmtMoney(total, base):"—"}</div>
+            {!!allocation?.missing_prices?.length && <p role="alert" className="text-sm text-error">Partial total. Missing prices for {holdings.filter(h=>allocation.missing_prices?.includes(h.instrument_id)).map(h=>h.symbol||h.instrument).join(", ")}.</p>}
+            {netWorth?.points.some(p=>p.missing_prices?.length)&&<p role="alert" className="text-sm text-error">History incomplete. Some holdings have no price for the selected dates.</p>}
             {periodDelta !== null && (
               <div className={`mt-1 flex items-center gap-1 text-sm ${periodDelta > 0 ? "text-success" : periodDelta < 0 ? "text-error" : "text-text-muted"}`}>
                 <Icon name={periodDelta >= 0 ? "trending-up" : "trending-down"} size={14} />
@@ -1224,7 +1254,8 @@ function BankingTab({ accounts, onChanged, callbackURL }: { accounts: Account[];
 // ─── Accounts tab ────────────────────────────────────────────────
 
 function AccountsTab({ accounts, base, onChanged }: { accounts: Account[]; base: string; onChanged: () => void }) {
-  const [selected, setSelected] = useState<Account | null>(null);
+  const [selectedId, setSelected] = useState<number | null>(null);
+  const selected=accounts.find(a=>a.id===selectedId);
   const grouped = useMemo(() => {
     const m: Record<string, Account[]> = {};
     for (const a of accounts) {
@@ -1260,7 +1291,7 @@ function AccountsTab({ accounts, base, onChanged }: { accounts: Account[]; base:
               {accs.map(a => (
                 <li key={a.id}>
                   <button
-                    onClick={() => setSelected(a)}
+                    onClick={() => setSelected(a.id)}
                     className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-bg-hover"
                   >
                     <div>
@@ -1293,11 +1324,25 @@ function AccountDetail({ account, onBack, onChanged }: { account: Account; onBac
   const [txns, setTxns] = useState<Transaction[]>([]);
   const [showNewTxn, setShowNewTxn] = useState(false);
   const [showImportCSV, setShowImportCSV] = useState(false);
-  const refresh = useCallback(async () => {
-    const r = await api<{ transactions: Transaction[] }>(`/txns?account_id=${account.id}&limit=200`);
-    setTxns(r.transactions ?? []);
-  }, [account.id, api]);
-  useEffect(() => { refresh(); }, [refresh]);
+  const [hasMore,setHasMore]=useState(false);
+  const [loadError,setLoadError]=useState("");
+  const [loading,setLoading]=useState(false);
+  const generation=useRef(0);
+  const refresh = useCallback(async (cursor?:Transaction) => {
+    const current=++generation.current;
+    setLoading(true);
+    try {
+      const q=new URLSearchParams({account_id:String(account.id),limit:"201"});
+      if(cursor){q.set("before",cursor.posted_at);q.set("before_id",String(cursor.id))}
+      const r=await api<{transactions:Transaction[]}>("/txns?"+q);
+      if(current!==generation.current)return;
+      const rows=r.transactions??[];
+      setTxns(prev=>[...(cursor?prev:[]),...rows.slice(0,200)]);
+      setHasMore(rows.length>200);setLoadError("");
+    }catch{if(current===generation.current)setLoadError("Unable to load ledger.")}
+    finally{if(current===generation.current)setLoading(false)}
+  }, [account.id,api]);
+  useEffect(()=>{void refresh()},[refresh,account.cash_balance]);
 
   return (
     <div className="space-y-3">
@@ -1362,6 +1407,8 @@ function AccountDetail({ account, onBack, onChanged }: { account: Account; onBac
         )}
       </div>
 
+      {loadError&&<button onClick={()=>refresh()}>{loadError} Retry</button>}
+      {hasMore&&<button disabled={loading} onClick={()=>refresh(txns.at(-1))}>Load older transactions</button>}
       {showNewTxn && (
         <NewTxnDialog
           account={account}
@@ -1494,7 +1541,7 @@ function NewAccountDialog({ onClose, onCreated, defaultCurrency }: { onClose: ()
   const submit = async () => {
     setBusy(true); setErr("");
     try {
-      const minor = parseMoneyDecimal(opening || "0");
+      const minor = parseMoneyDecimal(opening || "0",currency);
       await api<Account>("/accounts", {
         method: "POST",
         body: JSON.stringify({ name, kind, currency, opening_balance: minor }),
@@ -1520,6 +1567,7 @@ function NewAccountDialog({ onClose, onCreated, defaultCurrency }: { onClose: ()
       </Field>
       <Field label="Opening balance (decimal — e.g. 1234.56)">
         <input value={opening} onChange={e => setOpening(e.target.value)} className="input" placeholder="0" />
+        <MoneyPreview value={opening} currency={currency} />
       </Field>
       {err && <p className="text-sm text-error">{err}</p>}
       <DialogActions>
@@ -1812,7 +1860,7 @@ function NewTxnDialog({ account, onClose, onCreated }: { account: Account; onClo
           memo,
         };
         if (kind === "dividend") {
-          const minor = parseMoneyDecimal(amount || "0");
+          const minor = parseMoneyDecimal(amount || "0",account.currency);
           if (minor <= 0) throw new Error("amount must be positive");
           await api<Transaction>("/txns/dividend", {
             method: "POST",
@@ -1833,7 +1881,7 @@ function NewTxnDialog({ account, onClose, onCreated }: { account: Account; onClo
           } catch {}
         }
       } else {
-        const minor = parseMoneyDecimal(amount || "0");
+        const minor = parseMoneyDecimal(amount || "0",account.currency);
         await api<Transaction>("/txns", {
           method: "POST",
           body: JSON.stringify({
@@ -1930,12 +1978,14 @@ function NewTxnDialog({ account, onClose, onCreated }: { account: Account; onClo
           ) : (
             <Field label={`Amount (${account.currency})`}>
               <input value={amount} onChange={e => setAmount(e.target.value)} className="input" placeholder="0.00" />
+              <MoneyPreview value={amount} currency={account.currency} />
             </Field>
           )}
         </>
       ) : (
         <Field label={`Amount (${account.currency})`}>
           <input value={amount} onChange={e => setAmount(e.target.value)} className="input" placeholder="0.00" autoFocus />
+          <MoneyPreview value={amount} currency={account.currency} />
         </Field>
       )}
       <Field label="Date">
@@ -2034,6 +2084,7 @@ function NewBudgetDialog({
       </Field>
       <Field label={`Amount (${base})`}>
         <input value={amount} onChange={e => setAmount(e.target.value)} className="input" placeholder="500.00" autoFocus />
+        <MoneyPreview value={amount} currency={base} />
       </Field>
       {err && <p className="text-sm text-error">{err}</p>}
       <DialogActions>
@@ -2101,29 +2152,6 @@ function EmptyState({ message }: { message: string }) {
 // Lightweight echo of the server's parseMoneyToMinor. We keep it in
 // the UI so the user can type "12.34" or "12,34" naturally and we
 // send minor units over the wire.
-function parseMoneyDecimal(s: string): number {
-  s = s.trim();
-  if (!s) return 0;
-  let neg = false;
-  if (s.startsWith("(") && s.endsWith(")")) { neg = true; s = s.slice(1, -1); }
-  if (s.startsWith("-")) { neg = true; s = s.slice(1); }
-  s = s.replace(/\s/g, "");
-  const lastDot = s.lastIndexOf(".");
-  const lastComma = s.lastIndexOf(",");
-  let integer = s, fraction = "";
-  if (lastDot >= 0 && lastComma >= 0) {
-    if (lastDot > lastComma) { integer = s.slice(0, lastDot).replace(/,/g, ""); fraction = s.slice(lastDot + 1); }
-    else { integer = s.slice(0, lastComma).replace(/\./g, ""); fraction = s.slice(lastComma + 1); }
-  } else if (lastDot >= 0) { integer = s.slice(0, lastDot); fraction = s.slice(lastDot + 1); }
-  else if (lastComma >= 0) { integer = s.slice(0, lastComma); fraction = s.slice(lastComma + 1); }
-  if (fraction.length > 2) { integer += fraction; fraction = ""; }
-  if (!fraction) fraction = "00";
-  if (fraction.length === 1) fraction += "0";
-  fraction = fraction.slice(0, 2);
-  const v = parseInt(integer || "0", 10) * 100 + parseInt(fraction, 10);
-  return neg ? -v : v;
-}
-
 // ─── time helpers ────────────────────────────────────────────────
 
 function now(): string { return new Date().toISOString(); }
