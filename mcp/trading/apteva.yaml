@@ -477,7 +477,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/depth-gap-paper-20270102
+    ref: 09c48e794c3af60b3e406ac3b731d06461a8d3e5
     entry: mcp/trading
   port: 8080
   health_check: /health
