@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,6 +98,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/txns/sell", Handler: a.handleTxnsSell},
 		{Pattern: "/txns/dividend", Handler: a.handleTxnsDividend},
 		{Pattern: "/txns/interest", Handler: a.handleTxnsInterest},
+		{Pattern: "/txns/settlement", Handler: a.handleSettlement},
+		{Pattern: "/txns/match", Handler: a.handleMatch},
 		{Pattern: "/txns/transfer", Handler: a.handleTxnsTransfer},
 		{Pattern: "/stocks/search", Handler: a.handleStocksSearch},
 		{Pattern: "/stocks/quote", Handler: a.handleStocksQuote},
@@ -231,6 +234,8 @@ func (a *App) MCPTools() []sdk.Tool {
 				"from":        map[string]any{"type": "string"},
 				"to":          map[string]any{"type": "string"},
 				"payee":       map[string]any{"type": "string"},
+				"before":      map[string]any{"type": "string"},
+				"before_id":   map[string]any{"type": "integer"},
 				"limit":       map[string]any{"type": "integer"},
 			}, nil),
 			Handler: a.toolTxnsList},
@@ -572,15 +577,16 @@ type Instrument struct {
 }
 
 type Holding struct {
-	ID           int64   `json:"id"`
-	AccountID    int64   `json:"account_id"`
-	InstrumentID int64   `json:"instrument_id"`
-	Instrument   string  `json:"instrument,omitempty"`
-	Symbol       string  `json:"symbol,omitempty"`
-	Quantity     float64 `json:"quantity"`
-	CostBasis    int64   `json:"cost_basis"`
-	OpenedAt     string  `json:"opened_at,omitempty"`
-	ClosedAt     string  `json:"closed_at,omitempty"`
+	instrumentKind string
+	ID             int64   `json:"id"`
+	AccountID      int64   `json:"account_id"`
+	InstrumentID   int64   `json:"instrument_id"`
+	Instrument     string  `json:"instrument,omitempty"`
+	Symbol         string  `json:"symbol,omitempty"`
+	Quantity       float64 `json:"quantity"`
+	CostBasis      int64   `json:"cost_basis"`
+	OpenedAt       string  `json:"opened_at,omitempty"`
+	ClosedAt       string  `json:"closed_at,omitempty"`
 	// Computed
 	CurrentPrice  *int64  `json:"current_price,omitempty"`
 	CurrentValue  int64   `json:"current_value"` // in account.currency
@@ -589,6 +595,8 @@ type Holding struct {
 }
 
 type Transaction struct {
+	SettlementKind string  `json:"settlement_kind,omitempty"`
+	ProcessorFee   int64   `json:"processor_fee,omitempty"`
 	ID             int64   `json:"id"`
 	AccountID      int64   `json:"account_id"`
 	HoldingID      int64   `json:"holding_id,omitempty"`
@@ -677,6 +685,9 @@ func (a *App) toolSettingsSet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	pid := projectID(ctx)
 	cols, vals := []string{}, []any{}
 	if v := strArg(args, "base_currency", ""); v != "" {
+		if err := validateCurrency(strings.ToUpper(v)); err != nil {
+			return nil, err
+		}
 		cols = append(cols, "base_currency=?")
 		vals = append(vals, strings.ToUpper(v))
 	}
@@ -717,9 +728,7 @@ func loadSettings(ctx *sdk.AppCtx) (Settings, error) {
 // ─── Accounts ────────────────────────────────────────────────────
 
 func (a *App) toolAccountsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	if err := validateValuationRates(ctx, "", 0); err != nil {
-		return nil, err
-	}
+
 	pid := projectID(ctx)
 	rows, err := ctx.AppDB().Query(
 		`SELECT id, project_id, name, kind, source, COALESCE(connection_id,''),
@@ -744,14 +753,51 @@ func (a *App) toolAccountsList(ctx *sdk.AppCtx, args map[string]any) (any, error
 		bare = append(bare, a)
 	}
 	rows.Close()
-	out := make([]Account, 0, len(bare))
-	for _, a := range bare {
-		a.CashBalance = mustCashBalance(ctx, a.ID, a.OpeningBalance)
-		a.HoldingsValue = mustHoldingsValue(ctx, a.ID, a.Currency)
-		a.TotalValue = a.CashBalance + a.HoldingsValue
-		out = append(out, a)
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return map[string]any{"accounts": out}, nil
+	balances, err := ctx.AppDB().Query(`SELECT t.account_id,SUM(t.amount) FROM transactions t JOIN accounts a ON t.account_id=a.id WHERE a.project_id=? AND t.kind!='valuation' AND t.pending=0 AND t.posted_at<=? GROUP BY t.account_id`, pid, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	cash := map[int64]int64{}
+	for balances.Next() {
+		var id, value int64
+		if err := balances.Scan(&id, &value); err != nil {
+			balances.Close()
+			return nil, err
+		}
+		cash[id] = value
+	}
+	balances.Close()
+	if err := balances.Err(); err != nil {
+		return nil, err
+	}
+	holdings, err := listHoldingsRich(ctx, 0, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	values := map[int64]int64{}
+	for _, h := range holdings {
+		values[h.AccountID] += h.CurrentValue
+	}
+	for i := range bare {
+		acc := &bare[i]
+		acc.CashBalance = acc.OpeningBalance + cash[acc.ID]
+		acc.HoldingsValue = values[acc.ID]
+		acc.TotalValue = acc.CashBalance + acc.HoldingsValue
+	}
+	result := map[string]any{"accounts": bare}
+	if boolArg(args, "overview", false) {
+		result["holdings"] = holdings
+		allocation, err := allocationSnapshot(ctx, bare, holdings)
+		if err != nil {
+			result["allocation_error"] = err.Error()
+		} else {
+			result["allocation"] = allocation
+		}
+	}
+	return result, nil
 }
 
 func (a *App) toolAccountsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -759,17 +805,22 @@ func (a *App) toolAccountsGet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
-	if err := validateValuationRates(ctx, "", id); err != nil {
-		return nil, err
-	}
+
 	acc, err := readAccount(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	acc.CashBalance = mustCashBalance(ctx, id, acc.OpeningBalance)
-	acc.HoldingsValue = mustHoldingsValue(ctx, id, acc.Currency)
+	holdings, err := listHoldingsRich(ctx, id, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range holdings {
+		if h.ClosedAt == "" {
+			acc.HoldingsValue += h.CurrentValue
+		}
+	}
 	acc.TotalValue = acc.CashBalance + acc.HoldingsValue
-	holdings, _ := listHoldingsRich(ctx, id, 0, true)
 	return map[string]any{"account": acc, "holdings": holdings}, nil
 }
 
@@ -783,6 +834,9 @@ func (a *App) toolAccountsCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, fmt.Errorf("kind must be one of %v", accountKinds())
 	}
 	currency := strings.ToUpper(strArg(args, "currency", "EUR"))
+	if err := validateCurrency(currency); err != nil {
+		return nil, err
+	}
 	color := strArg(args, "color", "#3b82f6")
 	openBal := int64(intArg(args, "opening_balance", 0))
 	openAt := strArg(args, "opening_at", time.Now().UTC().Format(time.RFC3339))
@@ -897,52 +951,13 @@ func mustCashBalance(ctx *sdk.AppCtx, accountID, opening int64) int64 {
 	var sum sql.NullInt64
 	err := ctx.AppDB().QueryRow(
 		`SELECT COALESCE(SUM(amount), 0) FROM transactions
-		 WHERE account_id=? AND kind != 'valuation'`,
-		accountID,
+		 WHERE account_id=? AND kind != 'valuation' AND pending=0 AND posted_at<=?`,
+		accountID, time.Now().UTC().Format(time.RFC3339),
 	).Scan(&sum)
 	if err != nil {
 		return opening
 	}
 	return opening + sum.Int64
-}
-
-// mustHoldingsValue returns the sum of (quantity × latest_price) for
-// every open holding on this account, converted to the account's
-// currency via the latest FX snapshot.
-func mustHoldingsValue(ctx *sdk.AppCtx, accountID int64, accountCcy string) int64 {
-	rows, err := ctx.AppDB().Query(
-		`SELECT h.instrument_id, h.quantity, i.quote_currency
-		 FROM holdings h JOIN instruments i ON i.id = h.instrument_id
-		 WHERE h.account_id=? AND (h.closed_at IS NULL OR h.closed_at='')`,
-		accountID,
-	)
-	if err != nil {
-		return 0
-	}
-	type drained struct {
-		iid      int64
-		qty      float64
-		quoteCcy string
-	}
-	bare := []drained{}
-	for rows.Next() {
-		var d drained
-		if err := rows.Scan(&d.iid, &d.qty, &d.quoteCcy); err == nil {
-			bare = append(bare, d)
-		}
-	}
-	rows.Close()
-	var total int64
-	now := time.Now().UTC()
-	for _, d := range bare {
-		price, ok := currentPrice(ctx, d.iid, now)
-		if !ok {
-			continue
-		}
-		valueInQuote := int64(math.Round(d.qty * float64(price)))
-		total += convertCcy(ctx, valueInQuote, d.quoteCcy, accountCcy)
-	}
-	return total
 }
 
 // ─── Instruments ─────────────────────────────────────────────────
@@ -1104,9 +1119,7 @@ func scanInstrument(r rowScanner) (Instrument, error) {
 // ─── Holdings ────────────────────────────────────────────────────
 
 func (a *App) toolHoldingsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	if err := validateValuationRates(ctx, "", int64(intArg(args, "account_id", 0))); err != nil {
-		return nil, err
-	}
+
 	accountID := int64(intArg(args, "account_id", 0))
 	instrumentID := int64(intArg(args, "instrument_id", 0))
 	includeClosed, _ := args["include_closed"].(bool)
@@ -1118,9 +1131,7 @@ func (a *App) toolHoldingsList(ctx *sdk.AppCtx, args map[string]any) (any, error
 }
 
 func (a *App) toolHoldingsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	if err := validateValuationRates(ctx, "", int64(intArg(args, "account_id", 0))); err != nil {
-		return nil, err
-	}
+
 	id := int64(intArg(args, "id", 0))
 	if id == 0 {
 		return nil, errors.New("id required")
@@ -1192,7 +1203,7 @@ func (a *App) toolHoldingsSet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 func listHoldingsRich(ctx *sdk.AppCtx, accountID, instrumentID int64, includeClosed bool) ([]Holding, error) {
 	q := `SELECT h.id, h.account_id, h.instrument_id, h.quantity, h.cost_basis,
 	             COALESCE(h.opened_at,''), COALESCE(h.closed_at,''),
-	             i.name, i.symbol, i.quote_currency, a.currency
+	             i.name, i.symbol, i.quote_currency, a.currency,i.kind
 	      FROM holdings h
 	      JOIN instruments i ON i.id = h.instrument_id
 	      JOIN accounts    a ON a.id = h.account_id
@@ -1223,11 +1234,18 @@ func listHoldingsRich(ctx *sdk.AppCtx, accountID, instrumentID int64, includeClo
 	for rows.Next() {
 		var d drained
 		if err := rows.Scan(&d.h.ID, &d.h.AccountID, &d.h.InstrumentID, &d.h.Quantity,
-			&d.h.CostBasis, &d.h.OpenedAt, &d.h.ClosedAt, &d.h.Instrument, &d.h.Symbol, &d.quoteCcy, &d.accCcy); err == nil {
+			&d.h.CostBasis, &d.h.OpenedAt, &d.h.ClosedAt, &d.h.Instrument, &d.h.Symbol, &d.quoteCcy, &d.accCcy, &d.h.instrumentKind); err == nil {
 			bare = append(bare, d)
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]Holding, 0, len(bare))
 	now := time.Now().UTC()
 	for _, d := range bare {
@@ -1235,7 +1253,10 @@ func listHoldingsRich(ctx *sdk.AppCtx, accountID, instrumentID int64, includeClo
 		if price, ok := currentPrice(ctx, h.InstrumentID, now); ok {
 			h.CurrentPrice = &price
 			valueInQuote := int64(math.Round(h.Quantity * float64(price)))
-			h.CurrentValue = convertCcy(ctx, valueInQuote, d.quoteCcy, d.accCcy)
+			h.CurrentValue, err = book.convert(valueInQuote, d.quoteCcy, d.accCcy, now)
+			if err != nil {
+				return nil, err
+			}
 			h.UnrealizedPL = h.CurrentValue - h.CostBasis
 			if h.CostBasis != 0 {
 				h.UnrealizedPct = float64(h.UnrealizedPL) / float64(absInt64(h.CostBasis)) * 100
@@ -1330,6 +1351,14 @@ func (a *App) toolTxnsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if limit <= 0 || limit > 5000 {
 		limit = 200
 	}
+	if before := strArg(args, "before", ""); before != "" {
+		id := intArg(args, "before_id", 0)
+		if id <= 0 {
+			return nil, errors.New("cursor requires before_id")
+		}
+		q += " AND (posted_at,id)<(?,?)"
+		params = append(params, before, id)
+	}
 	q += " ORDER BY posted_at DESC, id DESC LIMIT ?"
 	params = append(params, limit)
 	rows, err := ctx.AppDB().Query(q, params...)
@@ -1341,18 +1370,18 @@ func (a *App) toolTxnsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	for rows.Next() {
 		t, err := scanTxn(rows)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, t)
 	}
-	return map[string]any{"transactions": out, "limit": limit}, nil
+	return map[string]any{"transactions": out, "limit": limit}, rows.Err()
 }
 
 func buildTxnQuery(args map[string]any) (string, []any) {
 	q := `SELECT id, account_id, COALESCE(holding_id,0), posted_at, kind, amount, currency,
 	             quantity, price, cost_basis_delta, payee, memo, COALESCE(category_id,0),
 	             COALESCE(transfer_id,''), COALESCE(external_id,''), pending,
-	             created_at, updated_at
+	             created_at, updated_at,settlement_kind,processor_fee
 	      FROM transactions WHERE 1=1`
 	params := []any{}
 	if v := int64(intArg(args, "account_id", 0)); v != 0 {
@@ -1380,8 +1409,8 @@ func buildTxnQuery(args map[string]any) (string, []any) {
 		params = append(params, v)
 	}
 	if v := strArg(args, "payee", ""); v != "" {
-		q += " AND LOWER(payee) LIKE ?"
-		params = append(params, "%"+strings.ToLower(v)+"%")
+		q += " AND (LOWER(payee) LIKE ? OR LOWER(memo) LIKE ?)"
+		params = append(params, "%"+strings.ToLower(v)+"%", "%"+strings.ToLower(v)+"%")
 	}
 	return q, params
 }
@@ -1509,17 +1538,38 @@ func (a *App) toolTxnsDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		return nil, err
 	}
 	defer tx.Rollback()
+	if t.SettlementKind != "" {
+		return nil, errors.New("unlink the settlement first")
+	}
+	if strings.HasPrefix(t.TransferID, "matched:") {
+		return nil, errors.New("unlink the matched transactions first")
+	}
 	if (t.Kind == "buy" || t.Kind == "sell") && t.HoldingID != 0 {
-		// Apply the inverse of the original effect.
-		if _, err := tx.Exec(
-			`UPDATE holdings SET quantity = quantity - ?, cost_basis = cost_basis - ?, closed_at = NULL WHERE id=?`,
-			t.Quantity, t.CostBasisDelta, t.HoldingID,
-		); err != nil {
+		var later int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM transactions WHERE holding_id=? AND kind IN ('buy','sell') AND id>?", t.HoldingID, id).Scan(&later); err != nil {
 			return nil, err
 		}
+		if later > 0 {
+			return nil, errors.New("reverse later trades on this holding first")
+		}
+		if _, err := tx.Exec("DELETE FROM transactions WHERE account_id=? AND kind='fee' AND fee_for_trade=?", t.AccountID, id); err != nil {
+			return nil, err
+		}
+		res, err := tx.Exec(`UPDATE holdings SET quantity=MAX(0,quantity-?),cost_basis=cost_basis-?,
+ closed_at=CASE WHEN quantity-?<=1e-9 THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=? AND quantity-?>=-1e-9 AND cost_basis-?>=0`, t.Quantity, t.CostBasisDelta, t.Quantity, t.HoldingID, t.Quantity, t.CostBasisDelta)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil, errors.New("trade reversal conflicts with current holdings")
+		}
 	}
-	if _, err := tx.Exec(`DELETE FROM transactions WHERE id=?`, id); err != nil {
+	removed, err := tx.Exec(`DELETE FROM transactions WHERE id=? AND settlement_kind='' AND COALESCE(transfer_id,'')=?`, id, t.TransferID)
+	if err != nil {
 		return nil, err
+	}
+	if n, _ := removed.RowsAffected(); n != 1 {
+		return nil, errors.New("transaction changed; reload before deleting")
 	}
 	// Transfer pair: delete the sibling row too.
 	if t.TransferID != "" {
@@ -1585,12 +1635,13 @@ func (a *App) toolTxnsBuy(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	// Optional fee as a separate row so reports can isolate frictional costs.
 	if fee > 0 {
 		if _, err := insertTxnTx(tx, txnIn{
-			AccountID: accountID,
-			PostedAt:  postedAt,
-			Kind:      "fee",
-			Amount:    -fee,
-			Currency:  acc.Currency,
-			Memo:      "Trade fee",
+			AccountID:   accountID,
+			PostedAt:    postedAt,
+			Kind:        "fee",
+			Amount:      -fee,
+			Currency:    acc.Currency,
+			Memo:        "Trade fee",
+			FeeForTrade: id,
 		}); err != nil {
 			return nil, err
 		}
@@ -1650,12 +1701,13 @@ func (a *App) toolTxnsSell(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	if fee > 0 {
 		if _, err := insertTxnTx(tx, txnIn{
-			AccountID: accountID,
-			PostedAt:  postedAt,
-			Kind:      "fee",
-			Amount:    -fee,
-			Currency:  acc.Currency,
-			Memo:      "Trade fee",
+			AccountID:   accountID,
+			PostedAt:    postedAt,
+			Kind:        "fee",
+			Amount:      -fee,
+			Currency:    acc.Currency,
+			Memo:        "Trade fee",
+			FeeForTrade: id,
 		}); err != nil {
 			return nil, err
 		}
@@ -2078,6 +2130,11 @@ func (a *App) toolFXSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, errors.New("base, quote, rate (>0) required")
 	}
 	asOf := strArg(args, "as_of", time.Now().UTC().Format(time.RFC3339))
+	stamp, err := parseFlexibleTime(asOf)
+	if err != nil {
+		return nil, err
+	}
+	asOf = stamp.UTC().Format(time.RFC3339)
 	if _, err := ctx.AppDB().Exec(
 		`INSERT OR REPLACE INTO fx_rates (base, quote, as_of, rate) VALUES (?, ?, ?, ?)`,
 		base, quote, asOf, rate,
@@ -3357,43 +3414,12 @@ func firstTime(maps ...map[string]any) string {
 	return ""
 }
 
-// convertCcy converts a minor-units amount from one currency to
-// another using the latest stored FX rate. Identity (same currency)
-// short-circuits. Missing rates fall back to 1.0 (a degraded mode the
-// UI surfaces via a "FX missing" badge once we wire that up); this is
-// a deliberate choice so single-currency users never see errors and
-// multi-currency users get visibly-wrong totals they can fix.
-func convertCcy(ctx *sdk.AppCtx, amount int64, from, to string) int64 {
-	if from == to || from == "" || to == "" {
-		return amount
-	}
-	var rate float64
-	err := ctx.AppDB().QueryRow(
-		`SELECT rate FROM fx_rates WHERE base=? AND quote=? ORDER BY as_of DESC LIMIT 1`,
-		from, to,
-	).Scan(&rate)
-	if err == nil && rate > 0 {
-		return int64(math.Round(float64(amount) * rate))
-	}
-	// Try the inverse.
-	err = ctx.AppDB().QueryRow(
-		`SELECT rate FROM fx_rates WHERE base=? AND quote=? ORDER BY as_of DESC LIMIT 1`,
-		to, from,
-	).Scan(&rate)
-	if err == nil && rate > 0 {
-		return int64(math.Round(float64(amount) / rate))
-	}
-	return amount
-}
-
 // ─── Reports ─────────────────────────────────────────────────────
 
 func (a *App) toolReportsNetWorth(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	settings, _ := loadSettings(ctx)
 	base := settings.BaseCurrency
-	if err := validateValuationRates(ctx, base, 0); err != nil {
-		return nil, err
-	}
+
 	if series := strArg(args, "series", ""); series != "" {
 		return reportNetWorthSeries(ctx, args, series, base)
 	}
@@ -3402,201 +3428,97 @@ func (a *App) toolReportsNetWorth(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if err != nil {
 		return nil, fmt.Errorf("at: %w", err)
 	}
-	total, byAccount, byKind, byCurrency := netWorthBreakdown(ctx, atT, base)
-	return map[string]any{
-		"at":            at,
-		"base_currency": base,
-		"total":         total,
-		"by_account":    byAccount,
-		"by_kind":       byKind,
-		"by_currency":   byCurrency,
-	}, nil
-}
-
-func netWorthAt(ctx *sdk.AppCtx, at time.Time, base string) int64 {
-	total, _, _, _ := netWorthBreakdown(ctx, at, base)
-	return total
-}
-
-func netWorthBreakdown(ctx *sdk.AppCtx, at time.Time, base string) (int64, []map[string]any, []map[string]any, []map[string]any) {
-	pid := projectID(ctx)
-	rows, err := ctx.AppDB().Query(
-		`SELECT id, name, kind, currency, opening_balance FROM accounts WHERE project_id=? AND archived=0`, pid,
-	)
+	if len(at) == 10 {
+		atT = atT.AddDate(0, 0, 1).Add(-time.Nanosecond)
+	}
+	accounts, err := loadNetWorthHistory(ctx)
 	if err != nil {
-		return 0, nil, nil, nil
+		return nil, err
 	}
-	type drained struct {
-		id, opening     int64
-		name, kind, ccy string
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
 	}
-	bare := []drained{}
-	for rows.Next() {
-		var d drained
-		if err := rows.Scan(&d.id, &d.name, &d.kind, &d.ccy, &d.opening); err == nil {
-			bare = append(bare, d)
-		}
-	}
-	rows.Close()
-
 	var total int64
 	byAccount := []map[string]any{}
-	byKindSum := map[string]int64{}
-	byCcySum := map[string]int64{}
-	for _, d := range bare {
-		cash := cashBalanceAt(ctx, d.id, d.opening, at)
-		holdings := holdingsValueAt(ctx, d.id, d.ccy, at)
-		accTotal := cash + holdings
-		inBase := convertCcy(ctx, accTotal, d.ccy, base)
-		total += inBase
-		byAccount = append(byAccount, map[string]any{
-			"account_id":     d.id,
-			"name":           d.name,
-			"kind":           d.kind,
-			"currency":       d.ccy,
-			"cash":           cash,
-			"holdings_value": holdings,
-			"total":          accTotal,
-			"total_in_base":  inBase,
-		})
-		byKindSum[d.kind] += inBase
-		byCcySum[d.ccy] += inBase
-	}
-	return total, byAccount, mapToSortedSlice(byKindSum, "kind"), mapToSortedSlice(byCcySum, "currency")
-}
-
-func cashBalanceAt(ctx *sdk.AppCtx, accountID, opening int64, at time.Time) int64 {
-	var sum sql.NullInt64
-	_ = ctx.AppDB().QueryRow(
-		`SELECT COALESCE(SUM(amount),0) FROM transactions
-		 WHERE account_id=? AND kind != 'valuation' AND posted_at <= ?`,
-		accountID, at.UTC().Format(time.RFC3339),
-	).Scan(&sum)
-	return opening + sum.Int64
-}
-
-func holdingsValueAt(ctx *sdk.AppCtx, accountID int64, accountCcy string, at time.Time) int64 {
-	// Holdings as-of `at` need to back out post-`at` txn impact. v0.1
-	// approximation: use the current holdings row but price it at `at`.
-	// For "now" this is exact; for historical points it ignores
-	// transactions after `at`. Good enough for monthly series; a
-	// proper time-travelling view lands in v0.3.
-	rows, err := ctx.AppDB().Query(
-		`SELECT h.instrument_id, h.quantity, i.quote_currency
-		 FROM holdings h JOIN instruments i ON i.id = h.instrument_id
-		 WHERE h.account_id=? AND (h.closed_at IS NULL OR h.closed_at='')`,
-		accountID,
-	)
-	if err != nil {
-		return 0
-	}
-	type drained struct {
-		iid      int64
-		qty      float64
-		quoteCcy string
-	}
-	bare := []drained{}
-	for rows.Next() {
-		var d drained
-		if err := rows.Scan(&d.iid, &d.qty, &d.quoteCcy); err == nil {
-			bare = append(bare, d)
-		}
-	}
-	rows.Close()
-	var total int64
-	for _, d := range bare {
-		price, ok := currentPrice(ctx, d.iid, at)
-		if !ok {
+	byKind, byCurrency := map[string]int64{}, map[string]int64{}
+	for _, d := range accounts {
+		if atT.Before(d.started) {
 			continue
 		}
-		valueInQuote := int64(math.Round(d.qty * float64(price)))
-		total += convertCcy(ctx, valueInQuote, d.quoteCcy, accountCcy)
+		v, err := d.valueAt(book, atT, base)
+		if err != nil {
+			return nil, err
+		}
+		total += v.total
+		byKind[d.kind] += v.total
+		byCurrency[d.currency] += v.total
+		byAccount = append(byAccount, map[string]any{"account_id": d.id, "name": d.name, "kind": d.kind, "currency": d.currency, "cash": v.cash, "holdings_value": v.holdings, "total": v.cash + v.holdings, "total_in_base": v.total, "missing_prices": v.missing})
 	}
-	return total
+	return map[string]any{"at": atT.Format(time.RFC3339), "base_currency": base, "total": total, "by_account": byAccount, "by_kind": mapToSortedSlice(byKind, "kind"), "by_currency": mapToSortedSlice(byCurrency, "currency")}, nil
 }
 
 func (a *App) toolReportsAllocation(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	settings, _ := loadSettings(ctx)
-	base := settings.BaseCurrency
-	if err := validateValuationRates(ctx, base, 0); err != nil {
-		return nil, err
-	}
-	pid := projectID(ctx)
-
-	accRows, err := ctx.AppDB().Query(
-		`SELECT a.id, a.kind, a.currency, a.opening_balance
-		 FROM accounts a WHERE a.project_id=? AND a.archived=0`, pid,
-	)
+	out, err := a.toolAccountsList(ctx, map[string]any{"overview": true})
 	if err != nil {
 		return nil, err
 	}
-	type accBare struct {
-		id, opening int64
-		kind, ccy   string
+	result := out.(map[string]any)
+	if msg, ok := result["allocation_error"].(string); ok {
+		return nil, errors.New(msg)
 	}
-	accs := []accBare{}
-	for accRows.Next() {
-		var a accBare
-		if err := accRows.Scan(&a.id, &a.kind, &a.ccy, &a.opening); err == nil {
-			accs = append(accs, a)
-		}
+	return result["allocation"], nil
+}
+func allocationSnapshot(ctx *sdk.AppCtx, accounts []Account, holdings []Holding) (any, error) {
+	settings, err := loadSettings(ctx)
+	if err != nil {
+		return nil, err
 	}
-	accRows.Close()
-
+	base := settings.BaseCurrency
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
-	byAccountKind := map[string]int64{}
-	byCurrency := map[string]int64{}
+	byAccountKind, byCurrency, byInstrumentKind := map[string]int64{}, map[string]int64{}, map[string]int64{}
 	instrumentTotals := map[int64]*instrumentTotal{}
-	byInstrumentKind := map[string]int64{}
+	currencies := map[int64]string{}
 	var grand int64
-
-	for _, acc := range accs {
-		cash := cashBalanceAt(ctx, acc.id, acc.opening, now)
-		holdings := holdingsValueAt(ctx, acc.id, acc.ccy, now)
-		accInBase := convertCcy(ctx, cash+holdings, acc.ccy, base)
-		byAccountKind[acc.kind] += accInBase
-		byCurrency[acc.ccy] += accInBase
-		grand += accInBase
-
-		// Per-instrument breakdown for top-N — drain cursor before
-		// any nested call.
-		hRows, err := ctx.AppDB().Query(
-			`SELECT i.id, i.kind, i.symbol, i.name, h.quantity, i.quote_currency
-			 FROM holdings h JOIN instruments i ON i.id = h.instrument_id
-			 WHERE h.account_id=? AND (h.closed_at IS NULL OR h.closed_at='')`,
-			acc.id,
-		)
-		if err != nil {
+	for _, a := range accounts {
+		if a.Archived {
 			continue
 		}
-		type holdBare struct {
-			iid                        int64
-			iKind, sym, name, quoteCcy string
-			qty                        float64
+		currencies[a.ID] = a.Currency
+		total, err := book.convert(a.TotalValue, a.Currency, base, now)
+		if err != nil {
+			return nil, err
 		}
-		bare := []holdBare{}
-		for hRows.Next() {
-			var d holdBare
-			if err := hRows.Scan(&d.iid, &d.iKind, &d.sym, &d.name, &d.qty, &d.quoteCcy); err == nil {
-				bare = append(bare, d)
-			}
-		}
-		hRows.Close()
-		for _, d := range bare {
-			price, ok := currentPrice(ctx, d.iid, now)
-			if !ok {
-				continue
-			}
-			valInBase := convertCcy(ctx, int64(math.Round(d.qty*float64(price))), d.quoteCcy, base)
-			byInstrumentKind[d.iKind] += valInBase
-			if t, ok := instrumentTotals[d.iid]; ok {
-				t.Value += valInBase
-			} else {
-				instrumentTotals[d.iid] = &instrumentTotal{ID: d.iid, Symbol: d.sym, Name: d.name, Kind: d.iKind, Value: valInBase}
-			}
-		}
+		grand += total
+		byAccountKind[a.Kind] += total
+		byCurrency[a.Currency] += total
 	}
-
+	missing := []int64{}
+	for _, h := range holdings {
+		c, ok := currencies[h.AccountID]
+		if !ok {
+			continue
+		}
+		if h.CurrentPrice == nil {
+			if h.Quantity != 0 {
+				missing = append(missing, h.InstrumentID)
+			}
+			continue
+		}
+		value, err := book.convert(h.CurrentValue, c, base, now)
+		if err != nil {
+			return nil, err
+		}
+		byInstrumentKind[h.instrumentKind] += value
+		if instrumentTotals[h.InstrumentID] == nil {
+			instrumentTotals[h.InstrumentID] = &instrumentTotal{ID: h.InstrumentID, Symbol: h.Symbol, Name: h.Instrument, Kind: h.instrumentKind}
+		}
+		instrumentTotals[h.InstrumentID].Value += value
+	}
 	topInstruments := make([]instrumentTotal, 0, len(instrumentTotals))
 	for _, t := range instrumentTotals {
 		topInstruments = append(topInstruments, *t)
@@ -3607,8 +3529,8 @@ func (a *App) toolReportsAllocation(ctx *sdk.AppCtx, args map[string]any) (any, 
 	}
 
 	return map[string]any{
-		"base_currency":      base,
-		"total":              grand,
+		"base_currency": base,
+		"total":         grand, "missing_prices": missing,
 		"by_account_kind":    mapToSortedSlice(byAccountKind, "kind"),
 		"by_instrument_kind": mapToSortedSlice(byInstrumentKind, "kind"),
 		"by_currency":        mapToSortedSlice(byCurrency, "currency"),
@@ -3619,9 +3541,7 @@ func (a *App) toolReportsAllocation(ctx *sdk.AppCtx, args map[string]any) (any, 
 func (a *App) toolReportsPerformance(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	settings, _ := loadSettings(ctx)
 	base := settings.BaseCurrency
-	if err := validateValuationRates(ctx, base, 0); err != nil {
-		return nil, err
-	}
+
 	from := strArg(args, "from", time.Now().UTC().AddDate(-1, 0, 0).Format(time.RFC3339))
 	to := strArg(args, "to", time.Now().UTC().Format(time.RFC3339))
 
@@ -3633,12 +3553,12 @@ func (a *App) toolReportsPerformance(ctx *sdk.AppCtx, args map[string]any) (any,
 	// (amount + cost_basis_delta) is its realised P&L in account.currency.
 	var realized int64
 	type sellRow struct {
-		amt, cbd int64
-		ccy      string
+		amt, cbd    int64
+		ccy, posted string
 	}
 	sells := []sellRow{}
 	rows, err := ctx.AppDB().Query(
-		`SELECT t.amount, t.cost_basis_delta, a.currency
+		`SELECT t.amount, t.cost_basis_delta, a.currency,t.posted_at
 		 FROM transactions t JOIN accounts a ON a.id = t.account_id
 		 WHERE t.kind='sell' AND t.posted_at >= ? AND t.posted_at < ? AND a.project_id=?`,
 		from, to, projectID(ctx),
@@ -3646,14 +3566,26 @@ func (a *App) toolReportsPerformance(ctx *sdk.AppCtx, args map[string]any) (any,
 	if err == nil {
 		for rows.Next() {
 			var s sellRow
-			if err := rows.Scan(&s.amt, &s.cbd, &s.ccy); err == nil {
+			if err := rows.Scan(&s.amt, &s.cbd, &s.ccy, &s.posted); err == nil {
 				sells = append(sells, s)
 			}
 		}
 		rows.Close()
 	}
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, s := range sells {
-		realized += convertCcy(ctx, s.amt+s.cbd, s.ccy, base)
+		at, err := parseFlexibleTime(s.posted)
+		if err != nil {
+			return nil, err
+		}
+		value, err := book.convert(s.amt+s.cbd, s.ccy, base, at)
+		if err != nil {
+			return nil, err
+		}
+		realized += value
 	}
 
 	// Unrealised P&L sums across all open holdings, converted to base.
@@ -3677,7 +3609,11 @@ func (a *App) toolReportsPerformance(ctx *sdk.AppCtx, args map[string]any) (any,
 		hRows.Close()
 	}
 	for _, c := range costs {
-		costBase += convertCcy(ctx, c.cb, c.ccy, base)
+		value, err := book.convert(c.cb, c.ccy, base, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		costBase += value
 	}
 	// Lookup account currencies for the rich-holdings slice in one
 	// shot via map, so we don't QueryRow inside the loop.
@@ -3693,7 +3629,11 @@ func (a *App) toolReportsPerformance(ctx *sdk.AppCtx, args map[string]any) (any,
 		cRows.Close()
 	}
 	for _, h := range holdings {
-		currentValueBase += convertCcy(ctx, h.CurrentValue, accCcy[h.AccountID], base)
+		value, err := book.convert(h.CurrentValue, accCcy[h.AccountID], base, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		currentValueBase += value
 	}
 	unrealized = currentValueBase - costBase
 
@@ -3712,9 +3652,7 @@ func (a *App) toolReportsPerformance(ctx *sdk.AppCtx, args map[string]any) (any,
 func (a *App) toolReportsCashflow(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	settings, _ := loadSettings(ctx)
 	base := settings.BaseCurrency
-	if err := validateValuationRates(ctx, base, 0); err != nil {
-		return nil, err
-	}
+
 	from := strArg(args, "from", "")
 	to := strArg(args, "to", "")
 	if from == "" || to == "" {
@@ -3742,9 +3680,9 @@ func (a *App) toolReportsCashflow(ctx *sdk.AppCtx, args map[string]any) (any, er
 	// Expense kinds: expense, fee, tax, withdraw.
 	// buy/sell/valuation/transfer are excluded.
 	rows, err := ctx.AppDB().Query(
-		`SELECT t.kind, t.amount, a.currency, t.posted_at
+		`SELECT COALESCE(NULLIF(t.settlement_kind,''),t.kind), t.amount, a.currency, t.posted_at,t.processor_fee
 		 FROM transactions t JOIN accounts a ON a.id = t.account_id
-		 WHERE t.posted_at >= ? AND t.posted_at < ?
+		 WHERE t.pending=0 AND t.posted_at >= ? AND t.posted_at < ?
 		   AND t.kind IN ('dividend','interest','income','deposit','expense','fee','tax','withdraw') AND a.project_id=?
  AND (t.external_id IS NULL OR t.external_id NOT LIKE '%:balance-reconcile:%')`,
 		fromT.UTC().Format(time.RFC3339), toT.UTC().Format(time.RFC3339), projectID(ctx),
@@ -3754,31 +3692,49 @@ func (a *App) toolReportsCashflow(ctx *sdk.AppCtx, args map[string]any) (any, er
 	}
 	type cfRow struct {
 		kind, ccy, posted string
-		amount            int64
+		amount, fee       int64
 	}
 	bare := []cfRow{}
 	for rows.Next() {
 		var r cfRow
-		if err := rows.Scan(&r.kind, &r.amount, &r.ccy, &r.posted); err == nil {
-			bare = append(bare, r)
+		if err := rows.Scan(&r.kind, &r.amount, &r.ccy, &r.posted, &r.fee); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		bare = append(bare, r)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var totalIncome, totalExpense int64
 	for _, r := range bare {
 		t, err := time.Parse(time.RFC3339, r.posted)
 		if err != nil {
 			continue
 		}
-		inBase := convertCcy(ctx, r.amount, r.ccy, base)
+		inBase, err := book.convert(r.amount, r.ccy, base, t)
+		if err != nil {
+			return nil, err
+		}
 		idx := bucketIndex(t, buckets)
 		if idx < 0 {
 			continue
 		}
 		switch r.kind {
 		case "dividend", "interest", "income", "deposit":
-			cells[idx].Income += inBase
-			totalIncome += inBase
+			fee, err := book.convert(r.fee, r.ccy, base, t)
+			if err != nil {
+				return nil, err
+			}
+			cells[idx].Income += inBase + fee
+			totalIncome += inBase + fee
+			cells[idx].Expense -= fee
+			totalExpense -= fee
 		case "expense", "fee", "tax", "withdraw":
 			cells[idx].Expense += inBase
 			totalExpense += inBase
@@ -4072,84 +4028,35 @@ func csvRowExternalID(accountID int64, header, row []string, rowIdx, externalCol
 // parseMoneyToMinor accepts "12.34", "12,34", "1,234.56", "-5.00",
 // "(5.00)" — common bank-export shapes — and returns 1234 / 123456 /
 // −500 etc.
+var moneyFormat = regexp.MustCompile(`^([0-9]+([.,][0-9]{1,2})?|[0-9]{1,3}(,[0-9]{3})+[.][0-9]{1,2}|[0-9]{1,3}([.][0-9]{3})+,[0-9]{1,2})$`)
+
 func parseMoneyToMinor(s string) (int64, error) {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, errors.New("empty")
-	}
-	neg := false
-	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-		neg = true
-		s = strings.TrimSuffix(strings.TrimPrefix(s, "("), ")")
-	}
-	if strings.HasPrefix(s, "-") {
-		neg = true
-		s = strings.TrimPrefix(s, "-")
-	}
-	if strings.Contains(s, "-") {
-		neg = true
-	}
-	if strings.HasPrefix(s, "+") {
-		s = strings.TrimPrefix(s, "+")
-	}
-	// Normalise thousands separators + decimal mark.
-	s = strings.Map(func(r rune) rune {
-		if (r >= '0' && r <= '9') || r == '.' || r == ',' || r == '\'' {
-			return r
-		}
-		return -1
-	}, s)
-	s = strings.ReplaceAll(s, "'", "")
-	// If both '.' and ',' present, the later one is the decimal mark.
-	lastDot := strings.LastIndex(s, ".")
-	lastComma := strings.LastIndex(s, ",")
-	var integer, fraction string
-	switch {
-	case lastDot >= 0 && lastComma >= 0:
-		if lastDot > lastComma {
-			integer = strings.ReplaceAll(s[:lastDot], ",", "")
-			fraction = s[lastDot+1:]
-		} else {
-			integer = strings.ReplaceAll(s[:lastComma], ".", "")
-			fraction = s[lastComma+1:]
-		}
-	case lastDot >= 0:
-		integer = s[:lastDot]
-		fraction = s[lastDot+1:]
-	case lastComma >= 0:
-		integer = s[:lastComma]
-		fraction = s[lastComma+1:]
-	default:
-		integer = s
-		fraction = ""
-	}
-	if fraction != "" && len(fraction) > 2 {
-		// Treat as thousands separator (e.g. "1.234" → 1234), not decimals.
-		integer = integer + fraction
-		fraction = ""
-	}
-	if fraction == "" {
-		fraction = "00"
-	}
-	if len(fraction) == 1 {
-		fraction = fraction + "0"
-	}
-	if len(fraction) > 2 {
-		fraction = fraction[:2]
-	}
-	ip, err := strconv.ParseInt(integer, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse %q: %w", s, err)
-	}
-	fp, err := strconv.ParseInt(fraction, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse fraction %q: %w", fraction, err)
-	}
-	v := ip*100 + fp
+	neg := strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")
 	if neg {
-		v = -v
+		s = s[1 : len(s)-1]
 	}
-	return v, nil
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(s, "€"), "$"), "£"))
+	if !neg {
+		neg = strings.HasPrefix(s, "-")
+		if neg || strings.HasPrefix(s, "+") {
+			s = s[1:]
+		}
+	}
+	if !moneyFormat.MatchString(s) {
+		return 0, errors.New("invalid or ambiguous amount; use at most two decimal places")
+	}
+	if strings.Contains(s, ",") && strings.Contains(s, ".") {
+		sep := ","
+		if strings.LastIndex(s, ",") > strings.LastIndex(s, ".") {
+			sep = "."
+		}
+		s = strings.ReplaceAll(s, sep, "")
+	}
+	if neg {
+		s = "-" + s
+	}
+	return enableMinor(strings.ReplaceAll(s, ",", "."), "")
 }
 
 // ─── Budgets ─────────────────────────────────────────────────────
@@ -4254,6 +4161,11 @@ func (a *App) toolBudgetsDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 }
 
 func (a *App) toolBudgetsStatus(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	period := strArg(args, "period", "monthly")
 	if !contains([]string{"weekly", "monthly", "quarterly", "yearly"}, period) {
 		return nil, fmt.Errorf("period must be one of: weekly, monthly, quarterly, yearly")
@@ -4268,9 +4180,6 @@ func (a *App) toolBudgetsStatus(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	pid := projectID(ctx)
 	settings, _ := loadSettings(ctx)
 	base := settings.BaseCurrency
-	if err := validateValuationRates(ctx, base, 0); err != nil {
-		return nil, err
-	}
 
 	// Pull budgets for this period kind.
 	rows, err := ctx.AppDB().Query(
@@ -4309,7 +4218,10 @@ func (a *App) toolBudgetsStatus(ctx *sdk.AppCtx, args map[string]any) (any, erro
 
 	out := make([]BudgetStatus, 0, len(buds))
 	for _, b := range buds {
-		spent := computeSpent(ctx, b.catID, periodStart, periodEnd, base)
+		spent, err := computeSpent(ctx, b.catID, periodStart, periodEnd, base, book)
+		if err != nil {
+			return nil, err
+		}
 		remaining := b.amount - spent
 		pct := 0.0
 		if b.amount > 0 {
@@ -4399,18 +4311,18 @@ func periodBounds(at time.Time, period string) (time.Time, time.Time) {
 // "Spent" kinds are expense, fee, tax. Uncategorised expenses count
 // against a total budget but NOT against a category budget — if you
 // want them counted, categorise them.
-func computeSpent(ctx *sdk.AppCtx, categoryID int64, from, to time.Time, base string) int64 {
+func computeSpent(ctx *sdk.AppCtx, categoryID int64, from, to time.Time, base string, book rateBook) (int64, error) {
 	var rows *sql.Rows
 	var err error
 	fromS := from.UTC().Format(time.RFC3339)
 	toS := to.UTC().Format(time.RFC3339)
 	if categoryID == 0 {
 		rows, err = ctx.AppDB().Query(
-			`SELECT t.amount, a.currency
+			`SELECT CASE WHEN t.processor_fee>0 THEN -t.processor_fee ELSE t.amount END,a.currency,t.posted_at
 			 FROM transactions t JOIN accounts a ON a.id = t.account_id
-			 WHERE t.posted_at >= ? AND t.posted_at < ?
-			   AND t.kind IN ('expense','fee','tax')`,
-			fromS, toS,
+			 WHERE t.pending=0 AND t.posted_at >= ? AND t.posted_at < ?
+			   AND a.project_id=? AND (COALESCE(NULLIF(t.settlement_kind,''),t.kind) IN ('expense','fee','tax') OR t.processor_fee>0)`,
+			fromS, toS, projectID(ctx),
 		)
 	} else {
 		// Recursive descendant set via CTE.
@@ -4420,44 +4332,55 @@ func computeSpent(ctx *sdk.AppCtx, categoryID int64, from, to time.Time, base st
 			   UNION ALL
 			   SELECT c.id FROM categories c JOIN descendants d ON c.parent_id = d.id
 			 )
-			 SELECT t.amount, a.currency
+			 SELECT CASE WHEN t.processor_fee>0 THEN -t.processor_fee ELSE t.amount END,a.currency,t.posted_at
 			 FROM transactions t JOIN accounts a ON a.id = t.account_id
-			 WHERE t.posted_at >= ? AND t.posted_at < ?
-			   AND t.kind IN ('expense','fee','tax')
+			 WHERE t.pending=0 AND t.posted_at >= ? AND t.posted_at < ?
+			   AND a.project_id=? AND (COALESCE(NULLIF(t.settlement_kind,''),t.kind) IN ('expense','fee','tax') OR t.processor_fee>0)
 			   AND t.category_id IN (SELECT id FROM descendants)`,
-			categoryID, fromS, toS,
+			categoryID, fromS, toS, projectID(ctx),
 		)
 	}
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	type bare struct {
-		amt int64
-		ccy string
+		amt         int64
+		ccy, posted string
 	}
 	drained := []bare{}
 	for rows.Next() {
 		var b bare
-		if err := rows.Scan(&b.amt, &b.ccy); err == nil {
-			drained = append(drained, b)
+		if err := rows.Scan(&b.amt, &b.ccy, &b.posted); err != nil {
+			rows.Close()
+			return 0, err
 		}
+		drained = append(drained, b)
 	}
 	rows.Close()
 	// transactions.amount is negative for expense/fee/tax; flip the
 	// sign so "spent" is a positive number a budget can compare to.
 	var spent int64
 	for _, d := range drained {
-		spent += -convertCcy(ctx, d.amt, d.ccy, base)
+		at, err := parseFlexibleTime(d.posted)
+		if err != nil {
+			return 0, err
+		}
+		amount, err := book.convert(d.amt, d.ccy, base, at)
+		if err != nil {
+			return 0, err
+		}
+		spent -= amount
 	}
 	if spent < 0 {
 		spent = 0
 	}
-	return spent
+	return spent, rows.Err()
 }
 
 // ─── txn write helpers ──────────────────────────────────────────
 
 type txnIn struct {
+	FeeForTrade    int64
 	AccountID      int64
 	HoldingID      int64
 	PostedAt       string
@@ -4539,11 +4462,11 @@ func insertTxnTx(tx *sql.Tx, in txnIn) (int64, error) {
 	res, err := tx.Exec(
 		`INSERT INTO transactions
 		   (account_id, holding_id, posted_at, kind, amount, currency, quantity,
-		    price, cost_basis_delta, payee, memo, category_id, transfer_id, external_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    price, cost_basis_delta, payee, memo, category_id, transfer_id, external_id,fee_for_trade)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,NULLIF(?,0))`,
 		in.AccountID, holdingID, in.PostedAt, in.Kind, in.Amount, in.Currency,
 		in.Quantity, price, in.CostBasisDelta, in.Payee, in.Memo,
-		categoryID, transferID, externalID,
+		categoryID, transferID, externalID, in.FeeForTrade,
 	)
 	if err != nil {
 		return 0, err
@@ -4556,7 +4479,7 @@ func readTxn(ctx *sdk.AppCtx, id int64) (Transaction, error) {
 		`SELECT id, account_id, COALESCE(holding_id,0), posted_at, kind, amount, currency,
 		        quantity, price, cost_basis_delta, payee, memo, COALESCE(category_id,0),
 		        COALESCE(transfer_id,''), COALESCE(external_id,''), pending,
-		        created_at, updated_at
+		        created_at, updated_at,settlement_kind,processor_fee
 		 FROM transactions WHERE id=? AND account_id IN (SELECT id FROM accounts WHERE project_id=?)`, id, projectID(ctx),
 	)
 	return scanTxn(row)
@@ -4569,7 +4492,7 @@ func scanTxn(r rowScanner) (Transaction, error) {
 	if err := r.Scan(&t.ID, &t.AccountID, &t.HoldingID, &t.PostedAt, &t.Kind,
 		&t.Amount, &t.Currency, &t.Quantity, &price, &t.CostBasisDelta,
 		&t.Payee, &t.Memo, &t.CategoryID, &t.TransferID, &t.ExternalID,
-		&pending, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		&pending, &t.CreatedAt, &t.UpdatedAt, &t.SettlementKind, &t.ProcessorFee); err != nil {
 		return t, err
 	}
 	if price.Valid {
@@ -4600,7 +4523,7 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		out, err := a.toolAccountsList(globalCtx, nil)
+		out, err := a.toolAccountsList(globalCtx, map[string]any{"overview": r.URL.Query().Get("overview") == "1"})
 		writeOrErr(w, out, err)
 	case http.MethodPost:
 		body := map[string]any{}
@@ -4723,12 +4646,12 @@ func (a *App) handleTxns(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		args := map[string]any{}
-		for _, k := range []string{"kind", "from", "to", "payee"} {
+		for _, k := range []string{"kind", "from", "to", "payee", "before"} {
 			if v := r.URL.Query().Get(k); v != "" {
 				args[k] = v
 			}
 		}
-		for _, k := range []string{"account_id", "holding_id", "category_id", "limit"} {
+		for _, k := range []string{"account_id", "holding_id", "category_id", "limit", "before_id"} {
 			if v := r.URL.Query().Get(k); v != "" {
 				if n, _ := strconv.ParseInt(v, 10, 64); n > 0 {
 					args[k] = float64(n)

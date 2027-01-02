@@ -2,9 +2,11 @@ schema: apteva-app/v1
 
 name: finance
 display_name: Finance
-version: 0.2.9
+version: 0.3.0
 description: |
-  Unified personal-wealth tracker. Cash, stocks, ETFs, crypto, P2P,
+  Personal ledger, cash forecasts, reviewed transfers and settlements.
+  Optional read-only project views for Bills, Billing, Taxes, Subscriptions
+  and Crypto Wallet. Cash, stocks, ETFs, crypto, P2P,
   real estate, vehicles, pensions, loans — all in one ledger. Manual
   entry, CSV import, brokerage sync, and open-banking sync use the
   platform integrations engine. Net worth, allocation, performance,
@@ -73,7 +75,7 @@ provides:
     - { name: holdings_get,        description: "Read one holding with computed current value + P&L." }
     - { name: holdings_set,        description: "Manual upsert of a holding's quantity / cost_basis (no ledger entry). Args: account_id, instrument_id, quantity, cost_basis?." }
 
-    - { name: txns_list,           description: "List transactions. Args: account_id?, holding_id?, kind?, category_id?, from?, to?, payee?, limit?." }
+    - { name: txns_list,           description: "List transactions. Args: account_id?, holding_id?, kind?, category_id?, from?, to?, payee?, limit?, before?, before_id?." }
     - { name: txns_get,            description: "Read one transaction." }
     - { name: txns_create,         description: "Create a generic transaction (deposit/withdraw/income/expense/fee/tax). For buy/sell/dividend/interest/transfer/valuation use the convenience tools." }
     - { name: txns_update,         description: "Update a transaction's metadata (payee, memo, category). Amount/quantity edits require delete + recreate to keep holdings consistent." }
@@ -118,7 +120,7 @@ provides:
 
     - { name: fx_set,              description: "Manually set an FX rate. Args: base, quote, rate, as_of?." }
 
-    - { name: reports_net_worth,   description: "Net worth at a point or as a series. Args: at? (RFC3339; default now), series? ('monthly'|'weekly'|null), from?, to?. Returns total in base_currency + per-account / per-kind / per-currency breakdowns." }
+    - { name: reports_net_worth,   description: "Net worth at a point or as a series. Args: at? (RFC3339; default now), series? ('daily'|'monthly'|'weekly'|null), from?, to?. Returns total in base_currency + per-account / per-kind / per-currency breakdowns." }
     - { name: reports_allocation,  description: "Current asset allocation. Returns groups by account.kind, instrument.kind, currency, and top instruments." }
     - { name: reports_performance, description: "Per-holding & portfolio cost basis vs current value, unrealised P&L, realised P&L from sells. Args: from?, to?." }
     - { name: reports_cashflow,    description: "Income vs expense per period bucket. Args: from, to, bucket? ('weekly'|'monthly'; default monthly)." }
@@ -139,7 +141,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: finance/v0.2.9
+    ref: finance/v0.3.0
     entry: mcp/finance
   port: 8080
   health_check: /health

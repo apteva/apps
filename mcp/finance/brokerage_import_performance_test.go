@@ -44,8 +44,13 @@ func TestTrading212PositionUsesWalletCurrency(t *testing.T) {
 	if err := ctx.AppDB().QueryRow(`SELECT h.instrument_id, i.quote_currency, p.price FROM holdings h JOIN instruments i ON i.id=h.instrument_id JOIN prices p ON p.instrument_id=h.instrument_id WHERE h.account_id=?`, account.ID).Scan(&instrumentID, &quoteCurrency, &priceMinor); err != nil {
 		t.Fatal(err)
 	}
-	if instrumentID == usd.ID || quoteCurrency != "EUR" || priceMinor != 5000 || mustHoldingsValue(ctx, account.ID, "EUR") != 10000 {
-		t.Fatalf("instrument=%d currency=%s price=%d value=%d", instrumentID, quoteCurrency, priceMinor, mustHoldingsValue(ctx, account.ID, "EUR"))
+	balances, err := app.toolAccountsList(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := balances.(map[string]any)["accounts"].([]Account)[0].HoldingsValue
+	if instrumentID == usd.ID || quoteCurrency != "EUR" || priceMinor != 5000 || value != 10000 {
+		t.Fatalf("instrument=%d currency=%s price=%d value=%d", instrumentID, quoteCurrency, priceMinor, value)
 	}
 }
 

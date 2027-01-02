@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
+
 	"sort"
 	"time"
 
@@ -25,12 +25,13 @@ type historyPrice struct {
 }
 
 type historyAccount struct {
-	id       int64
-	currency string
-	opening  int64
-	started  time.Time
-	cash     []historyAmount
-	holdings []*historyHolding
+	name, kind string
+	id         int64
+	currency   string
+	opening    int64
+	started    time.Time
+	cash       []historyAmount
+	holdings   []*historyHolding
 }
 
 type historyHolding struct {
@@ -77,31 +78,27 @@ func reportNetWorthSeries(ctx *sdk.AppCtx, args map[string]any, series, base str
 	if err != nil {
 		return nil, err
 	}
+	book, err := loadRates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	points := make([]map[string]any, 0, len(samples))
 	for _, at := range samples {
 		var total int64
+		var missing []int64
 		for _, account := range accounts {
-			if at.Before(account.started) {
-				continue
+			v, err := account.valueAt(book, at, base)
+			if err != nil {
+				return nil, err
 			}
-			value := account.opening + int64(historySum(account.cash, at))
-			for _, holding := range account.holdings {
-				quantity := holding.baseline + historySum(holding.quantityChanges, at)
-				if quantity <= 1e-9 {
-					continue
-				}
-				price := lastHistoryPrice(holding.storedPrices, at)
-				tradePrice := lastHistoryPrice(holding.tradePrices, at)
-				if tradePrice.at.After(price.at) {
-					price = tradePrice
-				}
-				if price.value > 0 {
-					value += convertCcy(ctx, int64(math.Round(quantity*float64(price.value))), holding.quoteCurrency, account.currency)
-				}
-			}
-			total += convertCcy(ctx, value, account.currency, base)
+			total += v.total
+			missing = append(missing, v.missing...)
 		}
-		points = append(points, map[string]any{"as_of": at.Format(time.RFC3339), "total": total})
+		point := map[string]any{"as_of": at.Format(time.RFC3339), "total": total}
+		if len(missing) > 0 {
+			point["missing_prices"] = missing
+		}
+		points = append(points, point)
 	}
 	return map[string]any{
 		"series": series, "base_currency": base,
@@ -161,7 +158,7 @@ func netWorthSampleTimes(from, to time.Time, series string) ([]time.Time, error)
 }
 
 func loadNetWorthHistory(ctx *sdk.AppCtx) ([]*historyAccount, error) {
-	rows, err := ctx.AppDB().Query(`SELECT id, currency, opening_balance, opening_at FROM accounts WHERE project_id=? AND archived=0 ORDER BY id`, projectID(ctx))
+	rows, err := ctx.AppDB().Query(`SELECT id, currency, opening_balance, opening_at,name,kind FROM accounts WHERE project_id=? AND archived=0 ORDER BY id`, projectID(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +167,7 @@ func loadNetWorthHistory(ctx *sdk.AppCtx) ([]*historyAccount, error) {
 	for rows.Next() {
 		a := &historyAccount{}
 		var started string
-		if err := rows.Scan(&a.id, &a.currency, &a.opening, &started); err != nil {
+		if err := rows.Scan(&a.id, &a.currency, &a.opening, &started, &a.name, &a.kind); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -212,7 +209,7 @@ func loadNetWorthHistory(ctx *sdk.AppCtx) ([]*historyAccount, error) {
 
 	rows, err = ctx.AppDB().Query(`SELECT t.account_id, t.holding_id, t.posted_at, t.kind, t.amount, t.quantity, t.price
 		FROM transactions t JOIN accounts a ON a.id=t.account_id
-		WHERE a.project_id=? AND a.archived=0 ORDER BY t.posted_at, t.id`, projectID(ctx))
+		WHERE a.project_id=? AND a.archived=0 AND t.pending=0 ORDER BY t.posted_at, t.id`, projectID(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -282,10 +279,7 @@ func loadNetWorthHistory(ctx *sdk.AppCtx) ([]*historyAccount, error) {
 			if len(h.quantityChanges) > 0 {
 				h.baseline -= h.quantityChanges[len(h.quantityChanges)-1].sum
 			}
-			for i := range h.tradePrices {
-				h.tradePrices[i].value = convertCcy(ctx, h.tradePrices[i].value, a.currency, h.quoteCurrency)
-			}
-			sort.Slice(h.tradePrices, func(i, j int) bool { return h.tradePrices[i].at.Before(h.tradePrices[j].at) })
+			sort.SliceStable(h.tradePrices, func(i, j int) bool { return h.tradePrices[i].at.Before(h.tradePrices[j].at) })
 			sort.Slice(h.storedPrices, func(i, j int) bool { return h.storedPrices[i].at.Before(h.storedPrices[j].at) })
 		}
 	}

@@ -47,8 +47,11 @@ beforeEach(() => {
         { as_of: "2026-01-01", total: 10000 }, { as_of: "2026-01-08", total: 11000 },
       ] });
     }
+    if (path.endsWith("/auth/me")) return json({id:1});
+    if (path.endsWith("/projects")) return json([]);
+    if (path.endsWith("/reports/cashflow")) return json({net:0,total_income:0,total_expense:0});
     if (path.endsWith("/settings")) return json({ base_currency: "EUR" });
-    if (path.endsWith("/accounts")) return json({ accounts: [] });
+    if (path.endsWith("/accounts")) return json({ accounts: [], holdings: [], allocation: {total:11000,by_account_kind:[],top_instruments:[]} });
     if (path.endsWith("/holdings")) return json({ holdings: [] });
     if (path.endsWith("/txns")) return json({ transactions: [] });
     if (path.endsWith("/reports/allocation")) return json({ total: 11000, by_account_kind: [], top_instruments: [] });
@@ -79,7 +82,7 @@ test("broker import keeps the current snapshot and refreshes once when it finish
   expect(container.textContent).toContain("€110.00");
 
   await act(async () => resolveSync(json({ orders: 20 })));
-  expect(calls.length).toBe(initialCalls + 9); // Seven summary reads and one history read.
+  expect(calls.length).toBe(initialCalls + 8); // Six summary reads and one history read.
   expect(historyRequests).toBe(2);
   expect(container.textContent).not.toContain("Loading history");
   expect(container.textContent).toContain("Updating history");
@@ -88,3 +91,44 @@ test("broker import keeps the current snapshot and refreshes once when it finish
     { as_of: "2026-01-01", total: 10000 }, { as_of: "2026-01-08", total: 11000 },
   ] })));
 });
+
+test("linked data follows viewer access, project and ownership without mutating cash",async()=>{
+ const api=globalThis.fetch;
+ let user=5;
+ let allowed=true;
+ const reads:string[]=[]
+ const scope=JSON.stringify(["p",17])
+ const storageKey="finance:sources:"+JSON.stringify([scope,String(user)])
+ browser.localStorage.setItem(storageKey,JSON.stringify([{project:"a",app:"bills",owner:"personal"},{project:"b",app:"bills",owner:"business"}]))
+ globalThis.fetch=(async(input:string|URL|Request,init?:RequestInit)=>{
+ const url=new URL(String(input),"http://local.test")
+ if(url.pathname==="/api/auth/me")return json({user_id:user})
+ if(url.pathname==="/api/projects")return json(allowed?[{id:"a",name:"One"},{id:"b",name:"Two"}]:[{id:"b",name:"Two"}])
+ if(url.pathname.startsWith("/api/apps/bills/")){
+ expect(init?.method??"GET").toBe("GET")
+ const project=url.searchParams.get("project_id")!
+ reads.push(project)
+ if(url.pathname.endsWith("/payments"))return json({payments:[]})
+ return json({bills:[{id:1,project_id:project,status:"approved",currency:"EUR",vendor_name:"Vendor "+project,due_date:"2025-01-01",outstanding_minor:1000}]})
+ }
+ return api(input,init)
+ }) as typeof fetch
+ await act(async()=>root.render(<FinancePanel appName="finance" projectId="p" installId={17}/>))
+ expect(container.textContent).toContain("€110.00")
+ expect(container.textContent).toContain("€10.00")
+ const click=async(label:string)=>act(async()=>{[...container.querySelectorAll("button")].find(b=>b.textContent===label)!.click()})
+ await click("upcoming")
+ expect(container.textContent).toContain("Vendor a")
+ expect(container.textContent).not.toContain("Vendor b")
+ const owner=container.querySelector('[aria-label="Source ownership"]') as HTMLSelectElement
+ await act(async()=>{owner.value="business";owner.dispatchEvent(new Event("change",{bubbles:true}))})
+ expect(container.textContent).toContain("Vendor b")
+ expect(container.textContent).not.toContain("Vendor a")
+ reads.length=0;allowed=false
+ await click("Refresh sources")
+ expect(reads).toEqual(["b","b"])
+ user=6
+ await click("Refresh sources")
+ expect(container.textContent).not.toContain("Vendor b")
+ expect(reads.length).toBe(2)
+})

@@ -420,28 +420,28 @@ func (a genericBankingAdapter) FetchTransactions(ctx *sdk.AppCtx, conn sdk.Platf
 		if err := executeIntegrationJSON(ctx, conn.ID, "get_transactions", input, &raw); err != nil {
 			return nil, err
 		}
-		return normalizeBankingTxns(a.provider, link.ExternalID, raw), nil
+		return checkedBankPage(a.provider, link.ExternalID, raw)
 	case "teller":
 		input = map[string]any{"account_id": link.ExternalID, "start_date": from, "end_date": to}
 		var raw any
 		if err := executeIntegrationJSON(ctx, conn.ID, "list_transactions", input, &raw); err != nil {
 			return nil, err
 		}
-		return normalizeBankingTxns(a.provider, link.ExternalID, raw), nil
+		return checkedBankPage(a.provider, link.ExternalID, raw)
 	case "nordigen":
 		input = map[string]any{"account_id": link.ExternalID, "date_from": from, "date_to": to}
 		var raw any
 		if err := executeIntegrationJSON(ctx, conn.ID, "get_account_transactions", input, &raw); err != nil {
 			return nil, err
 		}
-		return normalizeBankingTxns(a.provider, link.ExternalID, raw), nil
+		return checkedBankPage(a.provider, link.ExternalID, raw)
 	case "truelayer":
 		input = map[string]any{"account_id": link.ExternalID, "from": from, "to": to}
 		var raw any
 		if err := executeIntegrationJSON(ctx, conn.ID, "get_account_transactions", input, &raw); err != nil {
 			return nil, err
 		}
-		return normalizeBankingTxns(a.provider, link.ExternalID, raw), nil
+		return checkedBankPage(a.provider, link.ExternalID, raw)
 	case "saltedge":
 		input = map[string]any{"connection_id": link.Metadata["provider_connection_id"], "account_id": link.ExternalID, "made_on_from": from, "made_on_to": to}
 		if input["connection_id"] == nil || input["connection_id"] == "" {
@@ -451,7 +451,7 @@ func (a genericBankingAdapter) FetchTransactions(ctx *sdk.AppCtx, conn sdk.Platf
 		if err := executeIntegrationJSON(ctx, conn.ID, "list_transactions", input, &raw); err != nil {
 			return nil, err
 		}
-		return normalizeBankingTxns(a.provider, link.ExternalID, raw), nil
+		return checkedBankPage(a.provider, link.ExternalID, raw)
 	default:
 		return nil, fmt.Errorf("unsupported banking provider %q", a.provider)
 	}
@@ -928,32 +928,40 @@ func importBankingTxn(ctx *sdk.AppCtx, provider string, connID int64, link banki
 	if bt.Currency != "" && bt.Currency != link.Account.Currency {
 		return 0, 0, errors.New("transaction currency differs from linked account currency")
 	}
-	if _, err := parseFlexibleTime(bt.PostedAt); err != nil {
+	posted, err := parseFlexibleTime(bt.PostedAt)
+	if err != nil {
 		return 0, 0, fmt.Errorf("bank transaction date: %w", err)
 	}
 	externalID := provider + ":bank:" + bt.ExternalID
-	if txnExternalIDExists(ctx, link.Account.ID, externalID) {
-		return 0, 1, nil
-	}
-	if dry {
-		return 1, 0, nil
-	}
 	tx, err := ctx.AppDB().Begin()
 	if err != nil {
 		return 0, 0, err
 	}
 	defer tx.Rollback()
-	var existing int64
-	err = tx.QueryRow(`SELECT id FROM transactions WHERE account_id=? AND external_id=?`, link.Account.ID, externalID).Scan(&existing)
+	var priorAmount int64
+	var priorDate string
+	err = tx.QueryRow("SELECT amount,posted_at FROM transactions WHERE account_id=? AND external_id=?", link.Account.ID, externalID).Scan(&priorAmount, &priorDate)
 	if err == nil {
+		if priorAmount != bt.AmountMinor || priorDate != posted.Format(time.RFC3339) {
+			return 0, 0, errors.New("bank revised a booked transaction; review the amount and posting date before reconciliation")
+		}
 		return 0, 1, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, err
 	}
+	if dry {
+		return 1, 0, nil
+	}
 	id, err := insertTxnTx(tx, txnIn{AccountID: link.Account.ID, PostedAt: bt.PostedAt, Kind: bankingTxnKind(bt), Amount: bt.AmountMinor, Currency: link.Account.Currency, Payee: bt.Payee, Memo: bt.Memo, ExternalID: externalID})
 	if err != nil {
 		return 0, 0, err
+	}
+	switch strings.ToLower(strings.TrimSpace(bt.Payee)) {
+	case "transfer between my accounts", "own account transfer", "transfer between own accounts":
+		if err := matchExplicitTransfer(tx, projectID(ctx), id); err != nil {
+			return 0, 0, err
+		}
 	}
 	meta, _ := json.Marshal(map[string]any{"pending": false, "provider_account_id": bt.AccountExternalID})
 	// Provider transaction IDs can be account-local. Keep the account in the map key.
@@ -1080,4 +1088,14 @@ func (a *App) handleBankingUnlink(w http.ResponseWriter, r *http.Request) {
 // Provider onboarding guidance is shared by the HTTP panel and MCP consumers.
 func bankingProviderGuidance() map[string]any {
 	return map[string]any{"open-banking-io": map[string]string{"url": "https://open-banking.io", "label": "Connect or renew bank access", "description": "Link your banks in Open Banking Access, then return and click Discover. Sync linked refreshes bank data before importing. This provider supports account data only."}}
+}
+
+// An incomplete page must never trigger a balancing entry.
+func checkedBankPage(provider, account string, raw any) ([]bankingTxn, error) {
+	if obj, ok := raw.(map[string]any); ok {
+		if boolFromAny(obj["has_more"]) || firstString(obj, "next_cursor", "next_page", "next_page_url", "links.next", "meta.next_id") != "" || intArg(obj, "total_transactions", 0) > len(flattenTransactionItems(raw)) {
+			return nil, errors.New("incomplete transaction page; sync a smaller date range")
+		}
+	}
+	return normalizeBankingTxns(provider, account, raw), nil
 }
