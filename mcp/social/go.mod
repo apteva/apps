@@ -3,7 +3,7 @@ module github.com/apteva/apps/mcp/social
 go 1.26.11
 
 require (
-	github.com/apteva/app-sdk v0.115.2
+	github.com/apteva/app-sdk v0.135.1-0.20270102100918-2425bde44d29
 	golang.org/x/image v0.47.0
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.50.0

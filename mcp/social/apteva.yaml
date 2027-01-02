@@ -118,8 +118,8 @@ provides:
     - { name: post_draft_create,           description: "Create a local, media-capable draft without publishing; optional approval/provider mirroring can be enabled per draft." }
     - { name: post_draft_update,           description: "Update a draft's body, targets, and media with expected_revision locking; edits invalidate prior approval." }
     - { name: post_draft_submit,           description: "Submit an exact draft revision for review. Approval is opt-in, not required for ordinary direct scheduling." }
-    - { name: post_draft_approve,          description: "Approve the exact revision currently in review." }
-    - { name: post_draft_reject,           description: "Reject the exact revision currently in review with a reason." }
+    - { name: post_draft_approve, human_approval: true,          description: "Approve the exact revision currently in review." }
+    - { name: post_draft_reject, human_approval: true,           description: "Reject the exact revision currently in review with a reason." }
     - { name: post_draft_publish,          description: "Publish now or schedule a stored draft using explicit mode=publish|schedule and expected_revision." }
     - { name: post_list,                   description: "List stored posts with profile filters, pagination, and separate post/target totals." }
     - { name: post_publication_reconcile, description: "Preview or apply account-scoped publication link/time corrections; repair existing linked records without publishing." }

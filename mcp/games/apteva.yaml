@@ -113,6 +113,7 @@ provides:
     - name: games_content_list
       description: "List recent manifests and environment heads."
     - name: games_content_approve
+      human_approval: true
       description: "Approve the exact manifest digest with a review note before production promotion."
     - name: games_content_promote
       description: "Atomically move dev/staging/prod to a digest with expected_head; production requires a review."

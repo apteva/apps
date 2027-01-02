@@ -170,6 +170,7 @@ provides:
     - prefix: /
   mcp_tools:
     - name: deploy_release_approve
+      human_approval: true
       description: Approve an exact artifact and destination using an authorized policy approver.
     - name: deploy_init
       description: Bind a source to a service, Android, iOS, or macOS deployment.
@@ -226,6 +227,7 @@ provides:
     - name: deploy_store_sync
       description: Read and persist provider listing state and refresh the latest production release outcome.
     - name: deploy_store_release_approved
+      human_approval: true
       description: Release an Apple-approved version waiting for manual developer release.
     - name: deploy_distribution_status
       description: Read the provider-backed TestFlight or Google Play test audience for a mobile channel.
