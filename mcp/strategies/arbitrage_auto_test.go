@@ -246,7 +246,7 @@ func newGapWorld(t *testing.T, db *sql.DB) (*autoWorld, func(float64)) {
 		a, b := leg("gate", "spot", "USDC", "ABC_USDC", 1, size), leg("dex-base", "swap", "USDC", gapTestToken, 1.03, size)
 		p := arb.WidePair{Type: "gap", Coin: "ABC", A: a.Market.Key(), B: b.Market.Key()}
 		blob, err := rules.SealPacket(wideState{Sweep: w.now, Entries: map[string]wideEntry{p.Key(): {Pair: p, At: w.now, Since: w.now.Add(-time.Hour), Read: w.now, Good: true}},
-			Checks: map[string]arb.WideCheck{p.A: a, p.B: b}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}})
+			Checks: map[string]arb.WideCheck{p.A: a, p.B: b}, Rates: map[string]arb.VenueRate{"EUR": {USD: 1.155, At: w.now}, "USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,21 +337,21 @@ func TestIndependentGapAccount(t *testing.T) {
 	if err := runAuto(db, "p", w.rpc, w.now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := switchAutoAccount(db, "p", true, map[string]any{"max_open": 1}, w.now, true); err == nil {
+	if _, err := switchAutoAccount(db, "p", true, map[string]any{"max_open": 1}, w.now, usdGap); err == nil {
 		t.Fatal("gap account accepted funding")
 	}
-	if _, err := switchAutoAccount(db, "p", true, nil, w.now, true); err != nil {
+	if _, err := switchAutoAccount(db, "p", true, nil, w.now, usdGap); err != nil {
 		t.Fatal(err)
 	}
-	s, on, err := readAutoAccount(db, "p", true)
+	s, on, err := readAutoAccount(db, "p", usdGap)
 	if err != nil || !on || s.Config.capital() != 3300 || s.profit() != 0 || len(s.Trades) != 0 {
 		t.Fatal(err, s)
 	}
-	if err := runAutoAccount(db, "p", w.rpc, w.now, true); err != nil {
+	if err := runAutoAccount(db, "p", w.rpc, w.now, usdGap); err != nil {
 		t.Fatal(err)
 	}
 	x, _, _ := readAuto(db, "p")
-	y, _, _ := readAutoAccount(db, "p", true)
+	y, _, _ := readAutoAccount(db, "p", usdGap)
 	if len(w.books) != 2 || len(y.Trades) != 1 || len(x.Trades) != 1 || x.Trades[0].Book == y.Trades[0].Book || y.Trades[0].Reserved != 1100 || !y.Trades[0].VerifiedReturn {
 		t.Fatal(x, y)
 	}
@@ -370,10 +370,10 @@ func TestIndependentGapAccount(t *testing.T) {
 		if x.Closed == 1 && len(w.markets) != 3 {
 			t.Fatal("shared marks released early")
 		}
-		if err := runAutoAccount(db, "p", w.rpc, w.now, true); err != nil {
+		if err := runAutoAccount(db, "p", w.rpc, w.now, usdGap); err != nil {
 			t.Fatal(err)
 		}
-		y, _, _ = readAutoAccount(db, "p", true)
+		y, _, _ = readAutoAccount(db, "p", usdGap)
 		if y.Closed == 1 {
 			break
 		}
@@ -381,18 +381,18 @@ func TestIndependentGapAccount(t *testing.T) {
 	if x.Closed != 1 || y.Closed != 1 || y.Wins != 1 || y.Banked <= 0 || x.Banked != y.Banked || len(y.Done) != 1 {
 		t.Fatal(x, y)
 	}
-	if _, err := switchAutoAccount(db, "p", false, nil, w.now, true); err != nil {
+	if _, err := switchAutoAccount(db, "p", false, nil, w.now, usdGap); err != nil {
 		t.Fatal(err)
 	}
 	if err := runAuto(db, "p", w.rpc, w.now); err != nil {
 		t.Fatal(err)
 	}
 	_, on, _ = readAuto(db, "p")
-	y, gapOn, _ := readAutoAccount(db, "p", true)
+	y, gapOn, _ := readAutoAccount(db, "p", usdGap)
 	if gapOn || !on || len(w.markets) != 1 || y.Closed != 1 {
 		t.Fatal("bad stop or cleanup")
 	}
-	if other, _, _ := readAutoAccount(db, "other", true); other != nil {
+	if other, _, _ := readAutoAccount(db, "other", usdGap); other != nil {
 		t.Fatal("project leak")
 	}
 	y.Banked = -2300

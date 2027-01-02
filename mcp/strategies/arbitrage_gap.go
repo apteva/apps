@@ -50,7 +50,7 @@ func (s *autoState) measureGaps(st *wideState, ops []arb.WideOpportunity, now ti
 		}
 		d.Checked++
 		age := now.Sub(o.Since).Minutes()
-		meets := func(bp float64) bool { return o.Net >= bp && o.NetUSD >= bp/1e4*c.Notional }
+		meets := func(bp float64) bool { return o.Net >= bp && o.NetUSD >= s.gapFloor(bp) }
 		if age < c.Minutes {
 			if age >= c.Minutes/2 && meets(c.MinNet) {
 				d.Earlier++

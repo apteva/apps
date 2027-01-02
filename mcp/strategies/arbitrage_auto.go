@@ -91,7 +91,8 @@ type autoTally struct {
 }
 
 type autoState struct {
-	gapOnly     bool                 // Chosen by the account store, never decoded from request JSON.
+	account     autoAccount          // Chosen by the account store, never decoded from request JSON.
+	Euro        *euroLedger          `json:"euro,omitempty"`
 	Diagnostics *gapDiagnostics      `json:"diagnostics,omitempty"`
 	Excluded    []autoTrade          `json:"excluded,omitempty"`
 	Config      autoConfig           `json:"config"`
@@ -122,14 +123,16 @@ func (s *autoState) profit() float64 {
 var autoLock sync.Mutex
 
 func readAuto(db *sql.DB, pid string) (*autoState, bool, error) {
-	return readAutoAccount(db, pid, false)
+	return readAutoAccount(db, pid, mixedAuto)
 }
 
-func readAutoAccount(db *sql.DB, pid string, gapOnly bool) (*autoState, bool, error) {
+func readAutoAccount(db *sql.DB, pid string, account autoAccount) (*autoState, bool, error) {
 	var raw string
 	var on bool
 	query := "SELECT enabled,state FROM arbitrage_auto WHERE project=?"
-	if gapOnly {
+	if account == euroGap {
+		query = "SELECT enabled,state FROM arbitrage_eur_gap_auto WHERE project=?"
+	} else if account == usdGap {
 		query = "SELECT enabled,state FROM arbitrage_gap_auto WHERE project=?"
 	}
 	err := db.QueryRow(query, pid).Scan(&on, &raw)
@@ -139,16 +142,19 @@ func readAutoAccount(db *sql.DB, pid string, gapOnly bool) (*autoState, bool, er
 	if err != nil {
 		return nil, false, err
 	}
-	s := &autoState{gapOnly: gapOnly}
+	s := &autoState{account: account}
 	if err := json.Unmarshal([]byte(raw), s); err != nil {
 		return nil, false, err
 	}
-	if gapOnly {
+	if account == euroGap && (s.Euro == nil || s.Euro.Periods == nil || !validEuroRate(s.Euro.USD) || s.Config != euroConfig(s.Euro.USD)) {
+		return nil, false, errors.New("invalid euro paper ledger")
+	}
+	if account != mixedAuto {
 		if s.Config.MaxOpen != 0 || s.Config.MaxGaps < 1 {
 			return nil, false, errors.New("invalid gap account limits")
 		}
 		for _, t := range s.Trades {
-			if t.Type != "gap" || !strings.HasPrefix(t.Book, gapBookPrefix) {
+			if t.Type != "gap" || !strings.HasPrefix(t.Book, account.prefix()) {
 				return nil, false, errors.New("invalid gap account book")
 			}
 		}
@@ -205,7 +211,9 @@ func saveAuto(db *sql.DB, pid string, on bool, s *autoState) error {
 		return err
 	}
 	query := "INSERT INTO arbitrage_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
-	if s.gapOnly {
+	if s.account == euroGap {
+		query = "INSERT INTO arbitrage_eur_gap_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
+	} else if s.account == usdGap {
 		query = "INSERT INTO arbitrage_gap_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
 	}
 	_, err = db.Exec(query, pid, on, string(raw))
@@ -213,12 +221,12 @@ func saveAuto(db *sql.DB, pid string, on bool, s *autoState) error {
 }
 
 func autoSwitch(db *sql.DB, pid string, on bool, config any, now time.Time) (any, error) {
-	return switchAutoAccount(db, pid, on, config, now, false)
+	return switchAutoAccount(db, pid, on, config, now, mixedAuto)
 }
-func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Time, gapOnly bool) (any, error) {
+func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Time, account autoAccount) (any, error) {
 	autoLock.Lock()
 	defer autoLock.Unlock()
-	s, _, err := readAutoAccount(db, pid, gapOnly)
+	s, _, err := readAutoAccount(db, pid, account)
 	if err != nil {
 		return nil, err
 	}
@@ -226,10 +234,27 @@ func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Tim
 		if !on {
 			return nil, errors.New("the automatic trader is not running")
 		}
-		s = &autoState{gapOnly: gapOnly, Since: now, Trades: []autoTrade{}, Done: []autoTrade{}, Rest: map[string]time.Time{}, Added: []string{}, Days: []autoDay{}}
+		s = &autoState{account: account, Since: now, Trades: []autoTrade{}, Done: []autoTrade{}, Rest: map[string]time.Time{}, Added: []string{}, Days: []autoDay{}}
 	}
 	if on {
-		if gapOnly && config == nil {
+		if account == euroGap {
+			if config != nil {
+				return nil, errors.New("the EUR 1000 paper test uses fixed settings")
+			}
+			if s.Euro == nil {
+				st, err := readWideState(db, pid)
+				if err != nil {
+					return nil, err
+				}
+				ledger, err := newEuroLedger(st.Rates["EUR"], now)
+				if err != nil {
+					return nil, err
+				}
+				s.Euro = ledger
+			}
+			config = euroConfig(s.Euro.USD)
+		}
+		if account != mixedAuto && config == nil {
 			if s.Config.MaxGaps > 0 {
 				config = s.Config
 			} else {
@@ -240,7 +265,7 @@ func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Tim
 		if err != nil {
 			return nil, err
 		}
-		if gapOnly && (c.MaxOpen != 0 || c.MaxGaps < 1) {
+		if account != mixedAuto && (c.MaxOpen != 0 || c.MaxGaps < 1) {
 			return nil, errors.New("price-gap account accepts gap slots only")
 		}
 		if s.Closed+len(s.Trades) > 0 && (c.Notional != s.Config.Notional || c.MaxOpen != s.Config.MaxOpen || c.MaxGaps != s.Config.MaxGaps && s.Config.MaxGaps > 0) {
@@ -252,30 +277,37 @@ func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Tim
 	if err := saveAuto(db, pid, on, s); err != nil {
 		return nil, err
 	}
-	return reportAutoAccount(db, pid, now, gapOnly)
+	return reportAutoAccount(db, pid, now, account)
 }
 
 func autoReport(db *sql.DB, pid string, now time.Time) (any, error) {
-	return reportAutoAccount(db, pid, now, false)
+	return reportAutoAccount(db, pid, now, mixedAuto)
 }
-func reportAutoAccount(db *sql.DB, pid string, now time.Time, gapOnly bool) (any, error) {
-	s, on, err := readAutoAccount(db, pid, gapOnly)
+func reportAutoAccount(db *sql.DB, pid string, now time.Time, account autoAccount) (any, error) {
+	s, on, err := readAutoAccount(db, pid, account)
 	if err != nil {
 		return nil, err
 	}
 	if s == nil {
+		if account == euroGap {
+			return map[string]any{"enabled": false, "account": "price-gap-eur-1000", "capital_eur": 1000, "target_eur": 200, "config": autoConfig{MaxGaps: 3, Minutes: 10, MinNet: 20, Horizon: wideHours}}, nil
+		}
 		c, _ := readAutoConfig(nil)
-		if gapOnly {
+		if account != mixedAuto {
 			c.MaxOpen = 0
 		}
 		return map[string]any{"enabled": false, "config": c, "capital": c.capital()}, nil
 	}
 	out := map[string]any{"enabled": on, "config": s.Config, "capital": s.Config.capital(), "since": s.Since, "at": s.At, "profit": s.profit(), "open": s.Trades, "excluded": s.Excluded, "done": s.Done[:min(len(s.Done), 50)],
 		"closed": s.Closed, "wins": s.Wins, "gaps": s.Gaps, "days": s.Days, "problem": s.Problem}
-	if gapOnly {
+	if account != mixedAuto {
 		out["account"] = "price-gap-paper"
 		out["equity"] = s.Config.capital() + s.profit()
 		out["diagnostics"] = s.Diagnostics
+		if account == euroGap {
+			out["account"] = "price-gap-eur-1000"
+			out["euro"] = s.euroReport(now)
+		}
 	}
 	// Opening costs are paid at once and funding arrives slowly, so a rate for
 	// the first day would only mislead.
@@ -304,15 +336,16 @@ func arbitrageAutoTick(_ context.Context, app *sdk.AppCtx) error {
 	}
 	now := time.Now().UTC()
 	regular := runAuto(app.AppDB(), pid, rpc, now)
-	gap := runAutoAccount(app.AppDB(), pid, rpc, now, true)
-	return errors.Join(regular, gap)
+	gap := runAutoAccount(app.AppDB(), pid, rpc, now, usdGap)
+	euro := runAutoAccount(app.AppDB(), pid, rpc, now, euroGap)
+	return errors.Join(regular, gap, euro)
 }
 
 func runAuto(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
-	return runAutoAccount(db, pid, rpc, now, false)
+	return runAutoAccount(db, pid, rpc, now, mixedAuto)
 }
-func runAutoAccount(db *sql.DB, pid string, rpc paperRPC, now time.Time, gapOnly bool) error {
-	s, on, err := readAutoAccount(db, pid, gapOnly)
+func runAutoAccount(db *sql.DB, pid string, rpc paperRPC, now time.Time, account autoAccount) error {
+	s, on, err := readAutoAccount(db, pid, account)
 	if err != nil || s == nil || !on && len(s.Trades) == 0 && len(s.Added) == 0 {
 		return err
 	}
@@ -333,7 +366,7 @@ func runAutoAccount(db *sql.DB, pid string, rpc paperRPC, now time.Time, gapOnly
 		}
 		s.Rest[t.A+"|"+t.B] = now.Add(rest)
 		if t.Opened.IsZero() {
-			if s.gapOnly {
+			if s.account != mixedAuto {
 				s.gapStats().Unfilled++
 			}
 			continue // it never traded, so there is no result to count
@@ -341,6 +374,9 @@ func runAutoAccount(db *sql.DB, pid string, rpc paperRPC, now time.Time, gapOnly
 		if t.unverified() {
 			s.Excluded = append(s.Excluded, t)
 			continue
+		}
+		if account == euroGap {
+			s.Euro.post(s.Since, t)
 		}
 		s.Banked += t.Profit
 		s.Closed++
@@ -372,7 +408,7 @@ func runAutoAccount(db *sql.DB, pid string, rpc paperRPC, now time.Time, gapOnly
 	if err := s.trimRecorder(db, pid, rpc); err != nil {
 		problems = append(problems, err)
 	}
-	if on && (gapOnly || len(s.Trades) < s.Config.MaxOpen+s.Config.MaxGaps) {
+	if on && (account != mixedAuto || len(s.Trades) < s.Config.MaxOpen+s.Config.MaxGaps) {
 		if err := s.pick(db, pid, rpc, now); err != nil {
 			problems = append(problems, err)
 		}
@@ -453,16 +489,20 @@ func (s *autoState) trimRecorder(db *sql.DB, pid string, rpc paperRPC) error {
 	if len(s.Added) == 0 {
 		return nil
 	}
-	// The recorder is shared. Keep ownership until both accounts release a market.
-	other, _, err := readAutoAccount(db, pid, !s.gapOnly)
-	if err != nil {
-		return err
-	}
+	// A market stays on the shared recorder until every paper account releases it.
 	used := map[string]bool{}
-	for _, t := range s.Trades {
-		used[t.A], used[t.B] = true, true
-	}
-	if other != nil {
+	for _, id := range []autoAccount{mixedAuto, usdGap, euroGap} {
+		other := s
+		if id != s.account {
+			var err error
+			other, _, err = readAutoAccount(db, pid, id)
+			if err != nil {
+				return err
+			}
+			if other == nil {
+				continue
+			}
+		}
 		for _, t := range other.Trades {
 			used[t.A], used[t.B] = true, true
 		}
@@ -516,14 +556,14 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 		}
 	}
 	opportunities := report["opportunities"].([]arb.WideOpportunity)
-	if s.gapOnly {
+	if s.account != mixedAuto {
 		s.measureGaps(st, opportunities, now, coins)
 		if gaps >= c.MaxGaps {
 			return nil
 		}
 	}
 	for _, o := range opportunities {
-		if s.gapOnly && o.Type != "gap" {
+		if s.account != mixedAuto && o.Type != "gap" {
 			continue
 		}
 		a, b := arb.BookKey(st.Checks[o.A].Market), arb.BookKey(st.Checks[o.B].Market)
@@ -535,7 +575,7 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 		if o.Type == "gap" {
 			// Few gaps fit a full trade. A smaller one must still earn what the
 			// minimum asks of a full one, or fixed costs would eat it.
-			if gaps >= c.MaxGaps || o.NetUSD < c.MinNet/1e4*c.Notional {
+			if gaps >= c.MaxGaps || o.NetUSD < s.gapFloor(c.MinNet) {
 				continue
 			}
 			spec, err = gapSpec(o, a, b, st, c)
@@ -554,15 +594,12 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 				tokens[k] = m.Symbol
 			}
 		}
-		prefix := autoPrefix
-		if s.gapOnly {
-			prefix = gapBookPrefix
-			if !s.canFundGap(spec.Notional) {
-				continue
-			}
+		prefix := s.account.prefix()
+		if s.account != mixedAuto && !s.canFundGap(spec.Notional) {
+			continue
 		}
 		t := autoTrade{Book: fmt.Sprintf("%s%s-%s", prefix, strings.ToLower(o.Coin), now.Format("0102-150405")), Type: o.Type, VerifiedReturn: o.Type == "gap", Coin: o.Coin, A: a, B: b, Expected: o.NetUSD, Started: now}
-		if s.gapOnly {
+		if s.account != mixedAuto {
 			t.Reserved = spec.Notional * autoSpare
 			s.gapStats().Attempts++
 		}

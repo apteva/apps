@@ -3,7 +3,14 @@ import type { API } from "./PathReport";
 import { VENUES } from "./WideScan";
 
 export type AutoTrade = { verified_return?: boolean; book: string; type: string; coin: string; a: string; b: string; expected_usd: number; started: string; opened?: string; ended?: string; profit: number; funding: number; costs: number; closing?: boolean; note?: string; stage?: string };
+type PeriodResult = { closed: number; wins: number; net_eur: number; costs_eur: number };
+type EuroReport = {
+  capital_eur: number; equity_eur: number; realized_eur: number; open_eur: number;
+  usd_per_eur: number; period: number; start: string; end: string; target_eur: number;
+  current: PeriodResult; previous?: PeriodResult; remaining_eur: number; stress_25_eur: number;
+};
 export type Auto = {
+  euro?: EuroReport;
   equity?: number;
   diagnostics?: {sweeps:number; checked:number; qualified:number; earlier:number; lower_floor:number; full:number; resting:number; occupied:number; attempts:number; unfilled:number};
   enabled: boolean; capital: number; config: { notional_usd: number; max_open: number; max_gaps: number; horizon_hours: number; min_net_bps: number; min_minutes: number };
@@ -30,20 +37,47 @@ export function autoState(t: AutoTrade) {
 type AutoProps = { api: API; path: string; onOpen: (book: string) => void };
 
 export function AutoTrader(props: AutoProps) {
-  const [gapOnly, setGapOnly] = useState(false);
+  const [selected, setSelected] = useState(0);
   return <div className="space-y-2">
     <div role="group" aria-label="Arbitrage paper account" className="flex flex-wrap gap-2">
-      {["Mixed account", "Price gaps only"].map((name, i) =>
-        <button key={name} type="button" aria-pressed={gapOnly === (i === 1)}
-          className={`text-xs px-3 py-1.5 rounded border ${gapOnly === (i === 1) ? "border-accent text-accent" : "border-border text-text-muted"}`}
-          onClick={() => setGapOnly(i === 1)}>{name}</button>)}
+      {["Mixed account", "Price gaps only", "€1,000 price gaps"].map((name, i) =>
+        <button key={name} type="button" aria-pressed={selected === i}
+          className={`text-xs px-3 py-1.5 rounded border ${selected === i ? "border-accent text-accent" : "border-border text-text-muted"}`}
+          onClick={() => setSelected(i)}>{name}</button>)}
     </div>
-    <Account key={String(gapOnly)} {...props} gapOnly={gapOnly} />
+    <Account key={selected} {...props} gapOnly={selected !== 0} euro={selected === 2} />
   </div>;
 }
 
-function Account({ api, path, onOpen, gapOnly }: AutoProps & {gapOnly: boolean}) {
-  const action = gapOnly ? "gap_auto" : "auto";
+const eur = (v: number) => v.toLocaleString("en-IE", { style: "currency", currency: "EUR" });
+function EuroSummary({ data, count }: {data: EuroReport; count: number}) {
+  const d = data.current;
+  const stamp = (s: string) => new Date(s).toISOString().slice(0,16).replace("T", " ");
+  return <div className="space-y-2">
+    <p className="text-xs text-text-muted">30-day period {data.period} · {stamp(data.start)} to {stamp(data.end)} UTC</p>
+    <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+      {[
+        ["Closed net this period", eur(d.net_eur), tone(d.net_eur)],
+        ["Remaining to reach €200", eur(data.remaining_eur), "text-text"],
+        ["Closed trades", `${d.wins} wins in ${d.closed}`, "text-text"],
+        ["Paper equity", eur(data.equity_eur), "text-text"],
+        [`Open P&L · ${count} of 3 slots`, eur(data.open_eur), tone(data.open_eur)],
+        ["Modeled costs included", eur(d.costs_eur), "text-text"],
+      ].map(([label, value, color]) => <div key={label} className="border border-border rounded p-2">
+        <div className="text-xs text-text-dim">{label}</div><div className={`text-sm font-medium tabular-nums ${color}`}>{value}</div>
+      </div>)}
+    </div>
+    <div className="text-xs text-text-muted space-y-1">
+      <p>Closed profit since launch {eur(data.realized_eur)} · Net this period with 25% higher costs {eur(data.stress_25_eur)}</p>
+      {data.previous && <p>Previous 30 days {eur(data.previous.net_eur)} after costs · {data.previous.closed} closed</p>}
+      <p>Only completed trades count toward the target. Costs include modeled fees, spread, slippage and transfers. Actual exchange minimums and extra charges can differ.</p>
+      <p>Orders and trade details use USD. Reporting uses the launch rate of {usd(data.usd_per_eur, 6)} per euro. No currency conversion is executed.</p>
+    </div>
+  </div>;
+}
+
+function Account({ api, path, onOpen, gapOnly, euro }: AutoProps & {gapOnly: boolean; euro: boolean}) {
+  const action = euro ? "eur_gap_auto" : gapOnly ? "gap_auto" : "auto";
   const [auto, setAuto] = useState<Auto | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -66,14 +100,17 @@ function Account({ api, path, onOpen, gapOnly }: AutoProps & {gapOnly: boolean})
     <section className="border border-border rounded p-3 space-y-3">
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex-1">
-          <h3 className="text-sm font-semibold m-0">{gapOnly ? "Price-gap paper account" : "Automatic paper trader"}</h3>
-          <p className="text-xs text-text-muted m-0 mt-1">{gapOnly ? "Simulates buying, transferring and selling across exchanges, including the cost of returning the proceeds. Capital and results are separate from the mixed account." : "Takes the best results that pass every check, one per coin. Funding trades close when their funding turns. Price gaps are bought, moved to the other exchange and sold at the price on arrival."}</p>
+          <h3 className="text-sm font-semibold m-0">{euro ? "€1,000 price-gap paper account" : gapOnly ? "Price-gap paper account" : "Automatic paper trader"}</h3>
+          <p className="text-xs text-text-muted m-0 mt-1">{euro ? "Independent simulation with a €200 net target every 30 days. The account shares price signals with the other accounts, so their results can overlap." : gapOnly ? "Simulates buying, transferring and selling across exchanges, including the cost of returning the proceeds. Capital and results are separate from the mixed account." : "Takes the best results that pass every check, one per coin. Funding trades close when their funding turns. Price gaps are bought, moved to the other exchange and sold at the price on arrival."}</p>
         </div>
         {auto.enabled && <button className="px-3 py-1.5 text-xs rounded border border-border text-text hover:bg-bg-hover" disabled={busy} onClick={() => send({ action: action + "_stop" })}>{gapOnly ? "Close gaps and stop this account" : "Close all and stop"}</button>}
       </div>
       {error && <div role="alert" className="text-xs text-red">{error}</div>}
       {auto.problem && <div className="text-xs text-text-muted">Last check: {auto.problem}</div>}
-      {!auto.enabled && (
+      {!auto.enabled && euro && <button className="px-3 py-1.5 text-xs rounded bg-accent text-bg font-medium" disabled={busy || open.length > 0} onClick={() => send({action: "eur_gap_auto_start"})}>
+        {open.length ? "Closing existing trades" : auto.since ? "Resume €1,000 paper test" : "Start €1,000 paper test"}
+      </button>}
+      {!auto.enabled && !euro && (
         <form onSubmit={start} className="space-y-3">
           {open.length > 0 && <p className="text-xs text-text-muted m-0">Stopping. {open.length} still closing.</p>}
           <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
@@ -84,7 +121,8 @@ function Account({ api, path, onOpen, gapOnly }: AutoProps & {gapOnly: boolean})
           <div className="flex items-center gap-3"><button className="px-3 py-1.5 text-xs rounded bg-accent text-bg font-medium" disabled={busy}>{gapOnly ? "Start gap account" : "Start paper trading"}</button><span className="text-xs text-text-muted">Paper money needed: {usd(auto.capital, 0)} at the current settings.</span></div>
         </form>
       )}
-      {auto.since && (
+      {euro && auto.euro && <EuroSummary data={auto.euro} count={open.length} />}
+      {!euro && auto.since && (
         <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
           {([["Profit", usd(auto.profit || 0), tone(auto.profit || 0)], ["Per day", auto.profit_per_day === undefined ? "After one day" : `${usd(auto.profit_per_day)} (${(auto.percent_per_day || 0).toFixed(3)}%)`, auto.profit_per_day === undefined ? "text-text-muted" : tone(auto.profit_per_day)], ["Paper money", usd(auto.capital, 0), "text-text"], ["Open now", `${open.length} of ${c.max_open + c.max_gaps}`, "text-text"], ["Price gaps finished", `${auto.gaps?.closed || 0}: ${usd(auto.gaps?.profit || 0)}`, tone(auto.gaps?.profit || 0)], ["All closed", `${auto.closed || 0}, ${auto.wins || 0} with a gain`, "text-text"]] as const).map(([name, value, color]) => (
             <div key={name} className="border border-border rounded p-2"><div className="text-xs text-text-dim">{name}</div><div className={`text-sm font-medium tabular-nums ${color}`}>{value}</div></div>
@@ -92,7 +130,7 @@ function Account({ api, path, onOpen, gapOnly }: AutoProps & {gapOnly: boolean})
         </div>
       )}
       {gapOnly && auto.since && <div className="text-xs text-text-muted space-y-1">
-        <p>Paper equity {usd(auto.equity ?? auto.capital)} · {usd(c.notional_usd, 0)} per trade maximum · {(c.min_net_bps/100).toFixed(2)}% minimum · {c.min_minutes} min persistence</p>
+        <p>{euro ? "$2 minimum expected net" : `Paper equity ${usd(auto.equity ?? auto.capital)}`} · {usd(c.notional_usd, euro ? 2 : 0)} per trade maximum · {(c.min_net_bps/100).toFixed(2)}% minimum · {c.min_minutes} min persistence</p>
         {auto.diagnostics && <details>
           <summary className="cursor-pointer">Entry checks over {auto.diagnostics.sweeps} scans</summary>
           <p>{auto.diagnostics.qualified} of {auto.diagnostics.checked} route observations met the entry thresholds. {auto.diagnostics.occupied} had an open coin, {auto.diagnostics.resting} were cooling down and {auto.diagnostics.full} had no free slot.</p>

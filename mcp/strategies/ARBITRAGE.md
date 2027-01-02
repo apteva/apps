@@ -154,3 +154,11 @@ is for the whole horizon, and it often does not.
 Open **Arbitrage → Price gaps only** to view the separate simulated balance and trade history. Use the arbitrage actions `gap_auto` for status and `gap_auto_start` or `gap_auto_stop` to control entries. Funding slots must be zero. Stopping lets existing transfers finish. Starting again retains account history.
 
 The two paper accounts share a market recorder. Each uses its own books, capital, cooldowns and position limits. Both can simulate the same signal, so combining their gains would overstate independent opportunities. The diagnostics count route observations once per fresh scan. A persistent route can appear on multiple scans. The shorter wait and lower threshold counters do not trigger trades.
+
+### €1,000 price gaps
+
+**Arbitrage → €1,000 price gaps** is a third, independent paper account. Start it with `eur_gap_auto_start` without configuration, read `eur_gap_auto` and stop entries with `eur_gap_auto_stop`. Resuming preserves the ledger, initial rate and period dates.
+
+At launch, the scanner must have a fresh EUR/USD quote. The simulation uses the USD equivalent of €1,000 at that rate. The same rate converts results for reporting. No FX trade takes place. Three slots each reserve up to a third of initial capital, including 10% above order size. The engine prices depth and transfer costs again at the smaller size. It retains the $2 minimum estimated net, 20 basis point minimum and ten-minute persistence rule.
+
+Each 30-day period starts at launch or a multiple of 30 days after launch. A completed trade counts in the period containing its close. The €200 target uses net closed profit after simulated fills, trading fees, slippage, gas, penalties and transfer fees. The dashboard also reports open P&L, cost totals and a sensitivity with 25% higher costs. No individual exchange account tier, real wallet restrictions, currency conversion costs or tax outcomes are verified by the simulation. The same signal may appear in several accounts.
