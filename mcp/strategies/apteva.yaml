@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: strategies
 display_name: Strategies
-version: 0.18.1-paper.10
+version: 0.18.1-paper.11
 description: Rule-program strategies from single-instrument trade rules to 500-symbol long/short books, with one engine
   for event backtests, validation and live assignments, plus scheduling, research and performance attribution.
   Integrates with Trading for market data, authoritative portfolios and order execution.
@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: 705cef1006b700e7823a2e3385d591409142145b
+    ref: codex/depth-gap-paper-20270102
     entry: mcp/strategies
   port: 8080
   health_check: /health

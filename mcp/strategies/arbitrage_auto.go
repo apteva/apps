@@ -91,6 +91,7 @@ type autoTally struct {
 }
 
 type autoState struct {
+	Depth       *depthState          `json:"depth,omitempty"`
 	account     autoAccount          // Chosen by the account store, never decoded from request JSON.
 	Euro        *euroLedger          `json:"euro,omitempty"`
 	Diagnostics *gapDiagnostics      `json:"diagnostics,omitempty"`
@@ -130,7 +131,9 @@ func readAutoAccount(db *sql.DB, pid string, account autoAccount) (*autoState, b
 	var raw string
 	var on bool
 	query := "SELECT enabled,state FROM arbitrage_auto WHERE project=?"
-	if account == euroGap {
+	if account == depthGap {
+		query = "SELECT enabled,state FROM arbitrage_depth_gap_auto WHERE project=?"
+	} else if account == euroGap {
 		query = "SELECT enabled,state FROM arbitrage_eur_gap_auto WHERE project=?"
 	} else if account == usdGap {
 		query = "SELECT enabled,state FROM arbitrage_gap_auto WHERE project=?"
@@ -146,7 +149,10 @@ func readAutoAccount(db *sql.DB, pid string, account autoAccount) (*autoState, b
 	if err := json.Unmarshal([]byte(raw), s); err != nil {
 		return nil, false, err
 	}
-	if account == euroGap && (s.Euro == nil || s.Euro.Periods == nil || !validEuroRate(s.Euro.USD) || s.Config != euroConfig(s.Euro.USD)) {
+	if account == depthGap && (s.Depth == nil || !s.Depth.Start.valid() || s.Depth.Funds == nil || s.Depth.PeriodEnd == nil || s.Depth.Since == nil || s.Depth.Seen == nil || !s.Depth.Last.valid()) {
+		return nil, false, errors.New("invalid depth account")
+	}
+	if (account == euroGap || account == depthGap) && (s.Euro == nil || s.Euro.Periods == nil || !validEuroRate(s.Euro.USD) || s.Config != euroConfig(s.Euro.USD)) {
 		return nil, false, errors.New("invalid euro paper ledger")
 	}
 	if account != mixedAuto {
@@ -211,7 +217,9 @@ func saveAuto(db *sql.DB, pid string, on bool, s *autoState) error {
 		return err
 	}
 	query := "INSERT INTO arbitrage_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
-	if s.account == euroGap {
+	if s.account == depthGap {
+		query = "INSERT INTO arbitrage_depth_gap_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
+	} else if s.account == euroGap {
 		query = "INSERT INTO arbitrage_eur_gap_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
 	} else if s.account == usdGap {
 		query = "INSERT INTO arbitrage_gap_auto(project,enabled,state) VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled,state=excluded.state"
@@ -237,7 +245,7 @@ func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Tim
 		s = &autoState{account: account, Since: now, Trades: []autoTrade{}, Done: []autoTrade{}, Rest: map[string]time.Time{}, Added: []string{}, Days: []autoDay{}}
 	}
 	if on {
-		if account == euroGap {
+		if account == euroGap || account == depthGap {
 			if config != nil {
 				return nil, errors.New("the EUR 1000 paper test uses fixed settings")
 			}
@@ -251,6 +259,12 @@ func switchAutoAccount(db *sql.DB, pid string, on bool, config any, now time.Tim
 					return nil, err
 				}
 				s.Euro = ledger
+				if account == depthGap {
+					if !st.Marks.valid() || now.Sub(st.Sweep) > wideFresh {
+						return nil, errors.New("waiting for current KCS and BGB spot quotes")
+					}
+					s.Depth = newDepth(st.Marks, ledger.USD)
+				}
 			}
 			config = euroConfig(s.Euro.USD)
 		}
@@ -289,6 +303,9 @@ func reportAutoAccount(db *sql.DB, pid string, now time.Time, account autoAccoun
 		return nil, err
 	}
 	if s == nil {
+		if account == depthGap {
+			return map[string]any{"enabled": false, "account": "depth-gap-eur-1000", "capital_eur": 1000, "target_eur": 200, "config": autoConfig{MaxGaps: 3, Minutes: 10, MinNet: 20, Horizon: wideHours}}, nil
+		}
 		if account == euroGap {
 			return map[string]any{"enabled": false, "account": "price-gap-eur-1000", "capital_eur": 1000, "target_eur": 200, "config": autoConfig{MaxGaps: 3, Minutes: 10, MinNet: 20, Horizon: wideHours}}, nil
 		}
@@ -304,6 +321,17 @@ func reportAutoAccount(db *sql.DB, pid string, now time.Time, account autoAccoun
 		out["account"] = "price-gap-paper"
 		out["equity"] = s.Config.capital() + s.profit()
 		out["diagnostics"] = s.Diagnostics
+		if account == depthGap {
+			out["account"] = "depth-gap-eur-1000"
+			view := *s.Depth
+			view.Seen = nil
+			view.PeriodEnd = nil
+			out["depth"] = view
+			out["euro"] = s.depthReport(now)
+			out["trading_profit"] = s.profit()
+			out["profit"] = s.profit() + s.Depth.adjust(s.profit(), s.Euro.USD)
+			out["equity"] = s.Config.capital() + out["profit"].(float64)
+		}
 		if account == euroGap {
 			out["account"] = "price-gap-eur-1000"
 			out["euro"] = s.euroReport(now)
@@ -311,7 +339,7 @@ func reportAutoAccount(db *sql.DB, pid string, now time.Time, account autoAccoun
 	}
 	// Opening costs are paid at once and funding arrives slowly, so a rate for
 	// the first day would only mislead.
-	if d := s.At.Sub(s.Since).Hours() / 24; d >= 1 {
+	if d := s.At.Sub(s.Since).Hours() / 24; d >= 1 && account != depthGap {
 		out["profit_per_day"] = s.profit() / d
 		out["percent_per_day"] = s.profit() / d / s.Config.capital() * 100
 	}
@@ -338,7 +366,8 @@ func arbitrageAutoTick(_ context.Context, app *sdk.AppCtx) error {
 	regular := runAuto(app.AppDB(), pid, rpc, now)
 	gap := runAutoAccount(app.AppDB(), pid, rpc, now, usdGap)
 	euro := runAutoAccount(app.AppDB(), pid, rpc, now, euroGap)
-	return errors.Join(regular, gap, euro)
+	deep := runAutoAccount(app.AppDB(), pid, rpc, now, depthGap)
+	return errors.Join(regular, gap, euro, deep)
 }
 
 func runAuto(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
@@ -375,7 +404,11 @@ func runAutoAccount(db *sql.DB, pid string, rpc paperRPC, now time.Time, account
 			s.Excluded = append(s.Excluded, t)
 			continue
 		}
-		if account == euroGap {
+		if account == depthGap {
+			v, _, _ := strings.Cut(t.A, ":")
+			s.Depth.Funds[v] += t.Profit
+		}
+		if account == euroGap || account == depthGap {
 			s.Euro.post(s.Since, t)
 		}
 		s.Banked += t.Profit
@@ -491,7 +524,7 @@ func (s *autoState) trimRecorder(db *sql.DB, pid string, rpc paperRPC) error {
 	}
 	// A market stays on the shared recorder until every paper account releases it.
 	used := map[string]bool{}
-	for _, id := range []autoAccount{mixedAuto, usdGap, euroGap} {
+	for _, id := range []autoAccount{mixedAuto, usdGap, euroGap, depthGap} {
 		other := s
 		if id != s.account {
 			var err error
@@ -537,10 +570,6 @@ func (s *autoState) trimRecorder(db *sql.DB, pid string, rpc paperRPC) error {
 // pick fills free slots with the best results that passed every check.
 func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
 	c := s.Config
-	report, err := wideReport(db, pid, nil, c.Notional, c.Horizon)
-	if err != nil {
-		return err
-	}
 	st, err := readWideState(db, pid)
 	if err != nil {
 		return err
@@ -555,7 +584,19 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 			gaps++
 		}
 	}
-	opportunities := report["opportunities"].([]arb.WideOpportunity)
+	var opportunities []arb.WideOpportunity
+	if s.account == depthGap {
+		opportunities, err = s.depthScan(st, rpc, now)
+		if err != nil {
+			return err
+		}
+	} else {
+		report, err := wideReport(db, pid, nil, c.Notional, c.Horizon)
+		if err != nil {
+			return err
+		}
+		opportunities = report["opportunities"].([]arb.WideOpportunity)
+	}
 	if s.account != mixedAuto {
 		s.measureGaps(st, opportunities, now, coins)
 		if gaps >= c.MaxGaps {
@@ -579,6 +620,12 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 				continue
 			}
 			spec, err = gapSpec(o, a, b, st, c)
+			if s.account == depthGap && err == nil {
+				if now.Sub(o.Since) < 11*time.Minute || !s.depthCash(st.Checks[o.A].Market.Venue, spec.Notional) {
+					continue
+				}
+				spec.Fees = depthFees()
+			}
 		} else {
 			if len(s.Trades)-gaps >= c.MaxOpen || len(o.Paper) != 2 || o.Size < c.Notional*0.99 {
 				continue

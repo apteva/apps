@@ -757,7 +757,9 @@ func (f *wideFeeds) check(ctx context.Context, keys []string) map[string]WideChe
 	for _, k := range keys {
 		m, ok := f.find(k)
 		if !ok {
+			mu.Lock()
 			out[k] = WideCheck{Error: "no longer listed"}
+			mu.Unlock()
 			continue
 		}
 		wg.Add(1)

@@ -7,10 +7,11 @@ type PeriodResult = { closed: number; wins: number; net_eur: number; costs_eur: 
 type EuroReport = {
   capital_eur: number; equity_eur: number; realized_eur: number; open_eur: number;
   usd_per_eur: number; period: number; start: string; end: string; target_eur: number;
-  current: PeriodResult; previous?: PeriodResult; remaining_eur: number; stress_25_eur: number;
+  fee_reserve_pnl_eur?: number; current: PeriodResult; previous?: PeriodResult; remaining_eur: number; stress_25_eur: number;
 };
 export type Auto = {
   euro?: EuroReport;
+  depth?: {universe:number; distinct:number; complete:number; matches:number; liquid:number; shortlist?:string[]; positive?:string[]};
   equity?: number;
   diagnostics?: {sweeps:number; checked:number; qualified:number; earlier:number; lower_floor:number; full:number; resting:number; occupied:number; attempts:number; unfilled:number};
   enabled: boolean; capital: number; config: { notional_usd: number; max_open: number; max_gaps: number; horizon_hours: number; min_net_bps: number; min_minutes: number };
@@ -40,12 +41,12 @@ export function AutoTrader(props: AutoProps) {
   const [selected, setSelected] = useState(0);
   return <div className="space-y-2">
     <div role="group" aria-label="Arbitrage paper account" className="flex flex-wrap gap-2">
-      {["Mixed account", "Price gaps only", "€1,000 price gaps"].map((name, i) =>
+      {["Mixed account", "Price gaps only", "€1,000 price gaps", "€1,000 depth test"].map((name, i) =>
         <button key={name} type="button" aria-pressed={selected === i}
           className={`text-xs px-3 py-1.5 rounded border ${selected === i ? "border-accent text-accent" : "border-border text-text-muted"}`}
           onClick={() => setSelected(i)}>{name}</button>)}
     </div>
-    <Account key={selected} {...props} gapOnly={selected !== 0} euro={selected === 2} />
+    <Account key={selected} {...props} gapOnly={selected !== 0} euro={selected >= 2} deep={selected === 3} />
   </div>;
 }
 
@@ -57,7 +58,7 @@ function EuroSummary({ data, count }: {data: EuroReport; count: number}) {
     <p className="text-xs text-text-muted">30-day period {data.period} · {stamp(data.start)} to {stamp(data.end)} UTC</p>
     <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
       {[
-        ["Closed net this period", eur(d.net_eur), tone(d.net_eur)],
+        [data.fee_reserve_pnl_eur == null ? "Closed net this period" : "Period net incl. reserve", eur(d.net_eur), tone(d.net_eur)],
         ["Remaining to reach €200", eur(data.remaining_eur), "text-text"],
         ["Closed trades", `${d.wins} wins in ${d.closed}`, "text-text"],
         ["Paper equity", eur(data.equity_eur), "text-text"],
@@ -76,8 +77,8 @@ function EuroSummary({ data, count }: {data: EuroReport; count: number}) {
   </div>;
 }
 
-function Account({ api, path, onOpen, gapOnly, euro }: AutoProps & {gapOnly: boolean; euro: boolean}) {
-  const action = euro ? "eur_gap_auto" : gapOnly ? "gap_auto" : "auto";
+function Account({ api, path, onOpen, gapOnly, euro, deep }: AutoProps & {gapOnly: boolean; euro: boolean; deep:boolean}) {
+  const action = deep ? "depth_gap_auto" : euro ? "eur_gap_auto" : gapOnly ? "gap_auto" : "auto";
   const [auto, setAuto] = useState<Auto | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -100,14 +101,14 @@ function Account({ api, path, onOpen, gapOnly, euro }: AutoProps & {gapOnly: boo
     <section className="border border-border rounded p-3 space-y-3">
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex-1">
-          <h3 className="text-sm font-semibold m-0">{euro ? "€1,000 price-gap paper account" : gapOnly ? "Price-gap paper account" : "Automatic paper trader"}</h3>
-          <p className="text-xs text-text-muted m-0 mt-1">{euro ? "Independent simulation with a €200 net target every 30 days. The account shares price signals with the other accounts, so their results can overlap." : gapOnly ? "Simulates buying, transferring and selling across exchanges, including the cost of returning the proceeds. Capital and results are separate from the mixed account." : "Takes the best results that pass every check, one per coin. Funding trades close when their funding turns. Price gaps are bought, moved to the other exchange and sold at the price on arrival."}</p>
+          <h3 className="text-sm font-semibold m-0">{deep ? "€1,000 depth-filtered paper account" : euro ? "€1,000 price-gap paper account" : gapOnly ? "Price-gap paper account" : "Automatic paper trader"}</h3>
+          <p className="text-xs text-text-muted m-0 mt-1">{deep ? "KuCoin and Bitget spot gaps. The paper test reserves $10 each for KCS and BGB and models 20% fee discounts, token prices and 0.2% currency conversion each way." : euro ? "Independent simulation with a €200 net target every 30 days. The account shares price signals with the other accounts, so their results can overlap." : gapOnly ? "Simulates buying, transferring and selling across exchanges, including the cost of returning the proceeds. Capital and results are separate from the mixed account." : "Takes the best results that pass every check, one per coin. Funding trades close when their funding turns. Price gaps are bought, moved to the other exchange and sold at the price on arrival."}</p>
         </div>
         {auto.enabled && <button className="px-3 py-1.5 text-xs rounded border border-border text-text hover:bg-bg-hover" disabled={busy} onClick={() => send({ action: action + "_stop" })}>{gapOnly ? "Close gaps and stop this account" : "Close all and stop"}</button>}
       </div>
       {error && <div role="alert" className="text-xs text-red">{error}</div>}
       {auto.problem && <div className="text-xs text-text-muted">Last check: {auto.problem}</div>}
-      {!auto.enabled && euro && <button className="px-3 py-1.5 text-xs rounded bg-accent text-bg font-medium" disabled={busy || open.length > 0} onClick={() => send({action: "eur_gap_auto_start"})}>
+      {!auto.enabled && euro && <button className="px-3 py-1.5 text-xs rounded bg-accent text-bg font-medium" disabled={busy || open.length > 0} onClick={() => send({action: action + "_start"})}>
         {open.length ? "Closing existing trades" : auto.since ? "Resume €1,000 paper test" : "Start €1,000 paper test"}
       </button>}
       {!auto.enabled && !euro && (
@@ -130,7 +131,13 @@ function Account({ api, path, onOpen, gapOnly, euro }: AutoProps & {gapOnly: boo
         </div>
       )}
       {gapOnly && auto.since && <div className="text-xs text-text-muted space-y-1">
-        <p>{euro ? "$2 minimum expected net" : `Paper equity ${usd(auto.equity ?? auto.capital)}`} · {usd(c.notional_usd, euro ? 2 : 0)} per trade maximum · {(c.min_net_bps/100).toFixed(2)}% minimum · {c.min_minutes} min persistence</p>
+        <p>{deep ? usd(c.notional_usd * c.min_net_bps / 10000) + " minimum expected net" : euro ? "$2 minimum expected net" : `Paper equity ${usd(auto.equity ?? auto.capital)}`} · {usd(c.notional_usd * (deep ? .998 : 1), euro ? 2 : 0)} per trade maximum · {(c.min_net_bps/100).toFixed(2)}% minimum · {c.min_minutes} min persistence</p>
+        {deep && auto.depth && <div className="space-y-1">
+          <p>One extra minute for confirmation · 20% of the quieter venue’s hourly turnover · 0.6% maximum depth cost per side</p>
+          <p>{auto.depth.universe} shared listings · {auto.depth.distinct} coins inspected in 24h · {auto.depth.complete} complete book pairs on the last scan</p>
+          <p>Latest depth matches: {auto.depth.shortlist?.join(", ") || "None"} · Positive after fees: {auto.depth.positive?.map(x => x.replace("|"," from ")).join(", ") || "None"}</p>
+          <p>Fee-token return since launch: {eur(auto.euro?.fee_reserve_pnl_eur ?? 0)}. Entry and exit FX allowances apply once to the account.</p>
+        </div>}
         {auto.diagnostics && <details>
           <summary className="cursor-pointer">Entry checks over {auto.diagnostics.sweeps} scans</summary>
           <p>{auto.diagnostics.qualified} of {auto.diagnostics.checked} route observations met the entry thresholds. {auto.diagnostics.occupied} had an open coin, {auto.diagnostics.resting} were cooling down and {auto.diagnostics.full} had no free slot.</p>

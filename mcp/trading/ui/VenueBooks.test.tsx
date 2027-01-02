@@ -118,3 +118,28 @@ test("euro test scores completed trades separately from open gains and controls 
  await click("Resume €1,000 paper test");
  expect(posts).toEqual([{action:"eur_gap_auto_stop"},{action:"eur_gap_auto_start"}]);
 });
+
+test("depth test uses separate controls and reports discovery",async()=>{
+ const posts:any[]=[];
+ const euro={...auto,depth:{universe:120,distinct:24,complete:7,matches:4,liquid:2,shortlist:["ABC","XYZ"]},capital:1155,closed:1,open:[],config:{...auto.config,max_open:0,max_gaps:3,notional_usd:350},
+  euro:{start:at,end:"2026-01-31T00:00:00Z",period:1,target_eur:200,usd_per_eur:1.155,equity_eur:1234,open_eur:200,realized_eur:34,
+   current:{closed:1,wins:1,net_eur:34,costs_eur:4},remaining_eur:166,stress_25_eur:33}};
+ const api=(async(method:string,path:string,params:any,body:any)=>{
+  if(method==="POST"){posts.push(body);return {...euro,enabled:body.action.endsWith("_start")}}
+  return params.action==="depth_gap_auto"?euro:reply(params.action)
+ }) as any;
+ const node=document.createElement("div");document.body.append(node);root=createRoot(node);
+ await act(async()=>{root.render(<VenueBooks api={api} research/>)});
+ const click=async(label:string)=>act(async()=>{
+  const btn=Array.from(node.querySelectorAll("button")).find(b=>b.textContent===label);
+  expect(btn).toBeDefined();btn!.click();
+ });
+ await click("€1,000 depth test");
+ expect(node.textContent).toContain("120 shared listings");
+ expect(node.textContent).toContain("ABC, XYZ");
+ expect(node.textContent).toContain("€166.00");
+ expect(node.textContent).toContain("€33.00");
+ await click("Close gaps and stop this account");
+ await click("Resume €1,000 paper test");
+ expect(posts).toEqual([{action:"depth_gap_auto_stop"},{action:"depth_gap_auto_start"}]);
+});

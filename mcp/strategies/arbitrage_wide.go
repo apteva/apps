@@ -39,11 +39,13 @@ type wideEntry struct {
 	Good  bool         `json:"good"`          // profitable and not blocked at the default terms
 }
 type wideState struct {
-	Sweep   time.Time                `json:"sweep"` // last sweep handled
-	Entries map[string]wideEntry     `json:"entries"`
-	Checks  map[string]arb.WideCheck `json:"checks"`
-	Rates   map[string]arb.VenueRate `json:"rates"`
-	Tried   int                      `json:"tried"`
+	DepthMarkets []arb.WideMarket         `json:"depth_markets,omitempty"`
+	Marks        tokenMarks               `json:"marks"`
+	Sweep        time.Time                `json:"sweep"` // last sweep handled
+	Entries      map[string]wideEntry     `json:"entries"`
+	Checks       map[string]arb.WideCheck `json:"checks"`
+	Rates        map[string]arb.VenueRate `json:"rates"`
+	Tried        int                      `json:"tried"`
 }
 
 func readWideState(db *sql.DB, pid string) (*wideState, error) {
@@ -104,6 +106,7 @@ func scanWide(_ context.Context, db *sql.DB, pid string, rpc paperRPC, now time.
 	if err := rules.OpenPacket(wire.Data, &sweep, 64<<20); err != nil {
 		return err
 	}
+	st.DepthMarkets, st.Marks = depthMarkets(sweep.Markets)
 	fees := venueFees(nil)
 	for k, e := range st.Entries {
 		if now.Sub(e.At) > wideKeep {

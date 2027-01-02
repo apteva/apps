@@ -13,10 +13,13 @@ const (
 	mixedAuto autoAccount = iota
 	usdGap
 	euroGap
+	depthGap
 )
 
 func (a autoAccount) prefix() string {
 	switch a {
+	case depthGap:
+		return "auto-deep1k-"
 	case euroGap:
 		return "auto-eur1k-"
 	case usdGap:
