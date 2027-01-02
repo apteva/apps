@@ -196,7 +196,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: codex/dual-gap-paper-20270102
+    ref: f7eb0f70058b2e04a5285fb973b7d4161f9d2913
     entry: mcp/strategies
   port: 8080
   health_check: /health
