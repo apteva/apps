@@ -1,5 +1,20 @@
 # Billing release notes
 
+## 0.18.0
+
+- Manual payment and refund dialogs reuse a transaction ID on retry.
+  Overpayments require credit confirmation. Fractional cents are rejected.
+- Invoice previews use the submitted unit cents and tax basis points.
+  New invoices display and apply the configured tax rate when left blank.
+- Calendar due dates remain unchanged across time zones and become overdue
+  on the next UTC day. Exact timestamp deadlines retain their time.
+- The invoice panel shows per-currency summaries, open balances and overdue
+  indicators. Search includes customer names. Both lists use server pagination,
+  debounced search, and a single-column detail view in narrow panels.
+- Keyboard controls, native modal focus, and retry actions improve navigation.
+- Migration 013 indexes the due-date sort. Successful writes and nearby
+  change events share a refresh.
+
 ## 0.17.0
 
 - The Revenue widget can be set to quarter width (`supported_sizes:

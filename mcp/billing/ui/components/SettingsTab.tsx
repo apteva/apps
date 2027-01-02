@@ -35,7 +35,7 @@ export function SettingsTab({ apiCall }: {
     const [saving, setSaving] = useState(false);
     const [saveError, setSaveError] = useState("");
     const [savedNotice, setSavedNotice] = useState("");
-    // Load current issuer.
+    const [retry, setRetry] = useState(0);
     useEffect(() => {
         let cancelled = false;
         (async () => {
@@ -84,7 +84,7 @@ export function SettingsTab({ apiCall }: {
         return () => {
             cancelled = true;
         };
-    }, [apiCall]);
+    }, [apiCall, retry]);
     const setTaxId = (i: number, patch: Partial<TaxIdDraft>) => setTaxIds((prev) => prev.map((t, j) => (j === i ? { ...t, ...patch } : t)));
     const addTaxId = () => setTaxIds((prev) => [...prev, { type: "vat", value: "" }]);
     const removeTaxId = (i: number) => setTaxIds((prev) => prev.length <= 1 ? prev : prev.filter((_, j) => j !== i));
@@ -161,7 +161,7 @@ export function SettingsTab({ apiCall }: {
         return (<div className="p-6 text-text-muted text-sm">Loading settings…</div>);
     }
     if (loadError) {
-        return (<div className="p-6 text-sm text-red">Load failed: {loadError}</div>);
+        return (<div className="p-6 text-sm text-red">{loadError} <button onClick={() => {setLoadError(""); setLoading(true); setRetry(n => n + 1);}}>Retry</button></div>);
     }
     return (<div className="h-full overflow-auto">
       <div className="max-w-2xl mx-auto p-6 space-y-6">

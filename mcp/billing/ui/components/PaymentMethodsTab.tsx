@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {type ApiCall} from "../shared";
 import {type PaymentMethod} from "../shared";
-import {useAppEvents} from "../shared";
+import {useAppEvents, useRefresh} from "../shared";
 import {paymentMethodLabel} from "../shared";
 import {fmtDateTime} from "../shared";
 import {PaymentMethodSetupModal} from "./PaymentMethodSetupModal";
@@ -10,6 +10,7 @@ export function PaymentMethodsTab({ projectId, apiCall, }: {
     projectId: string;
     apiCall: ApiCall;
 }) {
+    const [revision, refresh] = useRefresh();
     const [methods, setMethods] = useState<PaymentMethod[]>([]);
     const [status, setStatus] = useState("");
     const [showSetup, setShowSetup] = useState(false);
@@ -28,17 +29,17 @@ export function PaymentMethodsTab({ projectId, apiCall, }: {
     }, [apiCall]);
     useEffect(() => {
         load();
-    }, [load]);
+    }, [load, revision]);
     useAppEvents("billing", projectId, (ev) => {
         if (ev.topic.startsWith("payment_method.") || ev.topic.startsWith("customer.")) {
-            load();
+            refresh();
         }
     });
     const setAsDefault = async (pm: PaymentMethod) => {
         setStatus("Updating default…");
         try {
             await apiCall("POST", `/payment-methods/${pm.id}/default`);
-            await load();
+            refresh();
         }
         catch (err) {
             setStatus(`Default update failed: ${(err as Error).message}`);
@@ -50,7 +51,7 @@ export function PaymentMethodsTab({ projectId, apiCall, }: {
         setStatus("Detaching…");
         try {
             await apiCall("POST", `/payment-methods/${pm.id}/detach`);
-            await load();
+            refresh();
         }
         catch (err) {
             setStatus(`Detach failed: ${(err as Error).message}`);
@@ -74,7 +75,7 @@ export function PaymentMethodsTab({ projectId, apiCall, }: {
             </button>
           </div>
         </div>
-        <div className="text-xs text-text-muted">{status}</div>
+        <div className="text-xs text-text-muted">{status}{status.startsWith("Error") && <button onClick={load}> Retry</button>}</div>
       </div>
 
       <table className="w-full text-sm">
@@ -134,7 +135,7 @@ export function PaymentMethodsTab({ projectId, apiCall, }: {
       {showSetup && (<PaymentMethodSetupModal apiCall={apiCall} onClose={() => setShowSetup(false)} onCreated={async (message) => {
                 setShowSetup(false);
                 setStatus(message);
-                await load();
+                refresh();
             }}/>)}
     </div>);
 }

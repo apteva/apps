@@ -27,7 +27,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 				return
 			}
 			ctx := getAppCtx(r)
-			httpJSON(w, map[string]any{"currency": configString(ctx, "default_currency", "USD"), "tax_rate_bps": configInt64(ctx, "tax_default_rate_bps", 0)})
+			httpJSON(w, map[string]any{"currency": configString(ctx, "default_currency", "USD"), "tax_rate_bps": configIntBps(ctx, "tax_default_rate_bps")})
 		}},
 		// Stripe webhook receiver. The platform automatically registers
 		// this URL and verifies events through the bound connection.
@@ -722,7 +722,11 @@ func (a *App) handleHTTPPaymentRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := int64Arg(body, "invoice_id")
-	amount := int64Arg(body, "amount_cents")
+	amount, err := paymentAmount(body)
+	if err != nil {
+		httpErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	method := strings.ToLower(strArg(body, "method"))
 	if id == 0 || amount == 0 || method == "" {
 		httpErr(w, http.StatusBadRequest, "invoice_id, amount_cents, method required")

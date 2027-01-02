@@ -3,12 +3,12 @@ import {type Invoice} from "../shared";
 import {type ApiCall} from "../shared";
 import {type Payment} from "../shared";
 import {type AuditEntry} from "../shared";
-import {STATUS_TONE} from "../shared";
+import {STATUS_TONE, overdue} from "../shared";
 import {fmtDate} from "../shared";
 import {fmtMoney} from "../shared";
 import {fmtDateTime} from "../shared";
 
-export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, onFinalize, onVoid, onRecordPayment, onSendPaymentLink, }: {
+export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, onFinalize, onVoid, onRecordPayment, onRefund, onSendPaymentLink, }: {
     invoice: Invoice;
     apiCall: ApiCall;
     installId: number;
@@ -17,6 +17,7 @@ export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, 
     onFinalize: () => void;
     onVoid: () => void;
     onRecordPayment: () => void;
+    onRefund: () => void;
     onSendPaymentLink: () => void;
 }) {
     const remaining = Math.max(0, invoice.total_cents - invoice.amount_paid_cents);
@@ -29,10 +30,11 @@ export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, 
         payments_has_more?: boolean;
         audit_has_more?: boolean;
     }>({});
+    const [historyRetry, setHistoryRetry] = useState(0);
     const [historyError, setHistoryError] = useState("");
     useEffect(() => { let cancelled = false; setHistoryError(""); apiCall<typeof history>("GET", `/invoices/${invoice.id}/history`, undefined, { limit: "50", offset: String(historyPage * 50) }).then(data => { if (!cancelled)
         setHistory(data); }).catch(e => { if (!cancelled)
-        setHistoryError(String(e)); }); return () => { cancelled = true; }; }, [invoice.id, invoice.updated_at, historyPage, apiCall]);
+        setHistoryError(String(e)); }); return () => { cancelled = true; }; }, [invoice.id, invoice.updated_at, invoice.amount_paid_cents, historyPage, historyRetry, apiCall]);
     const payments = history.payments || [], audit = history.audit_log || [];
     const pdfHref = `/api/apps/billing/invoices/${invoice.id}/pdf?project_id=${encodeURIComponent(projectId)}&install_id=${installId}`;
     const printHref = `/api/apps/billing/invoices/${invoice.id}/print?project_id=${encodeURIComponent(projectId)}&install_id=${installId}`;
@@ -42,8 +44,8 @@ export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, 
         <div>
           <h1 className="text-xl text-text font-semibold flex items-center gap-2">
             {invoice.number || `Draft #${invoice.id}`}
-            <span className={`text-[11px] px-1.5 py-0.5 rounded ${STATUS_TONE[invoice.status]}`}>
-              {invoice.status}
+            <span className={`text-[11px] px-1.5 py-0.5 rounded ${overdue(invoice) ? "bg-red/10 text-red" : STATUS_TONE[invoice.status]}`}>
+              {overdue(invoice) ? "Overdue" : invoice.status}
             </span>
             <span className="text-[10px] uppercase text-text-dim">
               {invoice.provider}
@@ -140,7 +142,7 @@ export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, 
             {payments.map((p) => (<li key={p.id} className="text-sm flex items-center justify-between border border-border rounded px-2 py-1">
                 <span className="flex items-center gap-2">
                   <span className="text-[10px] uppercase text-text-dim w-12">
-                    {p.method}
+                    {p.amount_cents < 0 ? "Refund · " : ""}{p.method}
                   </span>
                   <span className="text-text">{fmtDateTime(p.received_at)}</span>
                 </span>
@@ -167,8 +169,8 @@ export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, 
           </ul>
         </section>)}
 
-    <section className="text-xs space-y-2"><p>Accounting date: {invoice.accounting_date || "Not set"} · Tax treatment: {invoice.tax_treatment || "standard"}</p>{invoice.collection_hold && <p className="text-yellow-500">Collection is on hold after a refund.</p>}{!!invoice.credit_cents && <p>Overpayment credit: {fmtMoney(invoice.credit_cents, invoice.currency)}</p>}{historyError && <p role="alert">{historyError}</p>}<div className="flex gap-3"><button disabled={historyPage === 0} onClick={() => setHistoryPage(p => p - 1)}>Previous history page</button><span>History page {historyPage + 1}</span><button disabled={!history.payments_has_more && !history.audit_has_more && !history.refunds_has_more} onClick={() => setHistoryPage(p => p + 1)}>Next history page</button></div></section>
-      <div className="flex items-center gap-2 pt-2 border-t border-border">
+    <section className="text-xs space-y-2"><p>Accounting date: {invoice.accounting_date || "Not set"} · Tax treatment: {invoice.tax_treatment || "standard"}</p>{invoice.collection_hold && <p className="text-yellow-500">Collection is on hold after a refund.</p>}{!!invoice.credit_cents && <p>Overpayment credit: {fmtMoney(invoice.credit_cents, invoice.currency)}</p>}{historyError && <p role="alert">{historyError} <button onClick={() => setHistoryRetry(n => n + 1)}>Retry history</button></p>}<div className="flex gap-3"><button disabled={historyPage === 0} onClick={() => setHistoryPage(p => p - 1)}>Previous history page</button><span>History page {historyPage + 1}</span><button disabled={!history.payments_has_more && !history.audit_has_more && !history.refunds_has_more} onClick={() => setHistoryPage(p => p + 1)}>Next history page</button></div></section>
+      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
         {invoice.status !== "void" && (<button type="button" onClick={onEdit} className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input">
             Edit
           </button>)}
@@ -183,6 +185,8 @@ export function InvoiceDetail({ invoice, apiCall, installId, projectId, onEdit, 
               Send payment link
             </button>
           </>)}
+        {invoice.amount_paid_cents > 0 && ["open","paid","uncollectible"].includes(invoice.status) &&
+            <button type="button" onClick={onRefund} className="px-3 py-1 text-sm border border-border rounded">Record refund</button>}
         {canRender && (<>
             <a href={printHref} target="_blank" rel="noopener noreferrer" className="px-3 py-1 text-sm border border-border rounded hover:bg-bg-input">
               Print

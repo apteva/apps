@@ -435,7 +435,10 @@ func (a *App) toolPaymentsRecord(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	id := int64Arg(args, "invoice_id")
-	amount := int64Arg(args, "amount_cents")
+	amount, err := paymentAmount(args)
+	if err != nil {
+		return nil, err
+	}
 	method := strings.ToLower(strArg(args, "method"))
 	if id == 0 || method == "" {
 		return nil, errors.New("invoice_id and method required")

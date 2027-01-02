@@ -1,10 +1,11 @@
+import {Dialog} from "./Dialog";
 import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {type ApiCall} from "../shared";
 import {type Invoice} from "../shared";
 import {type Customer} from "../shared";
 import {type LineDraft} from "../shared";
 import {emptyLine} from "../shared";
-import {roundMoney} from "../shared";
+import {previewTotals, lineValues} from "../shared";
 import {ModalCloseButton} from "./ModalCloseButton";
 import {fmtMoney} from "../shared";
 
@@ -104,28 +105,12 @@ function EditInvoiceModal({ apiCall, invoice, onClose, onUpdated, }: {
     const removeItem = (i: number) => setItems((prev) => (prev.length <= 1 ? prev : prev.filter((_, j) => j !== i)));
     // Live totals preview (drafts only).
     const previewCurrency = (currency || "USD").toUpperCase();
-    let subtotal = 0;
-    let taxTotal = 0;
-    for (const it of items) {
-        if (!it.description.trim())
-            continue;
-        const qty = parseFloat(it.quantity || "1");
-        const unit = parseFloat(it.unit_price || "0");
-        if (!isFinite(qty) || qty <= 0 || !isFinite(unit))
-            continue;
-        const lineCents = roundMoney(qty * unit * 100);
-        subtotal += lineCents;
-        const pct = parseFloat(it.tax_rate || "0");
-        if (isFinite(pct) && pct > 0) {
-            taxTotal += roundMoney((lineCents * pct) / 100);
-        }
-    }
-    const total = subtotal + taxTotal;
+    const {subtotal,taxTotal,total} = previewTotals(items, 0);
     const submit = async () => {
         setError("");
         const patch: Record<string, unknown> = {
             notes: notes,
-            due_date: dueDate,
+            due_date: invoice.due_date?.slice(0, 10) === dueDate ? invoice.due_date : dueDate,
         };
         if (isDraft) {
             if (!customer) {
@@ -152,21 +137,10 @@ function EditInvoiceModal({ apiCall, invoice, onClose, onUpdated, }: {
                     const desc = it.description.trim();
                     if (!desc)
                         return null;
-                    const qty = parseFloat(it.quantity || "1");
-                    if (!isFinite(qty) || qty <= 0) {
-                        throw new Error(`Line ${i + 1}: quantity must be > 0`);
-                    }
-                    const unit = parseFloat(it.unit_price || "0");
-                    if (!isFinite(unit)) {
-                        throw new Error(`Line ${i + 1}: unit price required`);
-                    }
-                    const pct = parseFloat(it.tax_rate || "0");
                     return {
                         price_id: it.price_id, product_id: it.product_id, metadata: it.metadata,
                         description: desc,
-                        quantity: qty,
-                        unit_price_cents: roundMoney(unit * 100),
-                        tax_rate_bps: isFinite(pct) ? roundMoney(pct * 100) : 0,
+                        ...lineValues(it, 0),
                     };
                 })
                     .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -199,7 +173,7 @@ function EditInvoiceModal({ apiCall, invoice, onClose, onUpdated, }: {
             setSubmitting(false);
         }
     };
-    return (<div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-6" onClick={onClose}>
+    return (<Dialog onClose={onClose}>
       <div className="bg-bg border border-border rounded-lg w-full overflow-auto" style={{ maxWidth: "640px", maxHeight: "90vh" }} onClick={(e) => e.stopPropagation()}>
         <header className="p-4 border-b border-border flex items-center justify-between sticky top-0 bg-bg z-10">
           <h2 className="text-text font-semibold">
@@ -237,7 +211,9 @@ function EditInvoiceModal({ apiCall, invoice, onClose, onUpdated, }: {
                   </div>) : (<div className="space-y-1">
                     <input type="text" value={customerSearch} onChange={(e) => setCustomerSearch(e.target.value)} placeholder="Search customers by name or email…" className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm" autoFocus/>
                     {customerResults.length > 0 && (<ul className="border border-border rounded overflow-auto" style={{ maxHeight: "192px" }}>
-                        {customerResults.map((c) => (<li key={c.id} onClick={() => {
+                        {customerResults.map((c) => (<li key={c.id} role="button" tabIndex={0} onKeyDown={e => {
+                    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.currentTarget.click(); }
+                }} onClick={() => {
                             setCustomer(c);
                             setPickerOpen(false);
                         }} className="px-2 py-1 cursor-pointer hover:bg-bg-input border-b border-border last:border-b-0">
@@ -350,5 +326,5 @@ function EditInvoiceModal({ apiCall, invoice, onClose, onUpdated, }: {
           </button>
         </footer>
       </div>
-    </div>);
+    </Dialog>);
 }

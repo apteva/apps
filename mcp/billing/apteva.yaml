@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: billing
 display_name: Billing
-version: 0.17.0
+version: 0.18.0
 description: |
   Customers, invoices, and payments for Apteva agents and human teams.
   Billing issues local invoices. Stripe is an optional payment processor;
@@ -10,6 +10,8 @@ description: |
   created only when explicitly requested. Lifecycle is explicit
   (draft → open → paid/void/uncollectible) with an append-only audit
   log per invoice.
+  v0.18.0 adds invoice summaries, customer name search, safer manual
+  payments and refunds, and indexed sorting by due date.
   v0.16.0 offers event history for payment.recorded and invoice.refunded,
   stores payment dates as RFC3339 UTC, and delivers ledger events through
   the app-sdk event outbox.
@@ -410,7 +412,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: billing/v0.17.0
+    ref: billing/v0.18.0
     entry: mcp/billing
   port: 8080
   health_check: /health

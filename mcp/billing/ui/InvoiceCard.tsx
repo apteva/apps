@@ -79,7 +79,7 @@ function fmtMoney(cents: number, currency: string): string {
 function fmtDate(s?: string): string {
   if (!s) return "";
   try {
-    return new Date(s).toLocaleDateString();
+    return new Date(s).toLocaleDateString(undefined, s.length === 10 ? {timeZone:"UTC"} : undefined);
   } catch {
     return s;
   }

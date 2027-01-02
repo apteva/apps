@@ -1,3 +1,4 @@
+import {Dialog} from "./Dialog";
 import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {type ApiCall} from "../shared";
 import {type Customer} from "../shared";
@@ -120,7 +121,7 @@ export function CreateCustomerModal({ apiCall, onClose, onCreated, }: {
             setSubmitting(false);
         }
     };
-    return (<div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-6" onClick={onClose}>
+    return (<Dialog onClose={onClose}>
       <div className="bg-bg border border-border rounded-lg w-full overflow-auto" style={{ maxWidth: "640px", maxHeight: "90vh" }} onClick={(e) => e.stopPropagation()}>
         <header className="p-4 border-b border-border flex items-center justify-between sticky top-0 bg-bg z-10">
           <h2 className="text-text font-semibold">New customer</h2>
@@ -233,5 +234,5 @@ export function CreateCustomerModal({ apiCall, onClose, onCreated, }: {
           </button>
         </footer>
       </div>
-    </div>);
+    </Dialog>);
 }

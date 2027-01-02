@@ -39,6 +39,7 @@ func BenchmarkInvoiceSearch10000(b *testing.B) {
 		name string
 		f    invoiceFilters
 	}{
+		{"due_date", invoiceFilters{limit: 50, sort: "due_date"}},
 		{"first_page", invoiceFilters{limit: 50}},
 		{"deep_page", invoiceFilters{limit: 50, offset: 9000}},
 		{"text_search", invoiceFilters{limit: 50, q: "reference 9999"}},
